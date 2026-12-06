@@ -372,6 +372,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
           linkTab: newSubmission.peerReviewEnabled ? 'challenges' : 'proof',
           actionLabel: newSubmission.peerReviewEnabled ? 'Review Peers' : 'View Submissions',
           eventKey: `sub_self_${newSubmission.id}`,
+          metadata: { submissionId: newSubmission.id },
         });
         // Notify active admins for non-peer-review submissions
         if (!newSubmission.peerReviewEnabled) {
@@ -391,6 +392,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                 linkTab: 'admin-reviews',
                 actionLabel: 'Review Proof',
                 eventKey: `sub_admin_${adm.userId}_${newSubmission.id}`,
+                metadata: { submissionId: newSubmission.id },
               });
             }
           }

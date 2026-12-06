@@ -825,13 +825,40 @@ export const refreshPushDiagnosticsAsync = async (
 };
 
 export const disablePushNotifications = async (userId: string, token?: string): Promise<void> => {
+  const targetToken = token || getCachedFcmToken() || undefined;
   const messaging = await getMessagingInstance();
-  if (messaging && token) {
+  if (messaging && targetToken) {
     await deleteToken(messaging).catch(() => {});
   }
   clearStaleCachedToken();
   notifyDiagnosticsListeners();
-  await removePushTokenRecord(userId, token);
+  await Promise.allSettled([
+    import('../api')
+      .then(({ api }) => api.unregisterPushToken(targetToken))
+      .catch(() => {}),
+    removePushTokenRecord(userId, targetToken),
+  ]);
+};
+
+export const unregisterDevicePushOnLogout = async (userId?: string): Promise<void> => {
+  const cachedToken = getCachedFcmToken();
+  if (!cachedToken) return;
+  clearStaleCachedToken();
+  notifyDiagnosticsListeners();
+
+  const tasks: Array<Promise<unknown>> = [
+    import('../api')
+      .then(({ api }) => api.unregisterPushToken(cachedToken))
+      .catch(() => {}),
+  ];
+  if (userId) {
+    tasks.push(removePushTokenRecord(userId, cachedToken).catch(() => {}));
+  }
+
+  await Promise.race([
+    Promise.allSettled(tasks),
+    new Promise((resolve) => setTimeout(resolve, 1500)),
+  ]).catch(() => {});
 };
 
 export const subscribeForegroundPushMessages = (

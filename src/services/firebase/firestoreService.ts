@@ -1513,6 +1513,7 @@ export async function submitPeerReviewInFirestore(
       createdAt: new Date().toISOString(),
       linkTab: 'rank',
       actionLabel: 'Check Standings',
+      metadata: { challengeId },
     });
   }
 
@@ -2052,9 +2053,10 @@ function normalizeNotificationReadState(
 export async function createNotificationInFirestore(notification: AppNotification): Promise<void> {
   if (!db || !notification?.id) return;
   try {
-    const docId = notification.eventKey
-      ? `notif_${notification.userId}_${notification.eventKey}`.replace(/[^a-zA-Z0-9_-]/g, '_')
+    const rawDocId = notification.eventKey
+      ? `notif_${notification.userId}_${notification.eventKey}`
       : notification.id;
+    const docId = rawDocId.replace(/[^a-zA-Z0-9_-]/g, '_');
     const notifRef = doc(db, 'notifications', docId);
     if (notification.eventKey) {
       const existing = await getDoc(notifRef).catch(() => null);
@@ -2080,6 +2082,7 @@ export async function createNotificationInFirestore(notification: AppNotificatio
           type: notification.type,
           linkTab: notification.linkTab,
           eventKey: notification.eventKey,
+          ...(notification.metadata ? { metadata: notification.metadata } : {}),
         })
       )
       .catch(() => {});

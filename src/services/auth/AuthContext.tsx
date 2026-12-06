@@ -25,6 +25,7 @@ import {
 } from '../firebase/firestoreService';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase/firebaseConfig';
+import { unregisterDevicePushOnLogout } from '../firebase/messagingService';
 import { isAndroidAppOrWebView } from '../firebase/safeStorage';
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
@@ -640,6 +641,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const logout = async () => {
     setIsLoading(true);
     try {
+      await unregisterDevicePushOnLogout(user?.id || auth?.currentUser?.uid).catch(() => {});
       if (auth) {
         await firebaseSignOut(auth).catch(() => {});
       }

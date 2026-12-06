@@ -17,6 +17,7 @@ import {
   PeerReviewDecision,
   PeerReviewQueueItem,
 } from '../types';
+import { auth } from './firebase/firebaseConfig';
 
 const TOKEN_KEY = 'agm_auth_token';
 
@@ -40,15 +41,31 @@ export const setStoredToken = (token: string | null) => {
   }
 };
 
-async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
-  const token = getStoredToken();
+async function resolveAuthToken(forceRefresh = false): Promise<string | null> {
+  try {
+    if (auth?.currentUser) {
+      const idToken = await auth.currentUser.getIdToken(forceRefresh);
+      if (idToken) return idToken;
+    }
+  } catch {
+    // Fall back to locally stored token if Firebase ID token retrieval fails
+  }
+  return getStoredToken();
+}
+
+async function request<T>(endpoint: string, options: RequestInit = {}, retried = false): Promise<T> {
+  const incomingHeaders = (options.headers as Record<string, string>) || {};
+  const hasExplicitAuth = Boolean(incomingHeaders['Authorization'] || incomingHeaders['authorization']);
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    ...(options.headers as Record<string, string> || {}),
+    ...incomingHeaders,
   };
 
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
+  if (!hasExplicitAuth) {
+    const token = await resolveAuthToken(false);
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
   }
 
   let response: Response;
@@ -57,8 +74,25 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
       ...options,
       headers,
     });
-  } catch (err: any) {
+  } catch {
     throw new Error('Network connection failed. Please check your internet connection.');
+  }
+
+  if (response.status === 401 && !retried && !hasExplicitAuth && auth?.currentUser) {
+    const refreshedToken = await resolveAuthToken(true);
+    if (refreshedToken && headers['Authorization'] !== `Bearer ${refreshedToken}`) {
+      return request<T>(
+        endpoint,
+        {
+          ...options,
+          headers: {
+            ...incomingHeaders,
+            Authorization: `Bearer ${refreshedToken}`,
+          },
+        },
+        true
+      );
+    }
   }
 
   // Detect HTML responses (which happen when a static hosting environment rewrites 404 to index.html)
@@ -445,8 +479,16 @@ export const api = {
     type?: string;
     linkTab?: string;
     eventKey?: string;
+    metadata?: Record<string, any>;
   }) =>
-    request<{ success: boolean; serverFcmReady?: boolean; serverFcmReason?: string }>(
+    request<{
+      success: boolean;
+      sentCount?: number;
+      failureCount?: number;
+      deduplicated?: boolean;
+      serverFcmReady?: boolean;
+      serverFcmReason?: string;
+    }>(
       '/api/notifications/dispatch-push',
       {
         method: 'POST',
