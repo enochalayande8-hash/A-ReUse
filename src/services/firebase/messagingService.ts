@@ -11,19 +11,102 @@ import { app, db } from './firebaseConfig';
 
 export type PushPermissionStatus = 'granted' | 'denied' | 'default' | 'unsupported';
 
+export type PushRegistrationState =
+  | 'PUSH_ACTIVE'
+  | 'PERMISSION_DEFAULT'
+  | 'PERMISSION_DENIED'
+  | 'UNSUPPORTED'
+  | 'SW_FAILED'
+  | 'FCM_FAILED'
+  | 'SERVER_UNAVAILABLE';
+
 const FCM_TOKEN_STORAGE_KEY = 'agm_fcm_token';
+const SW_SCRIPT_PATH = '/firebase-messaging-sw.js';
+const SW_READY_TIMEOUT_MS = 8000;
+
 let messagingInstance: Messaging | null = null;
 let swRegistrationPromise: Promise<ServiceWorkerRegistration | null> | null = null;
+let permissionRequestPromise: Promise<EnablePushResult> | null = null;
+const syncInFlightByUser = new Map<string, Promise<string | null>>();
+const syncedTokenByUser = new Map<string, string>();
+
+let browserPushSupported: boolean | null = null;
+let swActiveReady = false;
+let lastSwError: string | null = null;
 let lastFcmError: string | null = null;
+let serverFcmAvailable: boolean | null = null;
+let serverFcmReason: string | null = null;
+let permissionObserverAttached = false;
+
+const diagnosticsListeners = new Set<() => void>();
+
+const notifyDiagnosticsListeners = () => {
+  diagnosticsListeners.forEach((listener) => {
+    try {
+      listener();
+    } catch {
+      // ignore listener errors
+    }
+  });
+};
 
 export interface PushDiagnostics {
+  state: PushRegistrationState;
+  stateLabel: string;
+  detailMessage: string;
   permission: PushPermissionStatus;
+  browserSupported: boolean;
+  swReady: boolean;
   isInIframe: boolean;
   isIosNonStandalone: boolean;
   hasVapidKey: boolean;
   fcmToken: string | null;
+  swError: string | null;
   fcmError: string | null;
+  serverFcmAvailable: boolean | null;
+  serverFcmReason: string | null;
 }
+
+export const sanitizePushErrorMessage = (rawError: unknown): string => {
+  const raw = rawError instanceof Error ? rawError.message : String(rawError || 'Unknown push notification error');
+
+  if (/messaging\/invalid-vapid-key|applicationServerKey/i.test(raw)) {
+    return 'The configured Web Push VAPID key was rejected by Firebase Messaging.';
+  }
+  if (/messaging\/permission-blocked|messaging\/notifications-blocked/i.test(raw)) {
+    return 'Notification permission is blocked in your browser settings.';
+  }
+  if (/messaging\/unsupported-browser/i.test(raw)) {
+    return 'This browser context does not support Firebase Cloud Messaging push.';
+  }
+  if (/messaging\/failed-service-worker-registration/i.test(raw)) {
+    return 'Firebase Messaging could not register or activate the messaging service worker.';
+  }
+  if (/messaging\/token-subscribe-failed|push service error|AbortError|Registration failed/i.test(raw)) {
+    return 'The browser push service rejected the subscription request. Verify network connectivity and browser push settings.';
+  }
+  if (/cloudmessaging\.messages\.create|mismatched-credential|PERMISSION_DENIED/i.test(raw)) {
+    return 'Server-side push delivery lacks Firebase Cloud Messaging send permission on this project.';
+  }
+
+  let sanitized = raw
+    // Strip private key blocks or credentials
+    .replace(/-----BEGIN[^-]*-----[\s\S]*?-----END[^-]*-----/g, '[redacted-key]')
+    // Strip URL query strings that might carry tokens/keys
+    .replace(/(https?:\/\/[^\s?]+)\?[^\s]+/gi, '$1?[redacted]')
+    // Strip key/token/secret assignments
+    .replace(/(vapid(?:_?key)?|api(?:_?key)?|token|secret|credential|auth(?:orization)?|password)\s*[:=]\s*['"]?[A-Za-z0-9._:/+-]{8,}['"]?/gi, '$1=[redacted]')
+    // Strip long base64url / JWT / Google API key strings
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[redacted-key]')
+    .replace(/\bya29\.[0-9A-Za-z._-]+\b/g, '[redacted-token]')
+    .replace(/\b[A-Za-z0-9_-]{32,}\b/g, '[redacted]');
+
+  sanitized = sanitized.replace(/\s+/g, ' ').trim();
+  if (!sanitized) {
+    return 'Push notification registration failed.';
+  }
+  return sanitized.length > 220 ? `${sanitized.slice(0, 217)}...` : sanitized;
+};
 
 export const getCachedFcmToken = (): string | null => {
   try {
@@ -46,11 +129,21 @@ const setCachedFcmToken = (token: string | null) => {
   }
 };
 
+const clearStaleCachedToken = () => {
+  setCachedFcmToken(null);
+  syncedTokenByUser.clear();
+};
+
 export const getPushPermissionStatus = (): PushPermissionStatus => {
   if (typeof window === 'undefined' || !('Notification' in window) || !('serviceWorker' in navigator)) {
     return 'unsupported';
   }
-  return Notification.permission as PushPermissionStatus;
+  return window.Notification.permission as PushPermissionStatus;
+};
+
+const hasBasicPushApis = (): boolean => {
+  if (typeof window === 'undefined') return false;
+  return 'Notification' in window && 'serviceWorker' in navigator && 'PushManager' in window;
 };
 
 export const isEmbeddedIframe = (): boolean => {
@@ -67,35 +160,262 @@ export const isIosDeviceNonStandalone = (): boolean => {
   const isIos = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   if (!isIos) return false;
   const standalone =
-    (window.navigator as any).standalone === true ||
+    (window.navigator as any)?.standalone === true ||
+    (navigator as any)?.standalone === true ||
     window.matchMedia?.('(display-mode: standalone)')?.matches;
   return !standalone;
 };
 
-export const getPushDiagnostics = (): PushDiagnostics => {
-  const vapidKey = import.meta.env.VITE_FIREBASE_VAPID_KEY;
-  return {
-    permission: getPushPermissionStatus(),
-    isInIframe: isEmbeddedIframe(),
-    isIosNonStandalone: isIosDeviceNonStandalone(),
-    hasVapidKey: Boolean(vapidKey && typeof vapidKey === 'string' && vapidKey.trim().length > 10),
-    fcmToken: getCachedFcmToken(),
-    fcmError: lastFcmError,
+export const setServerPushStatus = (available: boolean | null, reason?: string | null) => {
+  serverFcmAvailable = available;
+  serverFcmReason = reason ? sanitizePushErrorMessage(reason) : null;
+  notifyDiagnosticsListeners();
+};
+
+const attachPermissionObserver = () => {
+  if (permissionObserverAttached || typeof navigator === 'undefined' || !('permissions' in navigator)) {
+    return;
+  }
+  permissionObserverAttached = true;
+  navigator.permissions
+    .query({ name: 'notifications' as PermissionName })
+    .then((permStatus) => {
+      permStatus.onchange = () => {
+        const perm = getPushPermissionStatus();
+        if (perm !== 'granted') {
+          clearStaleCachedToken();
+          lastSwError = null;
+          lastFcmError = null;
+        }
+        notifyDiagnosticsListeners();
+      };
+    })
+    .catch(() => {
+      // permissions.query for notifications is not supported on every browser
+    });
+};
+
+export const subscribePushDiagnosticsChange = (listener: () => void): (() => void) => {
+  attachPermissionObserver();
+  diagnosticsListeners.add(listener);
+  return () => {
+    diagnosticsListeners.delete(listener);
   };
+};
+
+const hasValidVapidKey = (): boolean => {
+  const vapidKey = import.meta.env.VITE_FIREBASE_VAPID_KEY;
+  return Boolean(vapidKey && typeof vapidKey === 'string' && vapidKey.trim().length > 10);
+};
+
+export const getPushDiagnostics = (): PushDiagnostics => {
+  const permission = getPushPermissionStatus();
+  const isInIframe = isEmbeddedIframe();
+  const isIosNonStandalone = isIosDeviceNonStandalone();
+  const hasVapidKey = hasValidVapidKey();
+  const browserSupported =
+    browserPushSupported !== null ? browserPushSupported : hasBasicPushApis();
+
+  if (permission !== 'granted' && getCachedFcmToken()) {
+    clearStaleCachedToken();
+  }
+
+  const fcmToken = permission === 'granted' ? getCachedFcmToken() : null;
+
+  let state: PushRegistrationState;
+  let stateLabel: string;
+  let detailMessage: string;
+
+  if (permission === 'unsupported' || !browserSupported || isIosNonStandalone) {
+    state = 'UNSUPPORTED';
+    stateLabel = 'Push Unsupported';
+    detailMessage = isIosNonStandalone
+      ? 'On iPhone/iPad, tap Share → "Add to Home Screen" first, then open A-ReUse from your Home Screen to enable push notifications.'
+      : 'This browser or device context does not support web push notifications.';
+  } else if (permission === 'denied') {
+    state = 'PERMISSION_DENIED';
+    stateLabel = 'Permission Denied';
+    detailMessage =
+      'Notifications are blocked in your browser or device settings. Allow notifications for this site, then tap Recheck Status.';
+  } else if (permission === 'default') {
+    state = 'PERMISSION_DEFAULT';
+    stateLabel = 'Permission Needed';
+    detailMessage = isInIframe
+      ? 'Preview frames often block notification prompts. Open A-ReUse directly in a browser tab or tap Turn On Alerts to request permission.'
+      : 'Allow notifications to receive phone push alerts when new challenges start, peer reviews update, or points are awarded.';
+  } else if (lastSwError && !swActiveReady) {
+    state = 'SW_FAILED';
+    stateLabel = 'Service Worker Failed';
+    detailMessage = lastSwError;
+  } else if (!fcmToken) {
+    state = 'FCM_FAILED';
+    stateLabel = 'FCM Registration Failed';
+    if (lastFcmError) {
+      detailMessage = lastFcmError;
+    } else if (!hasVapidKey) {
+      detailMessage =
+        'Push notification VAPID configuration is missing on this build, so Firebase Cloud Messaging cannot issue a device token.';
+    } else {
+      detailMessage =
+        'Notification permission is granted, but Firebase Cloud Messaging has not issued an active device push token yet. Tap Retry Push Setup to try again.';
+    }
+  } else if (serverFcmAvailable === false) {
+    state = 'SERVER_UNAVAILABLE';
+    stateLabel = 'Server Push Unavailable';
+    detailMessage =
+      serverFcmReason ||
+      'Device push token is registered, but server-side Firebase Cloud Messaging delivery is currently unavailable.';
+  } else {
+    state = 'PUSH_ACTIVE';
+    stateLabel = 'Push Active';
+    detailMessage = 'Push notifications are active for this browser and ready to receive alerts.';
+  }
+
+  return {
+    state,
+    stateLabel,
+    detailMessage,
+    permission,
+    browserSupported,
+    swReady: swActiveReady,
+    isInIframe,
+    isIosNonStandalone,
+    hasVapidKey,
+    fcmToken,
+    swError: lastSwError,
+    fcmError: lastFcmError,
+    serverFcmAvailable,
+    serverFcmReason,
+  };
+};
+
+const isMessagingServiceWorkerReg = (reg: ServiceWorkerRegistration | undefined): reg is ServiceWorkerRegistration => {
+  if (!reg) return false;
+  const workers = [reg.active, reg.waiting, reg.installing];
+  return workers.some((worker) => {
+    if (!worker?.scriptURL) return false;
+    try {
+      return new URL(worker.scriptURL).pathname === SW_SCRIPT_PATH;
+    } catch {
+      return worker.scriptURL.endsWith(SW_SCRIPT_PATH);
+    }
+  });
+};
+
+const waitForServiceWorkerReady = async (
+  reg: ServiceWorkerRegistration,
+  timeoutMs = SW_READY_TIMEOUT_MS
+): Promise<ServiceWorkerRegistration> => {
+  if (reg.active) {
+    return reg;
+  }
+
+  const readyPromise = navigator.serviceWorker.ready.then((readyReg) => {
+    if (readyReg?.active) {
+      return readyReg;
+    }
+    if (reg.active) {
+      return reg;
+    }
+    throw new Error('Service worker became ready without an active worker.');
+  });
+
+  const workerStatePromise = new Promise<ServiceWorkerRegistration>((resolve, reject) => {
+    const targetWorker = reg.installing || reg.waiting;
+    if (!targetWorker) return;
+
+    const onStateChange = () => {
+      if ((targetWorker.state === 'activated' && reg.active) || reg.active) {
+        targetWorker.removeEventListener('statechange', onStateChange);
+        resolve(reg);
+      } else if (targetWorker.state === 'redundant') {
+        targetWorker.removeEventListener('statechange', onStateChange);
+        reject(new Error('Messaging service worker became redundant during activation.'));
+      }
+    };
+
+    targetWorker.addEventListener('statechange', onStateChange);
+  });
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    setTimeout(() => {
+      reject(new Error('Timed out waiting for the messaging service worker to become active.'));
+    }, timeoutMs);
+  });
+
+  return Promise.race([readyPromise, workerStatePromise, timeoutPromise]);
+};
+
+const formatServiceWorkerError = (err: unknown): string => {
+  const raw = err instanceof Error ? err.message : String(err || 'Unknown service worker error');
+  if (/SecurityError|insecure|permission|denied/i.test(raw)) {
+    return isEmbeddedIframe()
+      ? 'Service worker registration is blocked inside an embedded preview frame. Open A-ReUse directly in a browser tab.'
+      : `Service worker registration blocked by browser security settings (${sanitizePushErrorMessage(raw)}).`;
+  }
+  return `Service worker registration failed: ${sanitizePushErrorMessage(raw)}`;
 };
 
 export const registerMessagingServiceWorker = async (): Promise<ServiceWorkerRegistration | null> => {
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
+    swActiveReady = false;
+    lastSwError = 'Service workers are not supported in this browser.';
+    lastFcmError = null;
+    clearStaleCachedToken();
+    notifyDiagnosticsListeners();
     return null;
   }
-  if (!swRegistrationPromise) {
-    swRegistrationPromise = navigator.serviceWorker
-      .register('/firebase-messaging-sw.js', { scope: '/' })
-      .catch((err) => {
-        console.warn('[Push] Service worker registration skipped:', err);
-        return null;
-      });
+
+  if (swRegistrationPromise) {
+    const cached = await swRegistrationPromise;
+    if (cached?.active && cached.active.state !== 'redundant') {
+      return cached;
+    }
+    swRegistrationPromise = null;
   }
+
+  if (!swRegistrationPromise) {
+    swRegistrationPromise = (async () => {
+      try {
+        // Reuse existing registration for /firebase-messaging-sw.js to avoid duplicates
+        const rootReg = await navigator.serviceWorker.getRegistration('/');
+        let reg: ServiceWorkerRegistration | undefined = isMessagingServiceWorkerReg(rootReg)
+          ? rootReg
+          : undefined;
+
+        if (!reg) {
+          const allRegs = await navigator.serviceWorker.getRegistrations().catch(() => []);
+          reg = allRegs.find((item) => isMessagingServiceWorkerReg(item));
+        }
+
+        if (!reg) {
+          reg = await navigator.serviceWorker.register(SW_SCRIPT_PATH, { scope: '/' });
+        }
+
+        const activeReg = await waitForServiceWorkerReady(reg);
+        if (!activeReg || !activeReg.active) {
+          throw new Error('Messaging service worker did not reach an active state.');
+        }
+
+        swActiveReady = true;
+        lastSwError = null;
+        notifyDiagnosticsListeners();
+        return activeReg;
+      } catch (err) {
+        const msg = formatServiceWorkerError(err);
+        swActiveReady = false;
+        lastSwError = msg;
+        lastFcmError = null;
+        clearStaleCachedToken();
+        console.warn('[Push]', msg);
+        // Clear cached promise so future retries can recover cleanly
+        swRegistrationPromise = null;
+        notifyDiagnosticsListeners();
+        return null;
+      }
+    })();
+  }
+
   return swRegistrationPromise;
 };
 
@@ -103,12 +423,19 @@ const getMessagingInstance = async (): Promise<Messaging | null> => {
   if (!app || typeof window === 'undefined') return null;
   try {
     const supported = await isSupported();
-    if (!supported) return null;
+    browserPushSupported = supported && hasBasicPushApis();
+    if (!supported) {
+      lastFcmError = 'Firebase Cloud Messaging is not supported in this browser.';
+      notifyDiagnosticsListeners();
+      return null;
+    }
     if (!messagingInstance) {
       messagingInstance = getMessaging(app);
     }
     return messagingInstance;
-  } catch {
+  } catch (err: any) {
+    lastFcmError = sanitizePushErrorMessage(err?.message || 'Unable to initialize Firebase Messaging.');
+    notifyDiagnosticsListeners();
     return null;
   }
 };
@@ -144,6 +471,7 @@ export const savePushTokenRecord = async (userId: string, token: string): Promis
 export const removePushTokenRecord = async (userId: string, token?: string): Promise<void> => {
   if (!db || !userId) return;
   try {
+    syncedTokenByUser.delete(userId);
     if (token) {
       const safeTokenId = `${userId}_${token.slice(-24).replace(/[^a-zA-Z0-9_-]/g, '')}`;
       await Promise.all([
@@ -178,36 +506,100 @@ export interface EnablePushResult {
   hasVapidKey: boolean;
   isInIframe: boolean;
   isIosNonStandalone: boolean;
+  swError?: string | null;
   fcmError?: string | null;
+  diagnostics: PushDiagnostics;
   message: string;
 }
 
-const obtainFcmToken = async (swReg: ServiceWorkerRegistration | null): Promise<{ token: string | null; error: string | null }> => {
+const obtainFcmToken = async (
+  swReg: ServiceWorkerRegistration | null
+): Promise<{ token: string | null; error: string | null }> => {
   const messaging = await getMessagingInstance();
-  if (!messaging || !swReg) {
-    return { token: null, error: !swReg ? 'Service worker unavailable' : 'Firebase Messaging unsupported in this browser' };
+  if (!messaging) {
+    clearStaleCachedToken();
+    const err = lastFcmError || 'Firebase Messaging is unsupported in this browser context.';
+    lastFcmError = err;
+    notifyDiagnosticsListeners();
+    return {
+      token: null,
+      error: err,
+    };
+  }
+  if (!swReg) {
+    clearStaleCachedToken();
+    const err = lastSwError || lastFcmError || 'Messaging service worker registration is unavailable.';
+    if (!lastSwError) {
+      lastFcmError = err;
+    }
+    notifyDiagnosticsListeners();
+    return {
+      token: null,
+      error: err,
+    };
+  }
+
+  let activeSwReg: ServiceWorkerRegistration = swReg;
+  if (!activeSwReg.active) {
+    try {
+      activeSwReg = await waitForServiceWorkerReady(swReg);
+    } catch (err) {
+      const msg = formatServiceWorkerError(err);
+      swActiveReady = false;
+      lastSwError = msg;
+      lastFcmError = null;
+      clearStaleCachedToken();
+      notifyDiagnosticsListeners();
+      return { token: null, error: msg };
+    }
+  }
+
+  if (!activeSwReg.active) {
+    const msg = 'Messaging service worker did not become active before requesting an FCM token.';
+    swActiveReady = false;
+    lastSwError = msg;
+    lastFcmError = null;
+    clearStaleCachedToken();
+    notifyDiagnosticsListeners();
+    return { token: null, error: msg };
+  }
+
+  swActiveReady = true;
+  lastSwError = null;
+
+  if (!hasValidVapidKey()) {
+    const msg =
+      'Push notification VAPID configuration is missing, so Firebase Cloud Messaging cannot generate a token.';
+    clearStaleCachedToken();
+    lastFcmError = msg;
+    notifyDiagnosticsListeners();
+    return { token: null, error: msg };
   }
 
   try {
-    const vapidKey = import.meta.env.VITE_FIREBASE_VAPID_KEY;
-    const tokenOptions: { serviceWorkerRegistration: ServiceWorkerRegistration; vapidKey?: string } = {
-      serviceWorkerRegistration: swReg,
-    };
-    if (vapidKey && typeof vapidKey === 'string' && vapidKey.trim().length > 10) {
-      tokenOptions.vapidKey = vapidKey.trim();
-    }
-    const token = await getToken(messaging, tokenOptions);
+    const vapidKey = String(import.meta.env.VITE_FIREBASE_VAPID_KEY).trim();
+    const token = await getToken(messaging, {
+      serviceWorkerRegistration: activeSwReg,
+      vapidKey,
+    });
     if (token) {
       lastFcmError = null;
       setCachedFcmToken(token);
+      notifyDiagnosticsListeners();
       return { token, error: null };
     }
-    lastFcmError = 'No FCM registration token returned.';
-    return { token: null, error: lastFcmError };
+    const msg = 'No FCM registration token was returned by Firebase Messaging.';
+    clearStaleCachedToken();
+    lastFcmError = msg;
+    notifyDiagnosticsListeners();
+    return { token: null, error: msg };
   } catch (err: any) {
-    const msg = err?.message || String(err);
+    const code = err?.code ? `[${err.code}] ` : '';
+    const msg = sanitizePushErrorMessage(`${code}${err?.message || String(err)}`);
+    clearStaleCachedToken();
     lastFcmError = msg;
     console.warn('[Push] FCM token registration note:', msg);
+    notifyDiagnosticsListeners();
     return { token: null, error: msg };
   }
 };
@@ -215,100 +607,221 @@ const obtainFcmToken = async (swReg: ServiceWorkerRegistration | null): Promise<
 export const requestAndRegisterPushNotifications = async (
   userId: string
 ): Promise<EnablePushResult> => {
-  const inIframe = isEmbeddedIframe();
-  const iosNonStandalone = isIosDeviceNonStandalone();
-  const hasVapidKey = Boolean(
-    import.meta.env.VITE_FIREBASE_VAPID_KEY &&
-      String(import.meta.env.VITE_FIREBASE_VAPID_KEY).trim().length > 10
-  );
-
-  if (iosNonStandalone) {
-    return {
-      permission: 'unsupported',
-      fcmToken: null,
-      swReady: false,
-      hasVapidKey,
-      isInIframe: inIframe,
-      isIosNonStandalone: true,
-      message: 'On iPhone/iPad, tap Share → "Add to Home Screen" first, then open A-ReUse from your Home Screen to turn on phone notifications.',
-    };
+  if (permissionRequestPromise) {
+    return permissionRequestPromise;
   }
 
-  if (typeof window === 'undefined' || !('Notification' in window)) {
-    return {
-      permission: 'unsupported',
-      fcmToken: null,
-      swReady: false,
-      hasVapidKey,
-      isInIframe: inIframe,
-      isIosNonStandalone: false,
-      message: 'Web notifications are not supported on this browser.',
-    };
-  }
+  permissionRequestPromise = (async () => {
+    const inIframe = isEmbeddedIframe();
+    const iosNonStandalone = isIosDeviceNonStandalone();
+    const hasVapidKey = hasValidVapidKey();
 
-  let permission: PushPermissionStatus = Notification.permission as PushPermissionStatus;
-  if (permission === 'default') {
-    try {
-      permission = (await Notification.requestPermission()) as PushPermissionStatus;
-    } catch {
-      permission = Notification.permission as PushPermissionStatus;
+    if (iosNonStandalone) {
+      clearStaleCachedToken();
+      notifyDiagnosticsListeners();
+      const diagnostics = getPushDiagnostics();
+      return {
+        permission: 'unsupported' as PushPermissionStatus,
+        fcmToken: null,
+        swReady: false,
+        hasVapidKey,
+        isInIframe: inIframe,
+        isIosNonStandalone: true,
+        diagnostics,
+        message: diagnostics.detailMessage,
+      };
     }
-  }
 
-  if (permission !== 'granted') {
+    if (typeof window === 'undefined' || !('Notification' in window) || !('serviceWorker' in navigator)) {
+      browserPushSupported = false;
+      clearStaleCachedToken();
+      notifyDiagnosticsListeners();
+      const diagnostics = getPushDiagnostics();
+      return {
+        permission: 'unsupported' as PushPermissionStatus,
+        fcmToken: null,
+        swReady: false,
+        hasVapidKey,
+        isInIframe: inIframe,
+        isIosNonStandalone: false,
+        diagnostics,
+        message: diagnostics.detailMessage,
+      };
+    }
+
+    // Check messaging support before requesting permission if PushManager is missing
+    const fcmSupported = await isSupported().catch(() => false);
+    browserPushSupported = fcmSupported && hasBasicPushApis();
+    if (!browserPushSupported) {
+      clearStaleCachedToken();
+      notifyDiagnosticsListeners();
+      const diagnostics = getPushDiagnostics();
+      return {
+        permission: 'unsupported' as PushPermissionStatus,
+        fcmToken: null,
+        swReady: false,
+        hasVapidKey,
+        isInIframe: inIframe,
+        isIosNonStandalone: false,
+        diagnostics,
+        message: diagnostics.detailMessage,
+      };
+    }
+
+    let permission: PushPermissionStatus = window.Notification.permission as PushPermissionStatus;
+    if (permission === 'default') {
+      try {
+        permission = (await window.Notification.requestPermission()) as PushPermissionStatus;
+      } catch {
+        permission = window.Notification.permission as PushPermissionStatus;
+      }
+    }
+
+    if (permission !== 'granted') {
+      clearStaleCachedToken();
+      lastSwError = null;
+      lastFcmError = null;
+      notifyDiagnosticsListeners();
+      const diagnostics = getPushDiagnostics();
+      return {
+        permission,
+        fcmToken: null,
+        swReady: false,
+        hasVapidKey,
+        isInIframe: inIframe,
+        isIosNonStandalone: false,
+        diagnostics,
+        message: diagnostics.detailMessage,
+      };
+    }
+
+    // Reset cached SW failure on explicit retry/enable attempt
+    swRegistrationPromise = null;
+    lastSwError = null;
+    lastFcmError = null;
+
+    const swReg = await registerMessagingServiceWorker();
+    const swReady = Boolean(swReg?.active);
+    const { token: fcmToken, error: fcmError } = await obtainFcmToken(swReg);
+
+    if (fcmToken && userId) {
+      if (syncedTokenByUser.get(userId) !== fcmToken) {
+        await savePushTokenRecord(userId, fcmToken).catch(() => {});
+        syncedTokenByUser.set(userId, fcmToken);
+      }
+    } else if (!fcmToken && userId && db) {
+      // Do not falsely advertise push enabled when token registration failed
+      await setDoc(
+        doc(db, 'users', userId),
+        { pushNotificationsEnabled: false },
+        { merge: true }
+      ).catch(() => {});
+    }
+
+    const diagnostics = getPushDiagnostics();
     return {
-      permission,
-      fcmToken: null,
-      swReady: false,
+      permission: 'granted' as PushPermissionStatus,
+      fcmToken,
+      swReady,
       hasVapidKey,
       isInIframe: inIframe,
       isIosNonStandalone: false,
-      message: inIframe
-        ? 'Embedded preview frames block notification prompts. Open the standalone A-ReUse web link in Chrome/Safari to allow phone alerts.'
-        : permission === 'denied'
-        ? 'Notifications are blocked in your browser/device settings. Allow notifications for this site to receive phone alerts.'
-        : 'Notification permission was dismissed.',
+      swError: lastSwError,
+      fcmError,
+      diagnostics,
+      message: diagnostics.detailMessage,
     };
+  })();
+
+  try {
+    return await permissionRequestPromise;
+  } finally {
+    permissionRequestPromise = null;
   }
-
-  const swReg = await registerMessagingServiceWorker();
-  const { token: fcmToken, error: fcmError } = await obtainFcmToken(swReg);
-
-  if (fcmToken && userId) {
-    await savePushTokenRecord(userId, fcmToken).catch(() => {});
-  } else if (userId && db) {
-    await setDoc(
-      doc(db, 'users', userId),
-      { pushNotificationsEnabled: true },
-      { merge: true }
-    ).catch(() => {});
-  }
-
-  return {
-    permission: 'granted',
-    fcmToken,
-    swReady: !!swReg,
-    hasVapidKey,
-    isInIframe: inIframe,
-    isIosNonStandalone: false,
-    fcmError,
-    message: fcmToken
-      ? 'Background phone & browser push notifications are active.'
-      : hasVapidKey
-      ? 'Active-session device alerts are enabled. Background FCM token could not register in this browser context.'
-      : 'Active-session device alerts are enabled! Note: Closed-app background push requires a Firebase Web Push VAPID key (VITE_FIREBASE_VAPID_KEY).',
-  };
 };
 
 export const syncExistingPushRegistration = async (userId: string): Promise<string | null> => {
-  if (!userId || getPushPermissionStatus() !== 'granted') return null;
-  const swReg = await registerMessagingServiceWorker();
-  const { token } = await obtainFcmToken(swReg);
-  if (token) {
-    await savePushTokenRecord(userId, token).catch(() => {});
-    return token;
+  const permission = getPushPermissionStatus();
+  if (permission !== 'granted') {
+    clearStaleCachedToken();
+    notifyDiagnosticsListeners();
+    return null;
   }
-  return null;
+
+  const syncKey = userId || '__anonymous__';
+  const existingInFlight = syncInFlightByUser.get(syncKey);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const syncPromise = (async () => {
+    const fcmSupported = await isSupported().catch(() => false);
+    browserPushSupported = fcmSupported && hasBasicPushApis();
+    if (!browserPushSupported || isIosDeviceNonStandalone()) {
+      clearStaleCachedToken();
+      notifyDiagnosticsListeners();
+      return null;
+    }
+
+    const swReg = await registerMessagingServiceWorker();
+    if (!swReg || !swReg.active) {
+      return null;
+    }
+
+    const { token } = await obtainFcmToken(swReg);
+    if (token) {
+      if (userId && syncedTokenByUser.get(userId) !== token) {
+        await savePushTokenRecord(userId, token).catch(() => {});
+        syncedTokenByUser.set(userId, token);
+      }
+      return token;
+    }
+    return null;
+  })();
+
+  syncInFlightByUser.set(syncKey, syncPromise);
+  try {
+    return await syncPromise;
+  } finally {
+    syncInFlightByUser.delete(syncKey);
+  }
+};
+
+export const refreshPushDiagnosticsAsync = async (
+  userId?: string,
+  forceRetry = false
+): Promise<PushDiagnostics> => {
+  if (typeof window === 'undefined') {
+    return getPushDiagnostics();
+  }
+
+  if (!hasBasicPushApis()) {
+    browserPushSupported = false;
+    clearStaleCachedToken();
+    notifyDiagnosticsListeners();
+    return getPushDiagnostics();
+  }
+
+  const fcmSupported = await isSupported().catch(() => false);
+  browserPushSupported = fcmSupported && hasBasicPushApis();
+
+  const permission = getPushPermissionStatus();
+  if (permission !== 'granted' || !browserPushSupported || isIosDeviceNonStandalone()) {
+    clearStaleCachedToken();
+    lastSwError = null;
+    lastFcmError = null;
+    notifyDiagnosticsListeners();
+    return getPushDiagnostics();
+  }
+
+  if (forceRetry) {
+    swRegistrationPromise = null;
+    lastSwError = null;
+    lastFcmError = null;
+  }
+
+  await syncExistingPushRegistration(userId || '');
+  return getPushDiagnostics();
 };
 
 export const disablePushNotifications = async (userId: string, token?: string): Promise<void> => {
@@ -316,7 +829,8 @@ export const disablePushNotifications = async (userId: string, token?: string): 
   if (messaging && token) {
     await deleteToken(messaging).catch(() => {});
   }
-  setCachedFcmToken(null);
+  clearStaleCachedToken();
+  notifyDiagnosticsListeners();
   await removePushTokenRecord(userId, token);
 };
 
@@ -348,7 +862,7 @@ export const showLocalDeviceNotification = async (
   linkTab = 'home',
   tag = 'a-reuse-local'
 ): Promise<boolean> => {
-  if (typeof window === 'undefined' || !('Notification' in window) || Notification.permission !== 'granted') {
+  if (typeof window === 'undefined' || !('Notification' in window) || window.Notification.permission !== 'granted') {
     return false;
   }
   try {
@@ -363,7 +877,7 @@ export const showLocalDeviceNotification = async (
       });
       return true;
     }
-    const notif = new Notification(title, {
+    const notif = new window.Notification(title, {
       body,
       icon: '/InShot_20260917_104142121.png',
       tag,

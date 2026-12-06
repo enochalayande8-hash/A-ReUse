@@ -127,6 +127,11 @@ async function uploadVideoToCloudinary(
 const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'a-reuse';
 let adminAuth: ReturnType<typeof getAdminAuth> | null = null;
 let adminMessaging: ReturnType<typeof getAdminMessaging> | null = null;
+let serverFcmPermissionAvailable: boolean | null = null;
+let serverFcmLastCheckedAt = 0;
+let serverFcmStatusReason: string | null = null;
+const SERVER_FCM_CACHE_MS = 5 * 60 * 1000;
+
 try {
   let adminApp;
   if (getAdminApps().length === 0) {
@@ -140,6 +145,72 @@ try {
   adminMessaging = getAdminMessaging(adminApp);
 } catch (err) {
   console.warn('[FIREBASE ADMIN] Initialization note:', err);
+  serverFcmPermissionAvailable = false;
+  serverFcmStatusReason = 'Firebase Admin messaging could not initialize on the server.';
+}
+
+function classifyServerFcmError(err: any): { isPermissionError: boolean; safeReason: string } {
+  const code = String(err?.code || '');
+  const msg = String(err?.message || '');
+  if (
+    code === 'messaging/mismatched-credential' ||
+    code === 'messaging/authentication-error' ||
+    code === 'messaging/third-party-auth-error' ||
+    /PERMISSION_DENIED|cloudmessaging\.messages\.create|credentials/i.test(msg)
+  ) {
+    return {
+      isPermissionError: true,
+      safeReason: 'Server-side push delivery lacks Firebase Cloud Messaging send permission on this project.',
+    };
+  }
+  return {
+    isPermissionError: false,
+    safeReason: 'Server-side push delivery is temporarily unavailable.',
+  };
+}
+
+async function checkServerFcmPermissionAsync(forceRefresh = false): Promise<{
+  available: boolean;
+  reason: string | null;
+}> {
+  if (!adminMessaging) {
+    return {
+      available: false,
+      reason: serverFcmStatusReason || 'Server messaging client is not initialized.',
+    };
+  }
+
+  const now = Date.now();
+  if (!forceRefresh && serverFcmPermissionAvailable !== null && now - serverFcmLastCheckedAt < SERVER_FCM_CACHE_MS) {
+    return { available: serverFcmPermissionAvailable, reason: serverFcmStatusReason };
+  }
+
+  try {
+    // Dry-run probe with a synthetic token: IAM denial fails with mismatched-credential;
+    // authorized IAM reaches FCM validation and rejects only the synthetic token format.
+    await adminMessaging.send(
+      { token: 'probe-invalid-token-format', notification: { title: 'probe', body: 'probe' } },
+      true
+    );
+    serverFcmPermissionAvailable = true;
+    serverFcmStatusReason = null;
+  } catch (err: any) {
+    const code = String(err?.code || '');
+    if (
+      code === 'messaging/invalid-argument' ||
+      code === 'messaging/registration-token-not-registered' ||
+      code === 'messaging/invalid-registration-token'
+    ) {
+      serverFcmPermissionAvailable = true;
+      serverFcmStatusReason = null;
+    } else {
+      const classified = classifyServerFcmError(err);
+      serverFcmPermissionAvailable = false;
+      serverFcmStatusReason = classified.safeReason;
+    }
+  }
+  serverFcmLastCheckedAt = Date.now();
+  return { available: Boolean(serverFcmPermissionAvailable), reason: serverFcmStatusReason };
 }
 
 // Rate limiting store for bootstrap authorization attempts
@@ -625,8 +696,17 @@ async function sendFcmMulticastAsync(userId: string, notif: DbSchema['notificati
         saveDatabase(db);
       }
     }
+    serverFcmPermissionAvailable = true;
+    serverFcmStatusReason = null;
+    serverFcmLastCheckedAt = Date.now();
   } catch (err) {
-    console.warn('[FCM Push] Delivery skipped:', (err as any)?.message || err);
+    const classified = classifyServerFcmError(err);
+    if (classified.isPermissionError) {
+      serverFcmPermissionAvailable = false;
+      serverFcmStatusReason = classified.safeReason;
+      serverFcmLastCheckedAt = Date.now();
+    }
+    console.warn('[FCM Push] Delivery skipped:', (err as any)?.code || (err as any)?.message || err);
   }
 }
 
@@ -3414,8 +3494,18 @@ async function startServer() {
   // NOTIFICATIONS & FCM PUSH TOKEN ROUTES
   // ----------------------------------------------------
 
+  // Server-side Push Capability Status (safe diagnostics without secrets)
+  app.get('/api/notifications/push-status', async (req, res) => {
+    const force = req.query.refresh === '1';
+    const status = await checkServerFcmPermissionAsync(force);
+    res.json({
+      serverFcmReady: status.available,
+      ...(status.reason ? { serverFcmReason: status.reason } : {}),
+    });
+  });
+
   // Register FCM Web Push Token for Mobile & Browser Alerts
-  app.post('/api/notifications/register-token', requireAuth, (req, res) => {
+  app.post('/api/notifications/register-token', requireAuth, async (req, res) => {
     const user = (req as any).user as DbSchema['users'][0];
     const { token } = req.body;
     if (!token || typeof token !== 'string' || token.length < 20) {
@@ -3432,10 +3522,14 @@ async function startServer() {
     user.fcmTokens = Array.from(new Set([...(user.fcmTokens || []), token])).slice(-5);
     user.pushNotificationsEnabled = true;
     saveDatabase(db);
+    const fcmStatus = await checkServerFcmPermissionAsync();
     res.json({
       success: true,
-      serverFcmReady: Boolean(adminMessaging),
-      message: 'Device push token registered.',
+      serverFcmReady: fcmStatus.available,
+      ...(fcmStatus.reason ? { serverFcmReason: fcmStatus.reason } : {}),
+      message: fcmStatus.available
+        ? 'Device push token registered.'
+        : 'Device push token saved, but server-side push permission is unavailable.',
     });
   });
 
@@ -3459,7 +3553,7 @@ async function startServer() {
   });
 
   // Best-effort FCM dispatch trigger for client-created Firestore notifications
-  app.post('/api/notifications/dispatch-push', requireAuth, (req, res) => {
+  app.post('/api/notifications/dispatch-push', requireAuth, async (req, res) => {
     const { userId, title, message, type, linkTab, eventKey, id } = req.body || {};
     if (!userId || !title || !message) {
       return res.status(400).json({ error: 'userId, title, and message are required.' });
@@ -3477,7 +3571,12 @@ async function startServer() {
       ...(eventKey ? { eventKey: String(eventKey) } : {}),
     };
     void sendFcmMulticastAsync(String(userId), notif);
-    res.json({ success: true, serverFcmReady: Boolean(adminMessaging) });
+    const fcmStatus = await checkServerFcmPermissionAsync();
+    res.json({
+      success: true,
+      serverFcmReady: fcmStatus.available,
+      ...(fcmStatus.reason ? { serverFcmReason: fcmStatus.reason } : {}),
+    });
   });
 
   // Get notifications for current user (plus global broadcast notifications)

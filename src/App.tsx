@@ -19,6 +19,7 @@ import { NotificationCenter } from './components/NotificationCenter';
 import { MembershipAndTermsModal } from './components/MembershipAndTermsModal';
 import { CURRENT_TERMS_VERSION } from './utils/communityPolicy';
 import {
+  setServerPushStatus,
   subscribeForegroundPushMessages,
   syncExistingPushRegistration,
 } from './services/firebase/messagingService';
@@ -218,8 +219,22 @@ const MainContent: React.FC = () => {
       syncExistingPushRegistration(user.id)
         .then((token) => {
           if (token) {
-            api.registerPushToken(token).catch(() => {});
+            return api
+              .registerPushToken(token)
+              .then((res) => {
+                setServerPushStatus(
+                  typeof res?.serverFcmReady === 'boolean' ? res.serverFcmReady : null,
+                  res?.serverFcmReason ?? null
+                );
+              })
+              .catch(() => {});
           }
+          return api
+            .getPushStatus()
+            .then((status) => {
+              setServerPushStatus(status.serverFcmReady, status.serverFcmReason ?? null);
+            })
+            .catch(() => {});
         })
         .catch(() => {});
       unsubPush = subscribeForegroundPushMessages(() => {

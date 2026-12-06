@@ -13,9 +13,11 @@ import {
   subscribeForegroundPushMessages,
   getPushPermissionStatus,
   getPushDiagnostics,
+  refreshPushDiagnosticsAsync,
+  subscribePushDiagnosticsChange,
+  setServerPushStatus,
   syncExistingPushRegistration,
   showLocalDeviceNotification,
-  PushPermissionStatus,
   PushDiagnostics,
 } from '../services/firebase/messagingService';
 import {
@@ -77,7 +79,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [filter, setFilter] = useState<'all' | 'unread'>('all');
   const [isLoading, setIsLoading] = useState(false);
-  const [browserPermission, setBrowserPermission] = useState<PushPermissionStatus>('default');
+  const [isCheckingPush, setIsCheckingPush] = useState(false);
   const [pushDiagnostics, setPushDiagnostics] = useState<PushDiagnostics>(() => getPushDiagnostics());
   const [phoneTestMessage, setPhoneTestMessage] = useState<string | null>(null);
 
@@ -86,9 +88,37 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
   const initialSyncDoneRef = useRef<boolean>(false);
 
   const refreshDiagnostics = useCallback(() => {
-    setBrowserPermission(getPushPermissionStatus());
     setPushDiagnostics(getPushDiagnostics());
   }, []);
+
+  const refreshFullPushStatus = useCallback(
+    async (forceRetry = false) => {
+      setIsCheckingPush(true);
+      try {
+        const updated = await refreshPushDiagnosticsAsync(user?.id, forceRetry);
+        if (updated.fcmToken && isAuthenticated) {
+          const regRes = await api.registerPushToken(updated.fcmToken).catch(() => null);
+          if (regRes && typeof regRes.serverFcmReady === 'boolean') {
+            setServerPushStatus(regRes.serverFcmReady, regRes.serverFcmReason ?? null);
+          } else {
+            const statusRes = await api.getPushStatus(forceRetry).catch(() => null);
+            if (statusRes && typeof statusRes.serverFcmReady === 'boolean') {
+              setServerPushStatus(statusRes.serverFcmReady, statusRes.serverFcmReason ?? null);
+            }
+          }
+        } else if (isAuthenticated) {
+          const statusRes = await api.getPushStatus(forceRetry).catch(() => null);
+          if (statusRes && typeof statusRes.serverFcmReady === 'boolean') {
+            setServerPushStatus(statusRes.serverFcmReady, statusRes.serverFcmReason ?? null);
+          }
+        }
+        setPushDiagnostics(getPushDiagnostics());
+      } finally {
+        setIsCheckingPush(false);
+      }
+    },
+    [user?.id, isAuthenticated]
+  );
 
   const mergeAndEmitNotifications = useCallback(
     (allowOsAlert: boolean) => {
@@ -131,10 +161,35 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
     [onUnreadCountChange]
   );
 
-  // Check browser Notification permission on mount and whenever drawer opens
+  // Refresh push diagnostics reactively on open, window focus, and browser permission changes
   useEffect(() => {
     refreshDiagnostics();
-  }, [isOpen, refreshDiagnostics]);
+    const unsubDiag = subscribePushDiagnosticsChange(refreshDiagnostics);
+
+    const handleVisibilityOrFocus = () => {
+      refreshDiagnostics();
+      if (document.visibilityState === 'visible') {
+        refreshFullPushStatus(false).catch(() => {});
+      }
+    };
+
+    if (isOpen) {
+      refreshFullPushStatus(false).catch(() => {});
+    }
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', handleVisibilityOrFocus);
+      document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    }
+
+    return () => {
+      unsubDiag();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', handleVisibilityOrFocus);
+        document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      }
+    };
+  }, [isOpen, refreshDiagnostics, refreshFullPushStatus]);
 
   // Fetch notifications from Firestore & API
   const loadNotifications = useCallback(async () => {
@@ -182,9 +237,17 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
 
     if (user?.id) {
       syncExistingPushRegistration(user.id)
-        .then((token) => {
+        .then(async (token) => {
           if (token) {
-            api.registerPushToken(token).catch(() => {});
+            const regRes = await api.registerPushToken(token).catch(() => null);
+            if (regRes && typeof regRes.serverFcmReady === 'boolean') {
+              setServerPushStatus(regRes.serverFcmReady, regRes.serverFcmReason ?? null);
+            }
+          } else {
+            const statusRes = await api.getPushStatus().catch(() => null);
+            if (statusRes && typeof statusRes.serverFcmReady === 'boolean') {
+              setServerPushStatus(statusRes.serverFcmReady, statusRes.serverFcmReason ?? null);
+            }
           }
           refreshDiagnostics();
         })
@@ -212,42 +275,59 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
 
   // Request browser / phone notifications permission and register FCM push token
   const handleRequestPhonePermission = async () => {
-    if (typeof window === 'undefined' || !('Notification' in window)) {
-      setPhoneTestMessage('Web notifications are not supported on this specific browser.');
-      return;
-    }
-
+    setPhoneTestMessage(null);
+    setIsCheckingPush(true);
     try {
       const res = await requestAndRegisterPushNotifications(user?.id || '');
-      refreshDiagnostics();
-
-      if (res.permission === 'granted') {
-        if (res.fcmToken) {
-          await api.registerPushToken(res.fcmToken).catch(() => {});
+      if (res.fcmToken && isAuthenticated) {
+        const regRes = await api.registerPushToken(res.fcmToken).catch(() => null);
+        if (regRes && typeof regRes.serverFcmReady === 'boolean') {
+          setServerPushStatus(regRes.serverFcmReady, regRes.serverFcmReason ?? null);
         }
-        setPhoneTestMessage(res.message);
+      } else if (isAuthenticated) {
+        const statusRes = await api.getPushStatus(true).catch(() => null);
+        if (statusRes && typeof statusRes.serverFcmReady === 'boolean') {
+          setServerPushStatus(statusRes.serverFcmReady, statusRes.serverFcmReason ?? null);
+        }
+      }
+
+      const latest = getPushDiagnostics();
+      setPushDiagnostics(latest);
+
+      if (res.permission === 'granted' && res.fcmToken && latest.state === 'PUSH_ACTIVE') {
+        setPhoneTestMessage('Push notifications are activated on this device.');
         await showLocalDeviceNotification(
-          'Awareness Movement Alerts Active! 🔔',
-          'You will receive real-time alerts for challenges, peer reviews, points, and community activity.',
+          'A-ReUse Push Alerts Active',
+          'You will receive notifications for challenges, peer reviews, points, and community activity.',
           'home'
         );
       } else {
-        setPhoneTestMessage(res.message);
+        setPhoneTestMessage(latest.detailMessage);
       }
     } catch (err) {
       console.warn('[NotificationCenter] Notification request error:', err);
+      refreshDiagnostics();
+    } finally {
+      setIsCheckingPush(false);
     }
+  };
+
+  const handleRetryPushSetup = async () => {
+    setPhoneTestMessage(null);
+    await refreshFullPushStatus(true);
+    const latest = getPushDiagnostics();
+    setPhoneTestMessage(latest.detailMessage);
   };
 
   const handleTestNotification = async () => {
     const ok = await showLocalDeviceNotification(
-      'Movement Action Update 🌍',
-      'This is a sample phone notification from Awareness Global Movement. Your alerts are active!',
+      'Movement Action Update',
+      'This is a sample notification from A-ReUse. Browser alerts are working.',
       'challenge'
     );
     setPhoneTestMessage(
       ok
-        ? 'Test alert sent! Check your device notification tray or screen banner.'
+        ? 'Sample browser alert dispatched! Check your device notification tray.'
         : 'Unable to display alert — check browser notification settings.'
     );
     setTimeout(() => setPhoneTestMessage(null), 5000);
@@ -340,36 +420,49 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
             <div className="flex-1 min-w-0">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-bold text-[#40281d]">Phone Alerts & Updates</span>
-                {browserPermission === 'granted' ? (
+                {pushDiagnostics.state === 'PUSH_ACTIVE' ? (
                   <span className="text-[10px] font-bold text-[#46705b] bg-[#eaf2ec] px-2 py-0.5 rounded-full border border-[#d2e4d7] flex items-center gap-1">
                     <CheckCircle2 className="w-3 h-3" />
-                    {pushDiagnostics.fcmToken ? 'Background Push Active' : 'Session Alerts Active'}
+                    <span>{pushDiagnostics.stateLabel}</span>
                   </span>
-                ) : (
+                ) : pushDiagnostics.state === 'PERMISSION_DEFAULT' ? (
                   <button
                     onClick={handleRequestPhonePermission}
-                    className="text-[11px] font-extrabold text-[#40281d] bg-[#e2a72e] hover:bg-[#d49924] px-2.5 py-1 rounded-lg transition-all cursor-pointer shadow-2xs"
+                    disabled={isCheckingPush}
+                    className="text-[11px] font-extrabold text-[#40281d] bg-[#e2a72e] hover:bg-[#d49924] disabled:opacity-60 px-2.5 py-1 rounded-lg transition-all cursor-pointer shadow-2xs"
                   >
-                    Turn On Alerts
+                    {isCheckingPush ? 'Checking...' : 'Turn On Alerts'}
                   </button>
+                ) : pushDiagnostics.state === 'SERVER_UNAVAILABLE' ? (
+                  <span className="text-[10px] font-bold text-[#8b6508] bg-[#f4df9e]/60 px-2 py-0.5 rounded-full border border-[#e2a72e]/40 flex items-center gap-1">
+                    <AlertCircle className="w-3 h-3" />
+                    <span>{pushDiagnostics.stateLabel}</span>
+                  </span>
+                ) : pushDiagnostics.state === 'UNSUPPORTED' ? (
+                  <span className="text-[10px] font-bold text-[#78675e] bg-white px-2 py-0.5 rounded-full border border-[#eadfce] flex items-center gap-1">
+                    <AlertCircle className="w-3 h-3" />
+                    <span>{pushDiagnostics.stateLabel}</span>
+                  </span>
+                ) : (
+                  <span className="text-[10px] font-bold text-rose-700 bg-rose-50 px-2 py-0.5 rounded-full border border-rose-200 flex items-center gap-1">
+                    <AlertCircle className="w-3 h-3" />
+                    <span>{pushDiagnostics.stateLabel}</span>
+                  </span>
                 )}
               </div>
+
               <p className="text-[11px] text-[#78675e] mt-1 leading-snug">
-                {pushDiagnostics.isIosNonStandalone
-                  ? 'On iPhone/iPad, tap Share → "Add to Home Screen" and open A-ReUse from your Home Screen to enable phone notifications.'
-                  : pushDiagnostics.isInIframe && browserPermission !== 'granted'
-                  ? 'Preview frames block notification prompts. Open the standalone app link directly in your phone browser to allow outside-the-app alerts.'
-                  : browserPermission === 'granted'
-                  ? pushDiagnostics.fcmToken
-                    ? 'Background push notifications and active-session phone alerts are enabled.'
-                    : pushDiagnostics.hasVapidKey
-                    ? 'Active-session phone alerts are active while A-ReUse is open. Background FCM token pending browser support.'
-                    : 'Active-session phone alerts fire while A-ReUse is open. Closed-app background push requires Firebase Web Push VAPID configuration.'
-                  : 'Get immediate phone notifications when new challenges start, peer reviews update, or points are awarded.'}
+                {pushDiagnostics.detailMessage}
               </p>
 
-              {browserPermission === 'granted' && (
-                <div className="mt-2 flex items-center gap-2">
+              {pushDiagnostics.state !== 'PUSH_ACTIVE' && (
+                <p className="text-[10px] text-[#46705b] font-medium mt-1">
+                  In-app notifications below continue working normally.
+                </p>
+              )}
+
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                {pushDiagnostics.state === 'PUSH_ACTIVE' && (
                   <button
                     onClick={handleTestNotification}
                     className="text-[10px] font-bold text-[#5c463b] hover:text-[#40281d] bg-white px-2 py-1 rounded-md border border-[#eadfce] flex items-center gap-1 cursor-pointer transition-colors"
@@ -377,11 +470,30 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
                     <Volume2 className="w-3 h-3 text-[#e2a72e]" />
                     <span>Send Test Phone Alert</span>
                   </button>
-                </div>
-              )}
+                )}
+
+                {pushDiagnostics.state !== 'PERMISSION_DEFAULT' && (
+                  <button
+                    onClick={handleRetryPushSetup}
+                    disabled={isCheckingPush}
+                    className="text-[10px] font-bold text-[#5c463b] hover:text-[#40281d] disabled:opacity-60 bg-white px-2 py-1 rounded-md border border-[#eadfce] flex items-center gap-1 cursor-pointer transition-colors"
+                  >
+                    <RefreshCw className={`w-3 h-3 text-[#46705b] ${isCheckingPush ? 'animate-spin' : ''}`} />
+                    <span>
+                      {pushDiagnostics.state === 'SW_FAILED' || pushDiagnostics.state === 'FCM_FAILED'
+                        ? 'Retry Push Setup'
+                        : 'Recheck Status'}
+                    </span>
+                  </button>
+                )}
+              </div>
 
               {phoneTestMessage && (
-                <p className="text-[10px] text-[#46705b] font-semibold mt-1.5 animate-fadeIn">
+                <p
+                  className={`text-[10px] font-semibold mt-1.5 animate-fadeIn ${
+                    pushDiagnostics.state === 'PUSH_ACTIVE' ? 'text-[#46705b]' : 'text-[#8b6508]'
+                  }`}
+                >
                   {phoneTestMessage}
                 </p>
               )}

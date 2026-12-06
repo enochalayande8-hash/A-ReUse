@@ -417,11 +417,19 @@ export const api = {
       method: 'POST',
     }),
 
+  getPushStatus: (forceRefresh = false) =>
+    request<{ serverFcmReady: boolean; serverFcmReason?: string }>(
+      `/api/notifications/push-status${forceRefresh ? '?refresh=1' : ''}`
+    ),
+
   registerPushToken: (token: string) =>
-    request<{ success: boolean; serverFcmReady?: boolean; message: string }>('/api/notifications/register-token', {
-      method: 'POST',
-      body: JSON.stringify({ token }),
-    }),
+    request<{ success: boolean; serverFcmReady?: boolean; serverFcmReason?: string; message: string }>(
+      '/api/notifications/register-token',
+      {
+        method: 'POST',
+        body: JSON.stringify({ token }),
+      }
+    ),
 
   unregisterPushToken: (token?: string) =>
     request<{ success: boolean }>('/api/notifications/unregister-token', {
@@ -438,9 +446,12 @@ export const api = {
     linkTab?: string;
     eventKey?: string;
   }) =>
-    request<{ success: boolean; serverFcmReady?: boolean }>('/api/notifications/dispatch-push', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    request<{ success: boolean; serverFcmReady?: boolean; serverFcmReason?: string }>(
+      '/api/notifications/dispatch-push',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
 };
 
