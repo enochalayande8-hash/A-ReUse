@@ -6,6 +6,7 @@ import { createServer as createViteServer } from 'vite';
 import dotenv from 'dotenv';
 import { initializeApp as initAdminApp, getApps as getAdminApps } from 'firebase-admin/app';
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
+import { getMessaging as getAdminMessaging } from 'firebase-admin/messaging';
 import { v2 as cloudinary } from 'cloudinary';
 
 dotenv.config();
@@ -125,6 +126,7 @@ async function uploadVideoToCloudinary(
 // Initialize Firebase Admin SDK
 const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'a-reuse';
 let adminAuth: ReturnType<typeof getAdminAuth> | null = null;
+let adminMessaging: ReturnType<typeof getAdminMessaging> | null = null;
 try {
   let adminApp;
   if (getAdminApps().length === 0) {
@@ -135,6 +137,7 @@ try {
     adminApp = getAdminApps()[0];
   }
   adminAuth = getAdminAuth(adminApp);
+  adminMessaging = getAdminMessaging(adminApp);
 } catch (err) {
   console.warn('[FIREBASE ADMIN] Initialization note:', err);
 }
@@ -250,6 +253,11 @@ const DEFAULT_PAYMENT_SETTINGS = {
   updatedBy: 'SYSTEM',
 };
 
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+const EXPIRING_SOON_WINDOW_MS = 24 * 60 * 60 * 1000;
+const VALID_MEMBERSHIP_CATEGORIES = ['High School Student', 'College Student', 'Community Individual'] as const;
+const CURRENT_TERMS_VERSION = '2026-10-01-v1';
+
 interface DbSchema {
   users: Array<{
     id: string;
@@ -259,11 +267,18 @@ interface DbSchema {
     salt: string;
     role: 'TOP_ADMIN' | 'ADMIN' | 'REGISTERED_USER';
     accountStatus: 'ACTIVE' | 'INACTIVE' | 'SUSPENDED';
+    adminStatus?: 'ACTIVE' | 'INACTIVE';
     createdAt: string;
     profileImageUrl?: string;
     avatarUrl?: string;
     bio?: string;
     firebaseUid?: string;
+    membershipCategory?: 'High School Student' | 'College Student' | 'Community Individual';
+    termsAccepted?: boolean;
+    termsVersion?: string;
+    termsAcceptedAt?: string;
+    fcmTokens?: string[];
+    pushNotificationsEnabled?: boolean;
     verifiedActionsCount: number;
     verifiedPoints: number;
     verifiedReusableBagUses: number;
@@ -300,6 +315,48 @@ interface DbSchema {
     bagsAvoided?: number;
     co2eGramsMin?: number;
     co2eGramsMax?: number;
+    submissionCategory?: 'PERSONAL' | 'CHALLENGE';
+    challengeId?: string;
+    challengeTitle?: string;
+    originalChallengePoints?: number;
+    peerReviewEnabled?: boolean;
+    peerReviewStatus?: 'NOT_APPLICABLE' | 'PENDING_REVIEWS' | 'INITIAL_CALCULATED' | 'AWAITING_OBLIGATION' | 'FINALIZED' | 'OVERRIDDEN';
+    peerReviewVotes?: Array<{
+      id: string;
+      submissionId: string;
+      challengeId: string;
+      reviewerId: string;
+      reviewerName: string;
+      decision: 'APPROVE' | 'REJECT';
+      comment?: string;
+      createdAt: string;
+    }>;
+    peerReviewCompletedCount?: number;
+    peerReviewApprovalCount?: number;
+    peerReviewRejectionCount?: number;
+    calculatedPeerPoints?: number;
+    pointsEntitlementStatus?: 'NONE' | 'PENDING_OBLIGATION' | 'CREDITED' | 'REVERSED';
+    creditedPoints?: number;
+    deductedPoints?: number;
+    currentPointsEntitlement?: number;
+    bagsCountCredited?: number;
+    reusableUsesCredited?: number;
+    co2eMinCredited?: number;
+    co2eMaxCredited?: number;
+    actionCredited?: number;
+    overriddenBy?: string;
+    overriddenAt?: string;
+    overrideNote?: string;
+    overrideHistory?: Array<{
+      adminId: string;
+      adminEmail: string;
+      previousStatus: string;
+      newStatus: string;
+      previousPoints: number;
+      newPoints: number;
+      note?: string;
+      timestamp: string;
+    }>;
   }>;
   challenges: Array<{
     id: string;
@@ -311,9 +368,15 @@ interface DbSchema {
     requiredActions: string[];
     pointsReward: number;
     eligibilityRequirements: string;
+    eligibleCategories?: Array<'High School Student' | 'College Student' | 'Community Individual'>;
+    peerReviewEnabled?: boolean;
     status: 'ACTIVE' | 'UPCOMING' | 'COMPLETED' | 'INACTIVE';
     createdAt: string;
     createdBy: string;
+    expiredAt?: string;
+    renewedAt?: string;
+    renewedBy?: string;
+    renewalCount?: number;
   }>;
   prizes: Array<{
     id: string;
@@ -355,6 +418,7 @@ interface DbSchema {
     userName: string;
     userRole?: string;
     userProfileImageUrl?: string;
+    userMembershipCategory?: 'High School Student' | 'College Student' | 'Community Individual';
     title: string;
     content: string;
     category: 'CAMPAIGN' | 'DISCUSSION' | 'ACHIEVEMENT' | 'INITIATIVE';
@@ -378,8 +442,34 @@ interface DbSchema {
     createdAt: string;
     linkTab?: string;
     actionLabel?: string;
+    eventKey?: string;
     metadata?: Record<string, any>;
   }>;
+  peerReviews?: Array<{
+    id: string;
+    submissionId: string;
+    challengeId: string;
+    reviewerId: string;
+    reviewerName: string;
+    decision: 'APPROVE' | 'REJECT';
+    comment?: string;
+    createdAt: string;
+  }>;
+  pointsLedger?: Array<{
+    id: string;
+    userId: string;
+    submissionId: string;
+    challengeId?: string;
+    type: 'AWARD' | 'REVERSAL' | 'RESTORE' | 'ADJUSTMENT';
+    pointsDelta: number;
+    balanceBefore: number;
+    balanceAfter: number;
+    reason: string;
+    actorId?: string;
+    actorEmail?: string;
+    createdAt: string;
+  }>;
+  pushTokens?: Record<string, string[]>;
   impactSettings: typeof DEFAULT_IMPACT_SETTINGS;
   orgProfile: typeof DEFAULT_ORG_PROFILE;
   paymentSettings: typeof DEFAULT_PAYMENT_SETTINGS;
@@ -429,6 +519,9 @@ function loadDatabase(): DbSchema {
       if (!data.admins) data.admins = [];
       if (!data.auditLogs) data.auditLogs = [];
       if (!data.communityPosts) data.communityPosts = [];
+      if (!data.peerReviews) data.peerReviews = [];
+      if (!data.pointsLedger) data.pointsLedger = [];
+      if (!data.pushTokens) data.pushTokens = {};
       if (!data.notifications || data.notifications.length === 0) {
         data.notifications = [...DEFAULT_NOTIFICATIONS];
       }
@@ -448,6 +541,9 @@ function loadDatabase(): DbSchema {
     auditLogs: [],
     communityPosts: [],
     notifications: [...DEFAULT_NOTIFICATIONS],
+    peerReviews: [],
+    pointsLedger: [],
+    pushTokens: {},
     impactSettings: { ...DEFAULT_IMPACT_SETTINGS },
     orgProfile: { ...DEFAULT_ORG_PROFILE },
     paymentSettings: { ...DEFAULT_PAYMENT_SETTINGS },
@@ -463,7 +559,69 @@ function saveDatabase(db: DbSchema) {
 
 let db = loadDatabase();
 
-// Dispatches in-app notification (for mobile/desktop synchronization)
+async function sendFcmMulticastAsync(userId: string, notif: DbSchema['notifications'][0]) {
+  if (!adminMessaging) return;
+  try {
+    const tokenMap = db.pushTokens || {};
+    let tokens: string[] = [];
+    if (userId === 'ALL') {
+      const all = Object.values(tokenMap).flat();
+      tokens = Array.from(new Set(all)).filter(Boolean);
+    } else {
+      tokens = Array.from(new Set(tokenMap[userId] || [])).filter(Boolean);
+    }
+    if (tokens.length === 0) return;
+
+    const res = await adminMessaging.sendEachForMulticast({
+      tokens,
+      notification: {
+        title: notif.title,
+        body: notif.message,
+      },
+      data: {
+        title: notif.title,
+        body: notif.message,
+        linkTab: notif.linkTab || 'home',
+        notificationId: notif.id,
+        eventKey: notif.eventKey || notif.id,
+      },
+      webpush: {
+        notification: {
+          title: notif.title,
+          body: notif.message,
+          icon: '/InShot_20260917_104142121.png',
+        },
+        fcmOptions: {
+          link: `/?tab=${encodeURIComponent(notif.linkTab || 'home')}`,
+        },
+      },
+    });
+
+    // Clean up invalid/expired tokens automatically
+    if (res.failureCount > 0) {
+      const invalidTokens = new Set<string>();
+      res.responses.forEach((r, idx) => {
+        if (
+          !r.success &&
+          (r.error?.code === 'messaging/registration-token-not-registered' ||
+            r.error?.code === 'messaging/invalid-registration-token')
+        ) {
+          invalidTokens.add(tokens[idx]);
+        }
+      });
+      if (invalidTokens.size > 0 && db.pushTokens) {
+        Object.keys(db.pushTokens).forEach((uid) => {
+          db.pushTokens![uid] = (db.pushTokens![uid] || []).filter((t) => !invalidTokens.has(t));
+        });
+        saveDatabase(db);
+      }
+    }
+  } catch (err) {
+    console.warn('[FCM Push] Delivery skipped:', (err as any)?.message || err);
+  }
+}
+
+// Dispatches in-app notification + best-effort FCM push with eventKey deduplication
 function dispatchNotification(
   userId: string,
   title: string,
@@ -471,10 +629,23 @@ function dispatchNotification(
   type: string = 'SYSTEM_ANNOUNCEMENT',
   linkTab?: string,
   actionLabel?: string,
-  metadata?: Record<string, any>
+  metadata?: Record<string, any>,
+  eventKey?: string
 ) {
+  if (!db.notifications) db.notifications = [];
+  if (eventKey) {
+    const alreadyExists = db.notifications.some(
+      (n) => n.userId === userId && n.eventKey === eventKey
+    );
+    if (alreadyExists) {
+      return null;
+    }
+  }
+
   const notif = {
-    id: 'notif_' + crypto.randomUUID(),
+    id: eventKey
+      ? `notif_${userId}_${eventKey}`.replace(/[^a-zA-Z0-9_-]/g, '_')
+      : 'notif_' + crypto.randomUUID(),
     userId,
     title,
     message,
@@ -483,15 +654,80 @@ function dispatchNotification(
     createdAt: new Date().toISOString(),
     linkTab,
     actionLabel,
+    ...(eventKey ? { eventKey } : {}),
     metadata,
   };
-  if (!db.notifications) db.notifications = [];
   db.notifications.unshift(notif);
   if (db.notifications.length > 500) {
     db.notifications = db.notifications.slice(0, 500);
   }
   saveDatabase(db);
+  void sendFcmMulticastAsync(userId, notif);
   return notif;
+}
+
+function sweepChallengeExpirations() {
+  const now = Date.now();
+  let changed = false;
+
+  for (const ch of db.challenges) {
+    const startMs = new Date(ch.startDate).getTime();
+    const sevenDayEndMs = Number.isNaN(startMs)
+      ? new Date(ch.endDate).getTime()
+      : startMs + SEVEN_DAYS_MS;
+    const canonicalEndDate = Number.isNaN(startMs)
+      ? ch.endDate
+      : new Date(sevenDayEndMs).toISOString();
+
+    if (ch.endDate !== canonicalEndDate) {
+      ch.endDate = canonicalEndDate;
+      changed = true;
+    }
+
+    if (ch.status === 'INACTIVE') continue;
+
+    if (!Number.isNaN(sevenDayEndMs) && now >= sevenDayEndMs) {
+      if (ch.status !== 'COMPLETED') {
+        ch.status = 'COMPLETED';
+        ch.expiredAt = new Date(now).toISOString();
+        changed = true;
+
+        dispatchNotification(
+          'ALL',
+          `Challenge Ended: ${ch.title}`,
+          `The 7-day challenge "${ch.title}" has ended and is preserved in challenge history.`,
+          'CHALLENGE_EXPIRED',
+          'challenges',
+          'View Challenges',
+          { challengeId: ch.id },
+          `chal_expired_${ch.id}_${ch.renewalCount || 0}`
+        );
+      }
+    } else {
+      if (ch.status === 'UPCOMING' && !Number.isNaN(startMs) && startMs <= now) {
+        ch.status = 'ACTIVE';
+        changed = true;
+      }
+
+      if (ch.status === 'ACTIVE' && sevenDayEndMs - now <= EXPIRING_SOON_WINDOW_MS) {
+        const hoursLeft = Math.max(1, Math.ceil((sevenDayEndMs - now) / (60 * 60 * 1000)));
+        dispatchNotification(
+          'ALL',
+          `Challenge Ending Soon: ${ch.title} ⏳`,
+          `"${ch.title}" expires in ${hoursLeft}h. Submit your verified proof before it closes!`,
+          'CHALLENGE_EXPIRING_SOON',
+          'challenges',
+          'View Challenge',
+          { challengeId: ch.id },
+          `chal_expiring_${ch.id}_${ch.renewalCount || 0}`
+        );
+      }
+    }
+  }
+
+  if (changed) {
+    saveDatabase(db);
+  }
 }
 
 function logAudit(adminId: string, adminEmail: string, action: string, details: string, targetId?: string, targetType?: string) {
@@ -721,7 +957,16 @@ async function startServer() {
   // Sign Up
   app.post('/api/auth/signup', (req, res) => {
     try {
-      const { fullName, email, password, confirmPassword } = req.body;
+      const {
+        fullName,
+        email,
+        password,
+        confirmPassword,
+        membershipCategory,
+        termsAccepted,
+        termsVersion,
+        termsAcceptedAt,
+      } = req.body;
 
       if (!fullName || !email || !password || !confirmPassword) {
         return res.status(400).json({ error: 'All fields are required.' });
@@ -736,12 +981,19 @@ async function startServer() {
         return res.status(400).json({ error: 'Please enter a valid email address.' });
       }
 
-      if (password.length < 8) {
-        return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+      if (password.length < 6) {
+        return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
       }
 
       if (password !== confirmPassword) {
         return res.status(400).json({ error: 'Passwords do not match.' });
+      }
+
+      if (
+        membershipCategory &&
+        !VALID_MEMBERSHIP_CATEGORIES.includes(membershipCategory)
+      ) {
+        return res.status(400).json({ error: 'Invalid membership classification selected.' });
       }
 
       // Check duplicate
@@ -759,6 +1011,14 @@ async function startServer() {
         salt,
         role: 'REGISTERED_USER', // Strict default: never auto-admin
         accountStatus: 'ACTIVE',
+        ...(membershipCategory ? { membershipCategory } : {}),
+        ...(termsAccepted
+          ? {
+              termsAccepted: true,
+              termsVersion: termsVersion || CURRENT_TERMS_VERSION,
+              termsAcceptedAt: termsAcceptedAt || new Date().toISOString(),
+            }
+          : {}),
         createdAt: new Date().toISOString(),
         verifiedActionsCount: 0,
         verifiedPoints: 0,
@@ -843,7 +1103,15 @@ async function startServer() {
   // Firebase Auth Session Exchange
   app.post('/api/auth/firebase-session', (req, res) => {
     try {
-      const { uid, email, fullName } = req.body;
+      const {
+        uid,
+        email,
+        fullName,
+        membershipCategory,
+        termsAccepted,
+        termsVersion,
+        termsAcceptedAt,
+      } = req.body;
       if (!uid || !email) {
         return res.status(400).json({ error: 'Firebase UID and email are required.' });
       }
@@ -861,19 +1129,45 @@ async function startServer() {
         if (fullName && (!user.fullName || user.fullName === user.email.split('@')[0])) {
           user.fullName = trimmedName;
         }
+        if (
+          membershipCategory &&
+          VALID_MEMBERSHIP_CATEGORIES.includes(membershipCategory) &&
+          !user.membershipCategory
+        ) {
+          user.membershipCategory = membershipCategory;
+        }
+        if (termsAccepted && !user.termsAccepted) {
+          user.termsAccepted = true;
+          user.termsVersion = termsVersion || CURRENT_TERMS_VERSION;
+          user.termsAcceptedAt = termsAcceptedAt || new Date().toISOString();
+        }
         if (user.accountStatus !== 'ACTIVE') {
           return res.status(403).json({ error: 'Your account is inactive or suspended. Please contact support.' });
         }
       } else {
+        const isTop =
+          uid === DESIGNATED_TOP_ADMIN_UID ||
+          cleanEmail === 'enochalayande8@gmail.com' ||
+          cleanEmail === 'enochalay8@gmail.com';
         user = {
-          id: 'usr_' + (uid.length > 24 ? uid.substring(0, 24) : uid),
+          id: uid,
           fullName: trimmedName,
           email: cleanEmail,
           passwordHash: '',
           salt: '',
           firebaseUid: uid,
-          role: 'REGISTERED_USER',
+          role: isTop ? 'TOP_ADMIN' : 'REGISTERED_USER',
           accountStatus: 'ACTIVE',
+          ...(membershipCategory && VALID_MEMBERSHIP_CATEGORIES.includes(membershipCategory)
+            ? { membershipCategory }
+            : {}),
+          ...(termsAccepted
+            ? {
+                termsAccepted: true,
+                termsVersion: termsVersion || CURRENT_TERMS_VERSION,
+                termsAcceptedAt: termsAcceptedAt || new Date().toISOString(),
+              }
+            : {}),
           createdAt: new Date().toISOString(),
           verifiedActionsCount: 0,
           verifiedPoints: 0,
@@ -954,7 +1248,16 @@ async function startServer() {
   // Update Profile
   app.put('/api/auth/profile', requireAuth, (req, res) => {
     const user = (req as any).user as DbSchema['users'][0];
-    const { fullName, profileImageUrl, avatarUrl, bio } = req.body;
+    const {
+      fullName,
+      profileImageUrl,
+      avatarUrl,
+      bio,
+      membershipCategory,
+      termsAccepted,
+      termsVersion,
+      termsAcceptedAt,
+    } = req.body;
 
     if (fullName && typeof fullName === 'string' && fullName.trim()) {
       user.fullName = fullName.trim();
@@ -967,6 +1270,44 @@ async function startServer() {
     }
     if (bio !== undefined) {
       user.bio = typeof bio === 'string' ? bio.slice(0, 500).trim() : '';
+    }
+    if (
+      membershipCategory &&
+      VALID_MEMBERSHIP_CATEGORIES.includes(membershipCategory)
+    ) {
+      const wasMissing = !user.membershipCategory;
+      user.membershipCategory = membershipCategory;
+      if (wasMissing) {
+        dispatchNotification(
+          user.id,
+          'Membership Classification Saved',
+          `Your profile has been updated as ${membershipCategory}. Challenge eligibility now applies automatically.`,
+          'MEMBERSHIP_COMPLETED',
+          'challenges',
+          'Explore Challenges',
+          { membershipCategory },
+          `membership_set_${user.id}`
+        );
+      }
+    }
+    if (termsAccepted === true) {
+      const nextVersion = termsVersion || CURRENT_TERMS_VERSION;
+      const versionChanged = user.termsVersion !== nextVersion;
+      user.termsAccepted = true;
+      user.termsVersion = nextVersion;
+      user.termsAcceptedAt = termsAcceptedAt || new Date().toISOString();
+      if (versionChanged) {
+        dispatchNotification(
+          user.id,
+          'Community Rules & Terms Accepted',
+          `Thank you for accepting A-ReUse Community Rules & Terms (${nextVersion}).`,
+          'TERMS_UPDATED',
+          'profile',
+          'View Profile',
+          { termsVersion: nextVersion },
+          `terms_accepted_${user.id}_${nextVersion}`
+        );
+      }
     }
 
     saveDatabase(db);
@@ -1324,11 +1665,23 @@ async function startServer() {
   // PROOF SUBMISSION & ADMIN REVIEW ROUTES
   // ----------------------------------------------------
 
-  // Submit proof (Registered user)
+  // Submit proof (Registered user - Personal OR Challenge)
   app.post('/api/proof/submit', requireAuth, async (req, res) => {
     try {
+      sweepChallengeExpirations();
       const user = (req as any).user as DbSchema['users'][0];
-      const { actionType, description, evidenceUrl, proofImageUrl, videoUrl, mediaType, cloudinaryPublicId } = req.body;
+      const {
+        actionType,
+        description,
+        evidenceUrl,
+        proofImageUrl,
+        videoUrl,
+        mediaType,
+        cloudinaryPublicId,
+        submissionCategory,
+        challengeId,
+        challengeTitle,
+      } = req.body;
 
       if (!actionType || !description || (!evidenceUrl && !proofImageUrl && !videoUrl)) {
         return res.status(400).json({ error: 'Action type, description, and evidence photo/video are required.' });
@@ -1339,13 +1692,44 @@ async function startServer() {
         return res.status(400).json({ error: 'Invalid action type selected.' });
       }
 
-      const resolvedMediaType: 'image' | 'video' = mediaType || (videoUrl || (evidenceUrl && evidenceUrl.startsWith('data:video/')) ? 'video' : 'image');
+      const isChallengeSubmission = submissionCategory === 'CHALLENGE' || Boolean(challengeId);
+      let linkedChallenge: DbSchema['challenges'][0] | undefined;
+
+      if (isChallengeSubmission) {
+        if (!challengeId) {
+          return res.status(400).json({ error: 'Please select an active challenge for a challenge submission.' });
+        }
+        linkedChallenge = db.challenges.find((c) => c.id === challengeId);
+        if (!linkedChallenge) {
+          return res.status(404).json({ error: 'Selected challenge not found.' });
+        }
+        const now = Date.now();
+        const startMs = new Date(linkedChallenge.startDate).getTime();
+        const endMs = startMs + SEVEN_DAYS_MS;
+        if (linkedChallenge.status === 'COMPLETED' || linkedChallenge.status === 'INACTIVE' || now >= endMs) {
+          return res.status(400).json({ error: 'This 7-day challenge has expired and is no longer accepting submissions.' });
+        }
+        if (startMs > now || linkedChallenge.status === 'UPCOMING') {
+          return res.status(400).json({ error: 'This challenge has not started yet.' });
+        }
+        // Feature 1 & 2: Strict challenge eligibility verified ONLY against saved membershipCategory
+        const allowedCategories = linkedChallenge.eligibleCategories || [];
+        if (allowedCategories.length > 0) {
+          if (!user.membershipCategory || !allowedCategories.includes(user.membershipCategory)) {
+            return res.status(403).json({
+              error: 'You are not eligible to participate in this challenge.',
+            });
+          }
+        }
+      }
+
+      const resolvedMediaType: 'image' | 'video' =
+        mediaType || (videoUrl || (evidenceUrl && evidenceUrl.startsWith('data:video/')) ? 'video' : 'image');
       let finalEvidenceUrl = videoUrl || evidenceUrl || proofImageUrl;
       let finalProofImageUrl = proofImageUrl || (resolvedMediaType === 'image' ? evidenceUrl : undefined);
       let finalVideoUrl = videoUrl || (resolvedMediaType === 'video' ? evidenceUrl : undefined);
       let finalCloudinaryPublicId = cloudinaryPublicId;
 
-      // If the incoming image is a base64 Data URI, upload to Cloudinary on the server
       if (resolvedMediaType === 'image' && finalEvidenceUrl && finalEvidenceUrl.startsWith('data:image/')) {
         const mimeMatch = finalEvidenceUrl.match(/^data:image\/(jpeg|jpg|png|webp|gif);base64,/i);
         if (!mimeMatch) {
@@ -1368,7 +1752,6 @@ async function startServer() {
           }
         }
       } else if (resolvedMediaType === 'video' && finalEvidenceUrl && finalEvidenceUrl.startsWith('data:video/')) {
-        // Upload video to Cloudinary if available
         if (isCloudinaryConfigured) {
           try {
             const uploadRes = await uploadVideoToCloudinary(finalEvidenceUrl, user.id);
@@ -1381,6 +1764,7 @@ async function startServer() {
         }
       }
 
+      const peerEnabled = Boolean(linkedChallenge?.peerReviewEnabled);
       const newSubmission: DbSchema['submissions'][0] = {
         id: 'proof_' + crypto.randomUUID(),
         userId: user.id,
@@ -1394,26 +1778,62 @@ async function startServer() {
         mediaType: resolvedMediaType,
         cloudinaryPublicId: finalCloudinaryPublicId,
         submittedAt: new Date().toISOString(),
-        status: 'PENDING', // Strict: must wait for admin verification
+        status: 'PENDING',
+        submissionCategory: isChallengeSubmission ? 'CHALLENGE' : 'PERSONAL',
+        ...(isChallengeSubmission && linkedChallenge
+          ? {
+              challengeId: linkedChallenge.id,
+              challengeTitle: challengeTitle || linkedChallenge.title,
+              originalChallengePoints: linkedChallenge.pointsReward,
+              peerReviewEnabled: peerEnabled,
+              peerReviewStatus: peerEnabled ? 'PENDING_REVIEWS' : 'NOT_APPLICABLE',
+              peerReviewVotes: [],
+              peerReviewCompletedCount: 0,
+              peerReviewApprovalCount: 0,
+              peerReviewRejectionCount: 0,
+            }
+          : {
+              peerReviewEnabled: false,
+              peerReviewStatus: 'NOT_APPLICABLE',
+            }),
+        pointsEntitlementStatus: 'NONE',
+        creditedPoints: 0,
+        deductedPoints: 0,
+        currentPointsEntitlement: 0,
       };
 
       db.submissions.unshift(newSubmission);
 
-      // Dispatch real-time user notification
-      dispatchNotification(
-        user.id,
-        'Action Proof Submitted 📋',
-        `Your verified ${resolvedMediaType === 'video' ? 'video' : 'photo'} proof has been submitted to the review queue. Movement administrators will review it shortly.`,
-        'SYSTEM_ANNOUNCEMENT',
-        'proof',
-        'View Submissions'
-      );
+      if (isChallengeSubmission && linkedChallenge) {
+        dispatchNotification(
+          user.id,
+          peerEnabled ? 'Challenge Proof Submitted — Peer Review Required' : 'Challenge Proof Submitted! 🏆',
+          peerEnabled
+            ? `Your submission for "${linkedChallenge.title}" is in peer review. Remember to review 5 fellow participants' submissions to unlock your points!`
+            : `Your submission for "${linkedChallenge.title}" (${linkedChallenge.pointsReward} pts) is pending admin review.`,
+          peerEnabled ? 'PEER_REVIEW_ASSIGNED' : 'CHALLENGE_JOINED',
+          'challenges',
+          peerEnabled ? 'Start Peer Reviews' : 'View Challenge',
+          { challengeId: linkedChallenge.id, submissionId: newSubmission.id }
+        );
+      } else {
+        dispatchNotification(
+          user.id,
+          'Action Proof Submitted 📋',
+          `Your verified ${resolvedMediaType === 'video' ? 'video' : 'photo'} proof has been submitted to the review queue.`,
+          'SYSTEM_ANNOUNCEMENT',
+          'proof',
+          'View Submissions'
+        );
+      }
 
       saveDatabase(db);
 
       res.status(201).json({
         submission: newSubmission,
-        message: 'Environmental proof submitted successfully! Your action is now pending administrative review.',
+        message: peerEnabled
+          ? 'Challenge proof submitted! Complete 5 peer reviews in the Challenges tab to unlock your points.'
+          : 'Environmental proof submitted successfully! Pending review.',
       });
     } catch (err: any) {
       console.error('Submit proof error:', err);
@@ -1438,12 +1858,228 @@ async function startServer() {
     res.json({ submissions: list });
   });
 
-  // ADMIN: Review submission (APPROVE or REJECT)
+  // Shared helper for Feature 4 (Points Integrity), Feature 10 (Override), Feature 11 (Atomic Reversal & Restoration)
+  function applyAdminSubmissionDecision(
+    submission: DbSchema['submissions'][0],
+    status: 'APPROVED' | 'REJECTED',
+    admin: DbSchema['users'][0],
+    reviewNote: string,
+    isOverride: boolean
+  ) {
+    let targetUser = db.users.find(u => u.id === submission.userId || (submission.userEmail && u.email === submission.userEmail.toLowerCase()));
+    if (!targetUser) {
+      targetUser = {
+        id: submission.userId,
+        firebaseUid: submission.userId,
+        email: submission.userEmail || `user_${submission.userId}@movement.org`,
+        fullName: submission.userName || 'Movement Member',
+        passwordHash: '',
+        salt: '',
+        role: 'REGISTERED_USER',
+        accountStatus: 'ACTIVE',
+        createdAt: new Date().toISOString(),
+        verifiedActionsCount: 0,
+        verifiedPoints: 0,
+        verifiedReusableBagUses: 0,
+        verifiedBagsAvoided: 0,
+        verifiedCo2eAvoidedGramsMin: 0,
+        verifiedCo2eAvoidedGramsMax: 0,
+      };
+      db.users.push(targetUser);
+    }
+
+    const settings = db.impactSettings;
+    const bagsPerReusable = settings.bagsInOneReusable || 10;
+    const co2eMinPerBag = settings.co2eMinGramsPerBag || 15;
+    const co2eMaxPerBag = settings.co2eMaxGramsPerBag || 33;
+    const personalPoints = settings.pointsPerApprovedAction || 10;
+
+    const isChallenge = submission.submissionCategory === 'CHALLENGE' || Boolean(submission.challengeId);
+    const linkedChallenge = submission.challengeId
+      ? db.challenges.find((c) => c.id === submission.challengeId)
+      : undefined;
+    const fixedChallengePoints = Number(
+      submission.originalChallengePoints ?? linkedChallenge?.pointsReward ?? 15
+    );
+
+    const targetPointsIfApproved = isChallenge ? fixedChallengePoints : personalPoints;
+    const prevCreditedPoints = Number(
+      submission.creditedPoints ?? (submission.status === 'APPROVED' ? (submission.pointsAwarded || 0) : 0)
+    );
+    const prevActionCredited = submission.actionCredited ?? (submission.status === 'APPROVED' ? 1 : 0);
+    const prevBagsCredited = Number(
+      submission.bagsCountCredited ?? (submission.status === 'APPROVED' ? (submission.bagsAvoided || 0) : 0)
+    );
+    const prevReusableCredited = Number(
+      submission.reusableUsesCredited ??
+        (submission.status === 'APPROVED' && submission.actionType === 'USED_REUSABLE_BAG' ? 1 : 0)
+    );
+    const prevCo2Min = Number(
+      submission.co2eMinCredited ?? (submission.status === 'APPROVED' ? (submission.co2eGramsMin || 0) : 0)
+    );
+    const prevCo2Max = Number(
+      submission.co2eMaxCredited ?? (submission.status === 'APPROVED' ? (submission.co2eGramsMax || 0) : 0)
+    );
+
+    const nowIso = new Date().toISOString();
+    const isApproving = status === 'APPROVED';
+    const wasPreviouslyRejected = submission.status === 'REJECTED' || (submission.deductedPoints || 0) > 0;
+
+    const targetBags = isApproving ? (submission.actionType === 'USED_REUSABLE_BAG' ? bagsPerReusable : 1) : 0;
+    const targetReusable = isApproving && submission.actionType === 'USED_REUSABLE_BAG' ? 1 : 0;
+    const targetActions = isApproving ? 1 : 0;
+    const targetCo2Min = targetBags * co2eMinPerBag;
+    const targetCo2Max = targetBags * co2eMaxPerBag;
+    const targetPoints = isApproving ? targetPointsIfApproved : 0;
+
+    const pointsDelta = Number((targetPoints - prevCreditedPoints).toFixed(2));
+    const actionDelta = targetActions - prevActionCredited;
+    const bagsDelta = targetBags - prevBagsCredited;
+    const reusableDelta = targetReusable - prevReusableCredited;
+    const co2MinDelta = targetCo2Min - prevCo2Min;
+    const co2MaxDelta = targetCo2Max - prevCo2Max;
+
+    const prevBalance = Number(targetUser.verifiedPoints) || 0;
+    const nextBalance = Math.max(0, Number((prevBalance + pointsDelta).toFixed(2)));
+
+    targetUser.verifiedPoints = nextBalance;
+    targetUser.verifiedActionsCount = Math.max(0, (targetUser.verifiedActionsCount || 0) + actionDelta);
+    targetUser.verifiedReusableBagUses = Math.max(0, (targetUser.verifiedReusableBagUses || 0) + reusableDelta);
+    targetUser.verifiedBagsAvoided = Math.max(0, (targetUser.verifiedBagsAvoided || 0) + bagsDelta);
+    targetUser.verifiedCo2eAvoidedGramsMin = Math.max(0, (targetUser.verifiedCo2eAvoidedGramsMin || 0) + co2MinDelta);
+    targetUser.verifiedCo2eAvoidedGramsMax = Math.max(0, (targetUser.verifiedCo2eAvoidedGramsMax || 0) + co2MaxDelta);
+
+    if (isOverride || submission.peerReviewEnabled) {
+      submission.overrideHistory = [
+        ...(submission.overrideHistory || []),
+        {
+          adminId: admin.id,
+          adminEmail: admin.email,
+          previousStatus: submission.status,
+          newStatus: status,
+          previousPoints: prevCreditedPoints,
+          newPoints: targetPoints,
+          note: reviewNote,
+          timestamp: nowIso,
+        },
+      ];
+      submission.peerReviewStatus = 'OVERRIDDEN';
+      submission.overriddenBy = admin.email;
+      submission.overriddenAt = nowIso;
+      submission.overrideNote = reviewNote;
+    }
+
+    submission.status = status;
+    submission.reviewedBy = admin.id;
+    submission.reviewerEmail = admin.email;
+    submission.reviewedAt = nowIso;
+    submission.reviewNote = reviewNote;
+    submission.pointsAwarded = targetPoints;
+    submission.bagsAvoided = targetBags;
+    submission.co2eGramsMin = targetCo2Min;
+    submission.co2eGramsMax = targetCo2Max;
+    submission.creditedPoints = targetPoints;
+    if (pointsDelta < 0) {
+      submission.deductedPoints = Number(((submission.deductedPoints || 0) + Math.abs(pointsDelta)).toFixed(2));
+    }
+    submission.currentPointsEntitlement = targetPoints;
+    submission.pointsEntitlementStatus = isApproving
+      ? 'CREDITED'
+      : prevCreditedPoints > 0
+      ? 'REVERSED'
+      : submission.pointsEntitlementStatus === 'REVERSED'
+      ? 'REVERSED'
+      : 'NONE';
+    submission.actionCredited = targetActions;
+    submission.bagsCountCredited = targetBags;
+    submission.reusableUsesCredited = targetReusable;
+    submission.co2eMinCredited = targetCo2Min;
+    submission.co2eMaxCredited = targetCo2Max;
+
+    let ledgerType: 'AWARD' | 'REVERSAL' | 'RESTORE' | 'ADJUSTMENT' = 'AWARD';
+    if (pointsDelta < 0) ledgerType = 'REVERSAL';
+    else if (pointsDelta > 0 && wasPreviouslyRejected) ledgerType = 'RESTORE';
+
+    if (pointsDelta !== 0) {
+      if (!db.pointsLedger) db.pointsLedger = [];
+      db.pointsLedger.unshift({
+        id: 'tx_' + crypto.randomUUID(),
+        userId: targetUser.id,
+        submissionId: submission.id,
+        ...(submission.challengeId ? { challengeId: submission.challengeId } : {}),
+        type: ledgerType,
+        pointsDelta,
+        balanceBefore: prevBalance,
+        balanceAfter: nextBalance,
+        reason:
+          ledgerType === 'REVERSAL'
+            ? `Points reversed after rejection${reviewNote ? `: ${reviewNote}` : ''}`
+            : ledgerType === 'RESTORE'
+            ? `Points restored upon re-approval${reviewNote ? `: ${reviewNote}` : ''}`
+            : `Approved (${isChallenge ? 'Challenge fixed' : 'Personal standard'})${reviewNote ? `: ${reviewNote}` : ''}`,
+        actorId: admin.id,
+        actorEmail: admin.email,
+        createdAt: nowIso,
+      });
+    }
+
+    logAudit(
+      admin.id,
+      admin.email,
+      isOverride
+        ? 'PEER_REVIEW_OVERRIDE'
+        : ledgerType === 'REVERSAL'
+        ? 'POINTS_REVERSED'
+        : ledgerType === 'RESTORE'
+        ? 'POINTS_RESTORED'
+        : status === 'APPROVED'
+        ? 'PROOF_APPROVED'
+        : 'PROOF_REJECTED',
+      `Submission #${submission.id} -> ${status} (${pointsDelta >= 0 ? '+' : ''}${pointsDelta} pts). Note: ${reviewNote || 'None'}`,
+      submission.id,
+      'SUBMISSION'
+    );
+
+    if (isApproving) {
+      dispatchNotification(
+        targetUser.id,
+        isOverride
+          ? 'Admin Override: Submission Approved'
+          : ledgerType === 'RESTORE'
+          ? 'Submission Re-Approved & Points Restored'
+          : 'Action Proof Approved! 🎉',
+        ledgerType === 'RESTORE'
+          ? `Your submission was re-approved and +${pointsDelta} points were restored cleanly.`
+          : `Your environmental action was verified! +${targetPoints} points awarded (${targetBags} bags avoided).`,
+        isOverride ? 'ADMIN_OVERRIDE' : ledgerType === 'RESTORE' ? 'POINTS_RESTORED' : 'ACTION_APPROVED',
+        'rank',
+        'Check Standings',
+        { submissionId: submission.id, pointsDelta }
+      );
+    } else {
+      dispatchNotification(
+        targetUser.id,
+        ledgerType === 'REVERSAL' ? 'Submission Rejected & Points Deducted' : 'Submission Review Notice ⚠️',
+        ledgerType === 'REVERSAL'
+          ? `Your previously approved submission was rejected and ${Math.abs(pointsDelta)} points were deducted.${reviewNote ? ` Note: ${reviewNote}` : ''}`
+          : `Your proof submission was reviewed: ${reviewNote || 'Evidence did not meet verification requirements.'}`,
+        ledgerType === 'REVERSAL' ? 'POINTS_DEDUCTED' : 'ACTION_REJECTED',
+        'proof',
+        'View Submissions',
+        { submissionId: submission.id, pointsDelta }
+      );
+    }
+
+    saveDatabase(db);
+    return { submission, pointsDelta };
+  }
+
+  // ADMIN: Review submission (APPROVE or REJECT - supports atomic reversal & re-approval)
   app.post('/api/admin/submissions/:id/review', requireAdmin, (req, res) => {
     try {
       const admin = (req as any).user as DbSchema['users'][0];
       const { id } = req.params;
-      const { status, reviewNote, customPoints } = req.body;
+      const { status, reviewNote } = req.body;
 
       if (!status || (status !== 'APPROVED' && status !== 'REJECTED')) {
         return res.status(400).json({ error: 'Review status must be either APPROVED or REJECTED.' });
@@ -1454,133 +2090,16 @@ async function startServer() {
         return res.status(404).json({ error: 'Submission not found.' });
       }
 
-      if (submission.status !== 'PENDING' && admin.role !== 'TOP_ADMIN') {
-        return res.status(400).json({ error: `This submission has already been reviewed (${submission.status}).` });
-      }
-
-      let targetUser = db.users.find(u => u.id === submission.userId);
-      if (!targetUser) {
-        targetUser = {
-          id: submission.userId,
-          firebaseUid: submission.userId,
-          email: submission.userEmail || `user_${submission.userId}@movement.org`,
-          fullName: submission.userName || 'Movement Member',
-          passwordHash: '',
-          salt: '',
-          role: 'REGISTERED_USER',
-          accountStatus: 'ACTIVE',
-          createdAt: new Date().toISOString(),
-          verifiedActionsCount: 0,
-          verifiedPoints: 0,
-          verifiedReusableBagUses: 0,
-          verifiedBagsAvoided: 0,
-          verifiedCo2eAvoidedGramsMin: 0,
-          verifiedCo2eAvoidedGramsMax: 0,
-        };
-        db.users.push(targetUser);
-      }
-
-      // Check self-review prevention: Users cannot review their own proof in regular flow,
-      // but Top Admin is allowed for testing and auditing
       if (submission.userId === admin.id && admin.role !== 'TOP_ADMIN') {
         return res.status(403).json({ error: 'Security policy violation: Administrators cannot review their own submissions.' });
       }
 
-      submission.status = status;
-      submission.reviewedBy = admin.id;
-      submission.reviewerEmail = admin.email;
-      submission.reviewedAt = new Date().toISOString();
-      submission.reviewNote = reviewNote ? String(reviewNote).trim() : '';
-
-      if (status === 'APPROVED') {
-        // Calculate impact based on configurable ImpactSettings
-        const settings = db.impactSettings;
-        const bagsPerReusable = settings.bagsInOneReusable || 10;
-        const co2eMin = settings.co2eMinGramsPerBag || 15;
-        const co2eMax = settings.co2eMaxGramsPerBag || 33;
-        const defaultPoints = settings.pointsPerApprovedAction || 10;
-
-        let bagsAvoided = 1;
-        let reusableUses = 0;
-
-        if (submission.actionType === 'USED_REUSABLE_BAG') {
-          reusableUses = 1;
-          bagsAvoided = bagsPerReusable;
-        } else if (submission.actionType === 'REFUSED_SINGLE_USE_BAG') {
-          reusableUses = 0;
-          bagsAvoided = 1;
-        } else {
-          // Other environmental action
-          bagsAvoided = 1;
-        }
-
-        const co2eGramsMin = bagsAvoided * co2eMin;
-        const co2eGramsMax = bagsAvoided * co2eMax;
-        const points = Number(customPoints) > 0 ? Number(customPoints) : defaultPoints;
-
-        submission.pointsAwarded = points;
-        submission.bagsAvoided = bagsAvoided;
-        submission.co2eGramsMin = co2eGramsMin;
-        submission.co2eGramsMax = co2eGramsMax;
-
-        // Increment target user's verified metrics ONLY on official approval!
-        targetUser.verifiedActionsCount = (targetUser.verifiedActionsCount || 0) + 1;
-        targetUser.verifiedPoints = (targetUser.verifiedPoints || 0) + points;
-        targetUser.verifiedReusableBagUses = (targetUser.verifiedReusableBagUses || 0) + reusableUses;
-        targetUser.verifiedBagsAvoided = (targetUser.verifiedBagsAvoided || 0) + bagsAvoided;
-        targetUser.verifiedCo2eAvoidedGramsMin = (targetUser.verifiedCo2eAvoidedGramsMin || 0) + co2eGramsMin;
-        targetUser.verifiedCo2eAvoidedGramsMax = (targetUser.verifiedCo2eAvoidedGramsMax || 0) + co2eGramsMax;
-
-        logAudit(
-          admin.id,
-          admin.email,
-          'PROOF_APPROVED',
-          `Approved proof #${submission.id} for user ${targetUser.email}. Awarded ${points} points, ${bagsAvoided} bags avoided, ${co2eGramsMin}-${co2eGramsMax}g CO2e avoided. Note: ${submission.reviewNote || 'None'}`,
-          submission.id,
-          'SUBMISSION'
-        );
-
-        // Dispatch notification to submitter
-        dispatchNotification(
-          targetUser.id,
-          'Action Proof Approved! 🎉',
-          `Your environmental action was verified! +${points} points awarded. ${bagsAvoided} single-use bags avoided. Keep leading the movement!`,
-          'ACTION_APPROVED',
-          'rank',
-          'Check Standings'
-        );
-      } else {
-        // REJECTED
-        submission.pointsAwarded = 0;
-        submission.bagsAvoided = 0;
-        submission.co2eGramsMin = 0;
-        submission.co2eGramsMax = 0;
-
-        logAudit(
-          admin.id,
-          admin.email,
-          'PROOF_REJECTED',
-          `Rejected proof #${submission.id} for user ${targetUser.email}. Note: ${submission.reviewNote || 'None'}`,
-          submission.id,
-          'SUBMISSION'
-        );
-
-        // Dispatch feedback notification to submitter
-        dispatchNotification(
-          targetUser.id,
-          'Submission Review Notice ⚠️',
-          `Your proof submission was reviewed: ${submission.reviewNote || 'Evidence was unclear or missing reusable bag usage.'}`,
-          'ACTION_REJECTED',
-          'proof',
-          'Submit New Proof'
-        );
-      }
-
-      saveDatabase(db);
+      const cleanNote = reviewNote ? String(reviewNote).trim() : '';
+      const result = applyAdminSubmissionDecision(submission, status, admin, cleanNote, false);
 
       res.json({
-        submission,
-        message: `Submission successfully ${status.toLowerCase()}.`,
+        submission: result.submission,
+        message: `Submission ${status.toLowerCase()} cleanly (${result.pointsDelta >= 0 ? '+' : ''}${result.pointsDelta} pts).`,
       });
     } catch (err: any) {
       console.error('Review error:', err);
@@ -1588,39 +2107,372 @@ async function startServer() {
     }
   });
 
+  // ADMIN & TOP ADMIN: Override Peer Review Outcome (Feature 10)
+  app.post('/api/admin/submissions/:id/override', requireAdmin, (req, res) => {
+    try {
+      const admin = (req as any).user as DbSchema['users'][0];
+      const { id } = req.params;
+      const { status, reviewNote } = req.body;
+
+      if (!status || (status !== 'APPROVED' && status !== 'REJECTED')) {
+        return res.status(400).json({ error: 'Override decision must be APPROVED or REJECTED.' });
+      }
+
+      const submission = db.submissions.find(s => s.id === id);
+      if (!submission) {
+        return res.status(404).json({ error: 'Submission not found.' });
+      }
+
+      const cleanNote = reviewNote ? String(reviewNote).trim() : 'Administrative override applied';
+      const result = applyAdminSubmissionDecision(submission, status, admin, cleanNote, true);
+
+      res.json({
+        submission: result.submission,
+        message: `Peer review overridden to ${status}. Balance adjusted by ${result.pointsDelta >= 0 ? '+' : ''}${result.pointsDelta} pts.`,
+      });
+    } catch (err: any) {
+      console.error('Override error:', err);
+      res.status(500).json({ error: 'Failed to apply admin override.' });
+    }
+  });
+
+  // PEER REVIEW: Fair Assignment Queue + Participant Obligation Progress (Features 8 & 9)
+  app.get('/api/peer-reviews/queue', requireAuth, (req, res) => {
+    const user = (req as any).user as DbSchema['users'][0];
+    const challengeIdFilter = typeof req.query.challengeId === 'string' ? req.query.challengeId : undefined;
+    const allVotes = db.peerReviews || [];
+
+    const obligations: Record<string, { completed: number; required: number; challengeTitle: string }> = {};
+    const myChallengeIds = new Set(
+      db.submissions
+        .filter((s) => s.userId === user.id && s.peerReviewEnabled && s.challengeId)
+        .map((s) => s.challengeId!)
+    );
+
+    myChallengeIds.forEach((cId) => {
+      const ch = db.challenges.find((c) => c.id === cId);
+      const completed = allVotes.filter((v) => v.reviewerId === user.id && v.challengeId === cId).length;
+      obligations[cId] = {
+        completed,
+        required: 5,
+        challengeTitle: ch?.title || 'Challenge',
+      };
+    });
+
+    const assignments = db.submissions
+      .filter((s) => {
+        if (!s.peerReviewEnabled || !s.challengeId) return false;
+        if (challengeIdFilter && s.challengeId !== challengeIdFilter) return false;
+        if (s.userId === user.id) return false;
+        if (s.peerReviewStatus === 'OVERRIDDEN') return false;
+        const completed = s.peerReviewCompletedCount ?? (s.peerReviewVotes?.length || 0);
+        if (completed >= 5) return false;
+        const alreadyVoted = (s.peerReviewVotes || []).some((v) => v.reviewerId === user.id);
+        return !alreadyVoted;
+      })
+      .sort((a, b) => {
+        const countA = a.peerReviewCompletedCount ?? (a.peerReviewVotes?.length || 0);
+        const countB = b.peerReviewCompletedCount ?? (b.peerReviewVotes?.length || 0);
+        if (countA !== countB) return countA - countB;
+        return new Date(a.submittedAt).getTime() - new Date(b.submittedAt).getTime();
+      })
+      .map((s) => ({
+        submission: s,
+        challengeTitle: s.challengeTitle || db.challenges.find((c) => c.id === s.challengeId)?.title || 'Challenge',
+        completedReviews: s.peerReviewCompletedCount ?? (s.peerReviewVotes?.length || 0),
+        maxReviews: 5,
+      }));
+
+    res.json({ assignments, obligations });
+  });
+
+  // PEER REVIEW: Submit Immutable Decision (APPROVE / REJECT) + 4..5 Review Formula + 5-Review Obligation Gate
+  app.post('/api/submissions/:id/peer-review', requireAuth, (req, res) => {
+    try {
+      const reviewer = (req as any).user as DbSchema['users'][0];
+      const { id } = req.params;
+      const { decision, comment } = req.body;
+
+      if (decision !== 'APPROVE' && decision !== 'REJECT') {
+        return res.status(400).json({ error: 'Peer review decision must be APPROVE or REJECT.' });
+      }
+
+      const submission = db.submissions.find((s) => s.id === id);
+      if (!submission) {
+        return res.status(404).json({ error: 'Submission not found.' });
+      }
+      if (!submission.peerReviewEnabled || !submission.challengeId) {
+        return res.status(400).json({ error: 'Peer review is not enabled for this submission.' });
+      }
+      if (submission.userId === reviewer.id) {
+        return res.status(403).json({ error: 'You cannot review your own submission.' });
+      }
+      if (submission.peerReviewStatus === 'OVERRIDDEN') {
+        return res.status(409).json({ error: 'This submission has already been finalized by an admin override.' });
+      }
+
+      const currentVotes = submission.peerReviewVotes || [];
+      if (currentVotes.some((v) => v.reviewerId === reviewer.id)) {
+        return res.status(409).json({ error: 'You have already reviewed this submission. Decisions cannot be edited.' });
+      }
+      if (currentVotes.length >= 5) {
+        return res.status(409).json({ error: 'This submission has reached the maximum of 5 peer reviews.' });
+      }
+
+      const nowIso = new Date().toISOString();
+      const newVote = {
+        id: `${submission.id}_${reviewer.id}`,
+        submissionId: submission.id,
+        challengeId: submission.challengeId,
+        reviewerId: reviewer.id,
+        reviewerName: reviewer.fullName,
+        decision: decision as 'APPROVE' | 'REJECT',
+        ...(comment ? { comment: String(comment).trim() } : {}),
+        createdAt: nowIso,
+      };
+
+      submission.peerReviewVotes = [...currentVotes, newVote];
+      submission.peerReviewCompletedCount = submission.peerReviewVotes.length;
+      submission.peerReviewApprovalCount = submission.peerReviewVotes.filter((v) => v.decision === 'APPROVE').length;
+      submission.peerReviewRejectionCount = submission.peerReviewVotes.filter((v) => v.decision === 'REJECT').length;
+
+      if (!db.peerReviews) db.peerReviews = [];
+      db.peerReviews.push(newVote);
+
+      const settings = db.impactSettings;
+      const bagsPerReusable = settings.bagsInOneReusable || 10;
+      const co2eMinPerBag = settings.co2eMinGramsPerBag || 15;
+      const co2eMaxPerBag = settings.co2eMaxGramsPerBag || 33;
+
+      const helperApplyPeerCredit = (sub: DbSchema['submissions'][0], reason: string) => {
+        const submitter = db.users.find((u) => u.id === sub.userId);
+        if (!submitter) return 0;
+
+        const earned = Number(sub.calculatedPeerPoints || 0);
+        const prevCredited = Number(sub.creditedPoints || 0);
+        const delta = Number((earned - prevCredited).toFixed(2));
+
+        const targetBags = earned > 0 ? (sub.actionType === 'USED_REUSABLE_BAG' ? bagsPerReusable : 1) : 0;
+        const targetReusable = earned > 0 && sub.actionType === 'USED_REUSABLE_BAG' ? 1 : 0;
+        const targetActions = earned > 0 ? 1 : 0;
+        const targetCo2Min = targetBags * co2eMinPerBag;
+        const targetCo2Max = targetBags * co2eMaxPerBag;
+
+        const prevBal = Number(submitter.verifiedPoints) || 0;
+        const nextBal = Math.max(0, Number((prevBal + delta).toFixed(2)));
+
+        submitter.verifiedPoints = nextBal;
+        submitter.verifiedActionsCount = Math.max(0, (submitter.verifiedActionsCount || 0) + (targetActions - (sub.actionCredited || 0)));
+        submitter.verifiedReusableBagUses = Math.max(0, (submitter.verifiedReusableBagUses || 0) + (targetReusable - (sub.reusableUsesCredited || 0)));
+        submitter.verifiedBagsAvoided = Math.max(0, (submitter.verifiedBagsAvoided || 0) + (targetBags - (sub.bagsCountCredited || 0)));
+        submitter.verifiedCo2eAvoidedGramsMin = Math.max(0, (submitter.verifiedCo2eAvoidedGramsMin || 0) + (targetCo2Min - (sub.co2eMinCredited || 0)));
+        submitter.verifiedCo2eAvoidedGramsMax = Math.max(0, (submitter.verifiedCo2eAvoidedGramsMax || 0) + (targetCo2Max - (sub.co2eMaxCredited || 0)));
+
+        sub.status = earned > 0 ? 'APPROVED' : 'REJECTED';
+        sub.peerReviewStatus = (sub.peerReviewCompletedCount || 0) >= 5 ? 'FINALIZED' : 'INITIAL_CALCULATED';
+        sub.pointsEntitlementStatus = earned > 0 ? 'CREDITED' : 'NONE';
+        sub.creditedPoints = earned;
+        sub.currentPointsEntitlement = earned;
+        sub.pointsAwarded = earned;
+        sub.bagsAvoided = targetBags;
+        sub.co2eGramsMin = targetCo2Min;
+        sub.co2eGramsMax = targetCo2Max;
+        sub.actionCredited = targetActions;
+        sub.bagsCountCredited = targetBags;
+        sub.reusableUsesCredited = targetReusable;
+        sub.co2eMinCredited = targetCo2Min;
+        sub.co2eMaxCredited = targetCo2Max;
+
+        if (delta !== 0) {
+          if (!db.pointsLedger) db.pointsLedger = [];
+          db.pointsLedger.unshift({
+            id: 'tx_' + crypto.randomUUID(),
+            userId: submitter.id,
+            submissionId: sub.id,
+            challengeId: sub.challengeId,
+            type: prevCredited > 0 ? 'ADJUSTMENT' : 'AWARD',
+            pointsDelta: delta,
+            balanceBefore: prevBal,
+            balanceAfter: nextBal,
+            reason,
+            actorId: reviewer.id,
+            actorEmail: reviewer.email,
+            createdAt: nowIso,
+          });
+        }
+        return delta;
+      };
+
+      // Evaluate target submission scoring once completedCount >= 4
+      const completedCount = submission.peerReviewCompletedCount;
+      if (completedCount >= 4) {
+        const linkedCh = db.challenges.find((c) => c.id === submission.challengeId);
+        const originalPoints = Number(submission.originalChallengePoints ?? linkedCh?.pointsReward ?? 15);
+        const approvals = submission.peerReviewApprovalCount;
+        submission.calculatedPeerPoints = Number(((approvals / completedCount) * originalPoints).toFixed(2));
+        submission.currentPointsEntitlement = submission.calculatedPeerPoints;
+
+        const submitterObligationCount = (db.peerReviews || []).filter(
+          (v) => v.reviewerId === submission.userId && v.challengeId === submission.challengeId
+        ).length;
+
+        if (submitterObligationCount >= 5) {
+          const hadInitial = (submission.creditedPoints || 0) > 0;
+          const delta = helperApplyPeerCredit(
+            submission,
+            `Peer review formula: (${approvals}/${completedCount}) × ${originalPoints} pts`
+          );
+          dispatchNotification(
+            submission.userId,
+            completedCount === 5 && hadInitial ? 'Peer Review Score Updated' : 'Challenge Points Awarded! 🎉',
+            completedCount === 5 && hadInitial
+              ? `A 5th peer review recalculated your score to ${submission.calculatedPeerPoints} pts (${approvals}/5 approvals). Balance adjusted by ${delta >= 0 ? '+' : ''}${delta} pts.`
+              : `Your challenge proof received ${approvals}/${completedCount} peer approvals and earned ${submission.calculatedPeerPoints} points!`,
+            'POINTS_AWARDED',
+            'rank',
+            'View Standings',
+            { submissionId: submission.id }
+          );
+        } else {
+          submission.peerReviewStatus = 'AWAITING_OBLIGATION';
+          submission.pointsEntitlementStatus = 'PENDING_OBLIGATION';
+          dispatchNotification(
+            submission.userId,
+            'Peer Reviews Complete — Complete Your 5 Reviews',
+            `Your submission calculated ${submission.calculatedPeerPoints} pts (${approvals}/${completedCount} approvals). Complete ${5 - submitterObligationCount} more peer review(s) to unlock your points!`,
+            'REVIEW_OBLIGATION',
+            'challenges',
+            'Complete Reviews',
+            { submissionId: submission.id }
+          );
+        }
+      }
+
+      // Check reviewer's own obligation count in this challenge & release held submissions if >= 5
+      const reviewerObligationCount = (db.peerReviews || []).filter(
+        (v) => v.reviewerId === reviewer.id && v.challengeId === submission.challengeId
+      ).length;
+
+      let releasedCount = 0;
+      if (reviewerObligationCount >= 5) {
+        const heldOwnSubs = db.submissions.filter(
+          (s) =>
+            s.userId === reviewer.id &&
+            s.challengeId === submission.challengeId &&
+            s.pointsEntitlementStatus === 'PENDING_OBLIGATION' &&
+            s.peerReviewStatus !== 'OVERRIDDEN' &&
+            (s.peerReviewCompletedCount || 0) >= 4
+        );
+
+        heldOwnSubs.forEach((heldSub) => {
+          helperApplyPeerCredit(
+            heldSub,
+            'Mandatory 5 peer reviews completed; held challenge points released.'
+          );
+          releasedCount += 1;
+          dispatchNotification(
+            reviewer.id,
+            'Challenge Points Unlocked! 🎉',
+            `You completed 5 peer reviews and unlocked ${heldSub.calculatedPeerPoints || 0} points!`,
+            'POINTS_AWARDED',
+            'rank',
+            'Check Standings',
+            { submissionId: heldSub.id }
+          );
+        });
+      }
+
+      logAudit(
+        reviewer.id,
+        reviewer.email,
+        'PEER_REVIEW_SUBMITTED',
+        `Reviewed submission #${submission.id} (${decision}). Completed reviews: ${submission.peerReviewCompletedCount}/5.`,
+        submission.id,
+        'SUBMISSION'
+      );
+
+      saveDatabase(db);
+      res.json({
+        submission,
+        reviewerObligationCount,
+        releasedCount,
+        message:
+          releasedCount > 0
+            ? 'Review recorded! You reached 5 reviews and unlocked your challenge points.'
+            : `Peer review recorded (${reviewerObligationCount}/5 completed).`,
+      });
+    } catch (err: any) {
+      console.error('Peer review error:', err);
+      res.status(500).json({ error: 'Failed to submit peer review.' });
+    }
+  });
+
   // ----------------------------------------------------
-  // CHALLENGES (TOP ADMIN & PUBLIC)
+  // CHALLENGES (ADMIN & TOP ADMIN MANAGEMENT, 7-DAY AUTO EXPIRATION)
   // ----------------------------------------------------
 
-  // Public: Get challenges
+  // Public: Get challenges (with 7-day auto-expiration sweep)
   app.get('/api/challenges', (req, res) => {
-    // Return all challenges
+    sweepChallengeExpirations();
     res.json({ challenges: db.challenges });
   });
 
-  // TOP ADMIN: Create challenge
-  app.post('/api/admin/challenges', requireTopAdmin, (req, res) => {
+  // ADMIN & TOP ADMIN: Create challenge (7-day fixed duration; peerReviewEnabled strictly Top Admin only)
+  app.post('/api/admin/challenges', requireAdmin, (req, res) => {
     try {
       const admin = (req as any).user as DbSchema['users'][0];
-      const { title, description, startDate, endDate, rules, requiredActions, pointsReward, eligibilityRequirements, status } = req.body;
+      const {
+        title,
+        description,
+        startDate,
+        rules,
+        requiredActions,
+        pointsReward,
+        eligibilityRequirements,
+        eligibleCategories,
+        peerReviewEnabled,
+        status,
+      } = req.body;
 
       if (!title || !description) {
         return res.status(400).json({ error: 'Challenge title and description are required.' });
       }
 
+      const startIso = startDate ? new Date(startDate).toISOString() : new Date().toISOString();
+      const sevenDayEndIso = new Date(new Date(startIso).getTime() + SEVEN_DAYS_MS).toISOString();
+      const parsedCategories = Array.isArray(eligibleCategories)
+        ? eligibleCategories.filter((c) => VALID_MEMBERSHIP_CATEGORIES.includes(c))
+        : [...VALID_MEMBERSHIP_CATEGORIES];
+
+      // Feature 7: Only Top Admin can enable peer review on creation
+      const canEnablePeerReview = admin.role === 'TOP_ADMIN' ? Boolean(peerReviewEnabled) : false;
+
+      const startMs = new Date(startIso).getTime();
+      const initialStatus =
+        status === 'INACTIVE'
+          ? 'INACTIVE'
+          : startMs > Date.now()
+          ? 'UPCOMING'
+          : 'ACTIVE';
+
       const newChallenge: DbSchema['challenges'][0] = {
         id: 'chal_' + crypto.randomUUID(),
         title: String(title).trim(),
-        description: String(description).trim(),
-        startDate: startDate || new Date().toISOString(),
-        endDate: endDate || new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+        description: String(description),
+        startDate: startIso,
+        endDate: sevenDayEndIso,
         rules: Array.isArray(rules) ? rules : (rules ? String(rules).split('\n').filter(Boolean) : []),
         requiredActions: Array.isArray(requiredActions) ? requiredActions : (requiredActions ? String(requiredActions).split('\n').filter(Boolean) : []),
         pointsReward: Number(pointsReward) || 50,
-        eligibilityRequirements: eligibilityRequirements ? String(eligibilityRequirements).trim() : 'Open to all registered movement members with verified reusable bag proof.',
-        status: status || 'ACTIVE',
+        eligibilityRequirements: eligibilityRequirements
+          ? String(eligibilityRequirements).trim()
+          : `Eligible: ${parsedCategories.join(', ')}`,
+        eligibleCategories: parsedCategories.length > 0 ? parsedCategories : [...VALID_MEMBERSHIP_CATEGORIES],
+        peerReviewEnabled: canEnablePeerReview,
+        status: initialStatus,
         createdAt: new Date().toISOString(),
         createdBy: admin.email,
+        renewalCount: 0,
       };
 
       db.challenges.unshift(newChallenge);
@@ -1629,20 +2481,31 @@ async function startServer() {
         admin.id,
         admin.email,
         'CHALLENGE_CREATED',
-        `Created challenge "${newChallenge.title}" with ${newChallenge.pointsReward} reward points.`,
+        `Created 7-day challenge "${newChallenge.title}" (${newChallenge.pointsReward} pts, Eligible: ${newChallenge.eligibleCategories?.join(', ')}, PeerReview: ${newChallenge.peerReviewEnabled ? 'ON' : 'OFF'}).`,
         newChallenge.id,
         'CHALLENGE'
       );
 
+      dispatchNotification(
+        'ALL',
+        `New Challenge: ${newChallenge.title} 🌱`,
+        `Earn ${newChallenge.pointsReward} points over the next 7 days! Eligible: ${newChallenge.eligibleCategories?.join(', ')}.`,
+        'NEW_CHALLENGE',
+        'challenges',
+        'View Challenge',
+        { challengeId: newChallenge.id },
+        `new_chal_${newChallenge.id}`
+      );
+
       saveDatabase(db);
-      res.status(201).json({ challenge: newChallenge, message: 'Challenge created.' });
+      res.status(201).json({ challenge: newChallenge, message: '7-day challenge created.' });
     } catch (err: any) {
       res.status(500).json({ error: 'Failed to create challenge.' });
     }
   });
 
-  // TOP ADMIN: Update challenge
-  app.put('/api/admin/challenges/:id', requireTopAdmin, (req, res) => {
+  // ADMIN & TOP ADMIN: Update challenge (peerReviewEnabled toggle strictly protected for Top Admin only)
+  app.put('/api/admin/challenges/:id', requireAdmin, (req, res) => {
     const admin = (req as any).user as DbSchema['users'][0];
     const { id } = req.params;
     const challenge = db.challenges.find(c => c.id === id);
@@ -1651,28 +2514,92 @@ async function startServer() {
       return res.status(404).json({ error: 'Challenge not found.' });
     }
 
-    const { title, description, startDate, endDate, rules, requiredActions, pointsReward, eligibilityRequirements, status } = req.body;
+    const {
+      title,
+      description,
+      startDate,
+      rules,
+      requiredActions,
+      pointsReward,
+      eligibilityRequirements,
+      eligibleCategories,
+      peerReviewEnabled,
+      status,
+    } = req.body;
+
     if (title) challenge.title = String(title).trim();
-    if (description) challenge.description = String(description).trim();
-    if (startDate) challenge.startDate = startDate;
-    if (endDate) challenge.endDate = endDate;
+    if (description) challenge.description = String(description);
+    if (startDate) {
+      challenge.startDate = new Date(startDate).toISOString();
+      challenge.endDate = new Date(new Date(challenge.startDate).getTime() + SEVEN_DAYS_MS).toISOString();
+    }
     if (rules !== undefined) challenge.rules = Array.isArray(rules) ? rules : String(rules).split('\n').filter(Boolean);
     if (requiredActions !== undefined) challenge.requiredActions = Array.isArray(requiredActions) ? requiredActions : String(requiredActions).split('\n').filter(Boolean);
     if (pointsReward !== undefined) challenge.pointsReward = Number(pointsReward);
     if (eligibilityRequirements !== undefined) challenge.eligibilityRequirements = String(eligibilityRequirements).trim();
+    if (Array.isArray(eligibleCategories)) {
+      const cleaned = eligibleCategories.filter((c) => VALID_MEMBERSHIP_CATEGORIES.includes(c));
+      if (cleaned.length > 0) challenge.eligibleCategories = cleaned;
+    }
+    // Feature 7: Strictly ignore/forbid peerReviewEnabled edits by non-Top Admins
+    if (peerReviewEnabled !== undefined && admin.role === 'TOP_ADMIN') {
+      challenge.peerReviewEnabled = Boolean(peerReviewEnabled);
+    }
     if (status) challenge.status = status;
 
     logAudit(
       admin.id,
       admin.email,
       'CHALLENGE_UPDATED',
-      `Updated challenge "${challenge.title}" (Status: ${challenge.status}).`,
+      `Updated challenge "${challenge.title}" (Status: ${challenge.status}, PeerReview: ${challenge.peerReviewEnabled ? 'ON' : 'OFF'}).`,
       challenge.id,
       'CHALLENGE'
     );
 
     saveDatabase(db);
     res.json({ challenge, message: 'Challenge updated.' });
+  });
+
+  // ADMIN & TOP ADMIN: Renew Challenge for another 7-day window (Feature 5)
+  app.post('/api/admin/challenges/:id/renew', requireAdmin, (req, res) => {
+    const admin = (req as any).user as DbSchema['users'][0];
+    const { id } = req.params;
+    const challenge = db.challenges.find(c => c.id === id);
+
+    if (!challenge) {
+      return res.status(404).json({ error: 'Challenge not found.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    challenge.startDate = nowIso;
+    challenge.endDate = new Date(Date.now() + SEVEN_DAYS_MS).toISOString();
+    challenge.status = 'ACTIVE';
+    challenge.renewedAt = nowIso;
+    challenge.renewedBy = admin.email;
+    challenge.renewalCount = (challenge.renewalCount || 0) + 1;
+
+    logAudit(
+      admin.id,
+      admin.email,
+      'CHALLENGE_RENEWED',
+      `Renewed challenge "${challenge.title}" for a fresh 7-day cycle (#${challenge.renewalCount}).`,
+      challenge.id,
+      'CHALLENGE'
+    );
+
+    dispatchNotification(
+      'ALL',
+      `Challenge Renewed: ${challenge.title} 🔄`,
+      `"${challenge.title}" has been renewed for a fresh 7-day cycle (${challenge.pointsReward} pts)!`,
+      'CHALLENGE_RENEWED',
+      'challenges',
+      'Join Challenge',
+      { challengeId: challenge.id, renewalCount: challenge.renewalCount },
+      `chal_renewed_${challenge.id}_${challenge.renewalCount}`
+    );
+
+    saveDatabase(db);
+    res.json({ challenge, message: 'Challenge renewed for a new 7-day period.' });
   });
 
   // TOP ADMIN: Delete challenge
@@ -2277,6 +3204,7 @@ async function startServer() {
         verifiedBagsAvoided: u.verifiedBagsAvoided,
         profileImageUrl: u.profileImageUrl || u.avatarUrl,
         bio: u.bio,
+        membershipCategory: u.membershipCategory,
       }));
 
     res.json({ leaderboard: verifiedUsers });
@@ -2290,12 +3218,12 @@ async function startServer() {
     if (!target) {
       return res.status(404).json({ error: 'User profile not found.' });
     }
-    // Strict privacy boundary: do not return email, passwordHash, salt, or private tokens
     res.json({
       user: {
         id: target.id,
         fullName: target.fullName,
         role: target.role,
+        membershipCategory: target.membershipCategory,
         profileImageUrl: target.profileImageUrl || target.avatarUrl,
         bio: target.bio || '',
         createdAt: target.createdAt,
@@ -2321,13 +3249,14 @@ async function startServer() {
 
   app.post('/api/community/posts', requireAuth, (req, res) => {
     const user = (req as any).user as DbSchema['users'][0];
-    const { title, content, category, imageUrl, videoUrl, mediaType } = req.body;
+    const { title, content, category, imageUrl, videoUrl, mediaType, userMembershipCategory } = req.body;
 
     if (!title || !content) {
       return res.status(400).json({ error: 'Title and content are required.' });
     }
 
     const resolvedMediaType = mediaType || (videoUrl ? 'video' : imageUrl ? 'image' : undefined);
+    const resolvedCategory = user.membershipCategory || userMembershipCategory;
 
     const newPost: DbSchema['communityPosts'][0] = {
       id: 'post_' + crypto.randomUUID(),
@@ -2335,6 +3264,7 @@ async function startServer() {
       userName: user.fullName,
       userRole: user.role,
       userProfileImageUrl: req.body.userProfileImageUrl || user.profileImageUrl || user.avatarUrl,
+      ...(resolvedCategory ? { userMembershipCategory: resolvedCategory } : {}),
       title: String(title).trim(),
       content: String(content).trim(),
       category: category || 'DISCUSSION',
@@ -2349,7 +3279,6 @@ async function startServer() {
 
     db.communityPosts.unshift(newPost);
 
-    // Broadcast community activity notification to other movement members
     dispatchNotification(
       'ALL',
       `New Discussion: "${newPost.title}" 💬`,
@@ -2423,7 +3352,6 @@ async function startServer() {
       return res.status(403).json({ error: 'Forbidden. Top Admins, Admins, and the author may delete this message.' });
     }
 
-    // Top Admin and admin can delete any message, but admin CANNOT delete Top Admin message
     const isPostByTopAdmin = post.userRole === 'TOP_ADMIN';
     if (!isTopAdmin && isActiveAdmin && isPostByTopAdmin) {
       return res.status(403).json({ error: 'Security restriction: Administrators cannot delete messages published by Top Admin.' });
@@ -2450,6 +3378,7 @@ async function startServer() {
         id: u.id,
         fullName: u.fullName,
         role: u.role,
+        membershipCategory: u.membershipCategory,
         profileImageUrl: u.profileImageUrl || u.avatarUrl,
         avatarUrl: u.avatarUrl,
         bio: u.bio || '',
@@ -2473,11 +3402,42 @@ async function startServer() {
   });
 
   // ----------------------------------------------------
-  // NOTIFICATIONS (USER & COMMUNITY ACTIVITY)
+  // NOTIFICATIONS & FCM PUSH TOKEN ROUTES
   // ----------------------------------------------------
+
+  // Register FCM Web Push Token for Mobile & Browser Alerts
+  app.post('/api/notifications/register-token', requireAuth, (req, res) => {
+    const user = (req as any).user as DbSchema['users'][0];
+    const { token } = req.body;
+    if (!token || typeof token !== 'string' || token.length < 20) {
+      return res.status(400).json({ error: 'Valid push token is required.' });
+    }
+    if (!db.pushTokens) db.pushTokens = {};
+    const existing = db.pushTokens[user.id] || [];
+    if (!existing.includes(token)) {
+      db.pushTokens[user.id] = [...existing, token].slice(-5);
+    }
+    user.pushNotificationsEnabled = true;
+    saveDatabase(db);
+    res.json({ success: true, message: 'Device push token registered.' });
+  });
+
+  app.post('/api/notifications/unregister-token', requireAuth, (req, res) => {
+    const user = (req as any).user as DbSchema['users'][0];
+    const { token } = req.body;
+    if (db.pushTokens && db.pushTokens[user.id]) {
+      db.pushTokens[user.id] = token
+        ? db.pushTokens[user.id].filter((t) => t !== token)
+        : [];
+    }
+    user.pushNotificationsEnabled = false;
+    saveDatabase(db);
+    res.json({ success: true });
+  });
 
   // Get notifications for current user (plus global broadcast notifications)
   app.get('/api/notifications', async (req, res) => {
+    sweepChallengeExpirations();
     const authUser = await getAuthUser(req);
     const userId = authUser?.id || '';
 
@@ -2485,7 +3445,6 @@ async function startServer() {
       n => n.userId === 'ALL' || (userId && n.userId === userId)
     );
 
-    // Sort by createdAt descending
     const sorted = [...list].sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
     );

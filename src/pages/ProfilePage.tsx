@@ -3,6 +3,7 @@ import { useAuth } from '../services/auth/AuthContext';
 import { EmptyState } from '../components/EmptyState';
 import { api } from '../services/api';
 import { getUserBadges, MovementBadge } from '../utils/badgeUtils';
+import { MembershipBadgeIcon } from '../components/MembershipBadgeIcon';
 import {
   User as UserIcon,
   Mail,
@@ -280,6 +281,15 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                 >
                   {isTopAdmin ? 'Top Admin' : isAdmin ? 'Admin' : 'Member'}
                 </span>
+                {user.membershipCategory && (
+                  <MembershipBadgeIcon category={user.membershipCategory} showLabel size="sm" />
+                )}
+                {user.termsAccepted && (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#dce8d8]/60 text-[#365646] border border-[#c4d9bf]">
+                    <CheckCircle2 className="w-2.5 h-2.5" />
+                    <span>Rules &amp; Terms{user.termsVersion ? ` (${user.termsVersion})` : ''}</span>
+                  </span>
+                )}
               </div>
 
               {/* Short Bio */}

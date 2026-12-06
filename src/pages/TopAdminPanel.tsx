@@ -10,12 +10,22 @@ import {
   User,
   SystemStats,
   ProofSubmission,
+  MembershipCategory,
   DEFAULT_ORGANIZATION_PROFILE,
 } from '../types';
 import { useAuth } from '../services/auth/AuthContext';
 import { api } from '../services/api';
 import { EmptyState } from '../components/EmptyState';
 import { ImageModal } from '../components/ImageModal';
+import { FormattedDescription } from '../components/FormattedDescription';
+import { MembershipBadgeIcon } from '../components/MembershipBadgeIcon';
+import { MEMBERSHIP_CATEGORIES } from '../utils/communityPolicy';
+import {
+  computeSevenDayEndDate,
+  isChallengeExpired,
+  getChallengeRemainingLabel,
+  formatEligibleCategoriesLabel,
+} from '../utils/challengeUtils';
 import {
   ShieldAlert,
   Award,
@@ -46,12 +56,17 @@ import {
   Clock,
   CheckCircle,
   XCircle,
+  Scale,
+  Calendar,
+  ToggleLeft,
+  ToggleRight,
 } from 'lucide-react';
 import {
   saveOrgProfileToFirestore,
   fetchOrgProfileFromFirestore,
   fetchRegisteredUsersFromFirestore,
   saveChallengeToFirestore,
+  renewChallengeInFirestore,
   deleteChallengeFromFirestore,
   savePrizeToFirestore,
   deletePrizeFromFirestore,
@@ -110,6 +125,12 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   const [quickReviewPoints, setQuickReviewPoints] = useState<number>(10);
   const [isProcessingReview, setIsProcessingReview] = useState(false);
 
+  // Peer review override modal state
+  const [overrideModalSub, setOverrideModalSub] = useState<ProofSubmission | null>(null);
+  const [overrideStatus, setOverrideStatus] = useState<'APPROVED' | 'REJECTED'>('APPROVED');
+  const [overrideNote, setOverrideNote] = useState<string>('');
+  const [isProcessingOverride, setIsProcessingOverride] = useState(false);
+
   // Organization Logo Upload & Preview State
   const [logoPreview, setLogoPreview] = useState<string | null>(null);
   const [isUploadingLogo, setIsUploadingLogo] = useState(false);
@@ -118,13 +139,18 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // New challenge form state
+  // New challenge form state (7-day duration + eligibility + Top-Admin-only Peer Review toggle)
   const [showChallengeForm, setShowChallengeForm] = useState(false);
+  const [renewingChallengeId, setRenewingChallengeId] = useState<string | null>(null);
+  const [togglingPeerChallengeId, setTogglingPeerChallengeId] = useState<string | null>(null);
   const [challengeForm, setChallengeForm] = useState<Partial<Challenge>>({
     title: '',
     description: '',
-    pointsReward: 25,
-    eligibilityRequirements: 'All registered members',
+    startDate: new Date().toISOString().split('T')[0],
+    pointsReward: 15,
+    eligibleCategories: [...MEMBERSHIP_CATEGORIES],
+    eligibilityRequirements: MEMBERSHIP_CATEGORIES.join(', '),
+    peerReviewEnabled: false,
     status: 'ACTIVE',
     rules: ['Must use reusable bags during shopping', 'Photo must show bag in practical use'],
     requiredActions: ['Use reusable bag for grocery or retail trip', 'Submit clear photographic proof'],
@@ -266,22 +292,60 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   };
 
   // Challenge Handlers
+  const toggleFormCategory = (cat: MembershipCategory) => {
+    setChallengeForm((prev) => {
+      const current = Array.isArray(prev.eligibleCategories) ? prev.eligibleCategories : [];
+      const next = current.includes(cat)
+        ? current.filter((c) => c !== cat)
+        : [...current, cat];
+      return {
+        ...prev,
+        eligibleCategories: next,
+        eligibilityRequirements: formatEligibleCategoriesLabel(next),
+      };
+    });
+  };
+
   const handleSaveChallenge = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!challengeForm.title || !challengeForm.description) return;
+    if (!challengeForm.title?.trim() || !challengeForm.description?.trim()) return;
+    const selectedCategories =
+      Array.isArray(challengeForm.eligibleCategories) && challengeForm.eligibleCategories.length > 0
+        ? challengeForm.eligibleCategories
+        : [...MEMBERSHIP_CATEGORIES];
+
+    const startDateVal = challengeForm.startDate || new Date().toISOString().split('T')[0];
+    const endDateIso = computeSevenDayEndDate(startDateVal);
+    const isFuture = new Date(startDateVal).getTime() > Date.now();
+    const payload: Partial<Challenge> = {
+      ...challengeForm,
+      title: challengeForm.title.trim(),
+      description: challengeForm.description,
+      startDate: startDateVal,
+      endDate: endDateIso,
+      durationDays: 7,
+      pointsReward: Number(challengeForm.pointsReward) || 15,
+      eligibleCategories: selectedCategories,
+      eligibilityRequirements: formatEligibleCategoriesLabel(selectedCategories),
+      peerReviewEnabled: Boolean(challengeForm.peerReviewEnabled),
+      status: isFuture ? 'UPCOMING' : 'ACTIVE',
+    };
+
     try {
-      await api.createChallenge(challengeForm).catch(async () => {
+      await api.createChallenge(payload).catch(async () => {
         const now = new Date();
-        const future = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
         const newChallenge: Challenge = {
           id: 'ch_' + Date.now(),
-          title: challengeForm.title || '',
-          description: challengeForm.description || '',
-          startDate: challengeForm.startDate || now.toISOString().split('T')[0],
-          endDate: challengeForm.endDate || future.toISOString().split('T')[0],
-          pointsReward: challengeForm.pointsReward || 25,
-          eligibilityRequirements: challengeForm.eligibilityRequirements || 'All registered members',
-          status: (challengeForm.status as any) || 'ACTIVE',
+          title: payload.title || '',
+          description: payload.description || '',
+          startDate: startDateVal,
+          endDate: endDateIso,
+          durationDays: 7,
+          pointsReward: payload.pointsReward || 15,
+          eligibleCategories: selectedCategories,
+          eligibilityRequirements: formatEligibleCategoriesLabel(selectedCategories),
+          peerReviewEnabled: Boolean(challengeForm.peerReviewEnabled),
+          status: isFuture ? 'UPCOMING' : 'ACTIVE',
           rules: challengeForm.rules || ['Must use reusable bags during shopping'],
           requiredActions: challengeForm.requiredActions || ['Use reusable bag for shopping trip'],
           createdAt: now.toISOString(),
@@ -289,13 +353,19 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         };
         await saveChallengeToFirestore(newChallenge);
       });
-      showMsg('success', 'Challenge created and published successfully.');
+      showMsg(
+        'success',
+        `7-day challenge published${payload.peerReviewEnabled ? ' with Peer Review ENABLED' : ''}.`
+      );
       setShowChallengeForm(false);
       setChallengeForm({
         title: '',
         description: '',
-        pointsReward: 25,
-        eligibilityRequirements: 'All registered members',
+        startDate: new Date().toISOString().split('T')[0],
+        pointsReward: 15,
+        eligibleCategories: [...MEMBERSHIP_CATEGORIES],
+        eligibilityRequirements: MEMBERSHIP_CATEGORIES.join(', '),
+        peerReviewEnabled: false,
         status: 'ACTIVE',
         rules: ['Must use reusable bags during shopping'],
         requiredActions: ['Use reusable bag for shopping trip'],
@@ -304,6 +374,45 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       loadAllAdminData();
     } catch (err: any) {
       showMsg('error', err.message || 'Failed to create challenge.');
+    }
+  };
+
+  const handleTogglePeerReview = async (challenge: Challenge) => {
+    if (!isTopAdmin) return;
+    const nextVal = !challenge.peerReviewEnabled;
+    setTogglingPeerChallengeId(challenge.id);
+    try {
+      await api
+        .updateChallenge(challenge.id, { peerReviewEnabled: nextVal })
+        .catch(async () => {
+          await saveChallengeToFirestore({ ...challenge, peerReviewEnabled: nextVal });
+        });
+      showMsg(
+        'success',
+        `Peer Review ${nextVal ? 'ENABLED' : 'DISABLED'} for "${challenge.title}".`
+      );
+      onRefreshData();
+      loadAllAdminData();
+    } catch (err: any) {
+      showMsg('error', err.message || 'Failed to toggle Peer Review.');
+    } finally {
+      setTogglingPeerChallengeId(null);
+    }
+  };
+
+  const handleRenewChallenge = async (challenge: Challenge) => {
+    setRenewingChallengeId(challenge.id);
+    try {
+      await api.renewChallenge(challenge.id).catch(async () => {
+        await renewChallengeInFirestore(challenge.id, user);
+      });
+      showMsg('success', `"${challenge.title}" renewed for another 7 days.`);
+      onRefreshData();
+      loadAllAdminData();
+    } catch (err: any) {
+      showMsg('error', err.message || 'Failed to renew challenge.');
+    } finally {
+      setRenewingChallengeId(null);
     }
   };
 
@@ -616,42 +725,65 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
     }
   };
 
+  const getFixedSubmissionPoints = (sub?: ProofSubmission | null): number => {
+    if (!sub) return Number(impactSettings?.pointsPerApprovedAction) || 10;
+    const isChallengeSub = sub.submissionCategory === 'CHALLENGE' || Boolean(sub.challengeId);
+    if (isChallengeSub) {
+      return Number(sub.originalChallengePoints ?? 15);
+    }
+    return Number(impactSettings?.pointsPerApprovedAction) || 10;
+  };
+
   const handleProcessQuickReview = async (
     subId: string,
     action: 'APPROVED' | 'REJECTED',
     note?: string,
-    points?: number
+    isOverride = false
   ) => {
     setIsProcessingReview(true);
     try {
-      const finalNote = note || (action === 'APPROVED' ? 'Verified evidence of reusable bag usage.' : 'Evidence photo is unclear or does not show reusable bag.');
-      const finalPoints = action === 'APPROVED' ? (points !== undefined ? points : 10) : 0;
       const targetSub = submissions.find((s) => s.id === subId);
+      const fixedAward = getFixedSubmissionPoints(targetSub);
+      const finalPoints = action === 'APPROVED' ? fixedAward : 0;
+      const finalNote =
+        note ||
+        (action === 'APPROVED'
+          ? 'Verified evidence of reusable bag usage.'
+          : 'Evidence photo is unclear or does not meet verification criteria.');
+      const shouldOverride = isOverride || Boolean(targetSub?.peerReviewEnabled);
 
-      // 1. Update in Firestore directly
-      await reviewSubmissionInFirestore(
+      // 1. Update in Firestore directly (enforces fixed challenge points & reversal ledger)
+      const fsRes = await reviewSubmissionInFirestore(
         subId,
         {
           status: action,
           reviewNote: finalNote,
           customPoints: finalPoints,
+          isOverride: shouldOverride,
         },
         user,
         targetSub
-      ).catch((fsErr) => console.warn('Firestore review direct note:', fsErr));
+      ).catch((fsErr) => {
+        console.warn('Firestore review direct note:', fsErr);
+        return null;
+      });
 
       // 2. Update via API
-      await api.reviewSubmission(subId, {
-        status: action,
-        reviewNote: finalNote,
-        customPoints: finalPoints,
-      }).catch(() => {});
+      if (shouldOverride) {
+        await api
+          .overrideSubmission(subId, { status: action, reviewNote: finalNote })
+          .catch(() => {});
+      } else {
+        await api
+          .reviewSubmission(subId, { status: action, reviewNote: finalNote })
+          .catch(() => {});
+      }
 
-      // Instant optimistic update in local submissions table
+      const updatedSub = fsRes?.submission;
       setSubmissions((prev) =>
         prev.map((s) =>
           s.id === subId
-            ? {
+            ? updatedSub || {
                 ...s,
                 status: action,
                 reviewNote: finalNote,
@@ -664,7 +796,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         )
       );
 
-      showMsg('success', `Submission marked as ${action}.`);
+      showMsg('success', fsRes?.message || `Submission marked as ${action}.`);
       setReviewingSubId(null);
       loadAllAdminData();
       onRefreshData();
@@ -672,6 +804,33 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       showMsg('error', err.message || 'Failed to review submission.');
     } finally {
       setIsProcessingReview(false);
+    }
+  };
+
+  const handleOpenOverrideModal = (sub: ProofSubmission) => {
+    setOverrideModalSub(sub);
+    setOverrideStatus(sub.status === 'APPROVED' ? 'REJECTED' : 'APPROVED');
+    setOverrideNote(
+      sub.status === 'APPROVED'
+        ? 'Top Admin override: submission invalidated upon inspection.'
+        : 'Top Admin override: verified submission meets challenge rules.'
+    );
+  };
+
+  const handleConfirmOverride = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!overrideModalSub) return;
+    setIsProcessingOverride(true);
+    try {
+      await handleProcessQuickReview(
+        overrideModalSub.id,
+        overrideStatus,
+        overrideNote.trim() || undefined,
+        true
+      );
+      setOverrideModalSub(null);
+    } finally {
+      setIsProcessingOverride(false);
     }
   };
 
@@ -1197,66 +1356,138 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
 
                       {/* Content Card Body */}
                       <div className="p-5 flex-1 flex flex-col justify-between space-y-3">
-                        <div className="space-y-2">
-                          <div className="flex items-start justify-between gap-2">
-                            <div>
-                              <span className="text-xs font-bold text-[#2C1810] block">
-                                {sub.userName || 'Movement Member'}
-                              </span>
-                              <span className="text-[11px] text-[#8D6E63]">{sub.userEmail}</span>
-                            </div>
-                            <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#2C1810]/5 text-[#5D4037]">
-                              {sub.actionType.replace(/_/g, ' ')}
-                            </span>
-                          </div>
+                        {(() => {
+                          const isChallengeSub =
+                            sub.submissionCategory === 'CHALLENGE' || Boolean(sub.challengeId);
+                          const fixedPts = getFixedSubmissionPoints(sub);
+                          const votes = sub.peerReviewVotes || [];
+                          const approveVotes = votes.filter((v) => v.decision === 'APPROVE').length;
+                          const rejectVotes = votes.filter((v) => v.decision === 'REJECT').length;
 
-                          <p className="text-xs text-[#5D4037] line-clamp-2 bg-[#FDFBF7] p-2.5 rounded-xl border border-[#2C1810]/5">
-                            {sub.description || 'No contextual note provided by submitter.'}
-                          </p>
+                          return (
+                            <>
+                              <div className="space-y-2">
+                                <div className="flex items-start justify-between gap-2">
+                                  <div>
+                                    <span className="text-xs font-bold text-[#2C1810] block">
+                                      {sub.userName || 'Movement Member'}
+                                    </span>
+                                    <span className="text-[11px] text-[#8D6E63]">{sub.userEmail}</span>
+                                  </div>
+                                  <div className="flex flex-col items-end gap-1">
+                                    <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#2C1810]/5 text-[#5D4037]">
+                                      {isChallengeSub
+                                        ? `CHALLENGE • ${fixedPts} pts (Locked)`
+                                        : `PERSONAL • ${fixedPts} pts`}
+                                    </span>
+                                    {sub.challengeTitle && (
+                                      <span className="text-[10px] font-semibold text-[#8D6E63]">
+                                        {sub.challengeTitle}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
 
-                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8D6E63] pt-1">
-                            <span>Submitted: {new Date(sub.submittedAt).toLocaleString()}</span>
-                            {isApproved && (
-                              <span className="font-bold text-emerald-700">
-                                +{sub.pointsAwarded || 10} Pts awarded
-                              </span>
-                            )}
-                          </div>
-                        </div>
+                                <p className="text-xs text-[#5D4037] line-clamp-2 bg-[#FDFBF7] p-2.5 rounded-xl border border-[#2C1810]/5">
+                                  {sub.description || 'No contextual note provided by submitter.'}
+                                </p>
 
-                        {/* Inline Review Action Buttons */}
-                        <div className="pt-3 border-t border-[#2C1810]/10 flex items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setSelectedModalSubmission(sub)}
-                            className="px-3 py-1.5 rounded-xl bg-stone-100 hover:bg-stone-200 text-[#2C1810] text-xs font-bold flex items-center gap-1 cursor-pointer"
-                          >
-                            <ExternalLink className="w-3 h-3 text-[#D4AF37]" />
-                            <span>Inspect Fullscreen</span>
-                          </button>
+                                {/* Peer Review Summary Box */}
+                                {sub.peerReviewEnabled && (
+                                  <div className="p-2.5 rounded-xl bg-amber-50/70 border border-amber-200/80 text-[11px] space-y-1">
+                                    <div className="flex items-center justify-between font-bold text-[#2C1810]">
+                                      <span className="flex items-center gap-1">
+                                        <Scale className="w-3.5 h-3.5 text-[#D4AF37]" />
+                                        <span>
+                                          Peer Review: {votes.length}/5 votes ({approveVotes} Approve /{' '}
+                                          {rejectVotes} Reject)
+                                        </span>
+                                      </span>
+                                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-white border border-[#2C1810]/10">
+                                        {sub.peerReviewStatus || 'COLLECTING'}
+                                      </span>
+                                    </div>
+                                    {sub.calculatedPeerPoints !== undefined && (
+                                      <p className="text-[#5D4037]">
+                                        Calculated: <strong>{sub.calculatedPeerPoints} pts</strong>
+                                        {sub.pointsEntitlementStatus === 'PENDING_OBLIGATION' &&
+                                          ` (Held until 5 reviews completed: ${sub.peerReviewCompletedCount || 0}/5)`}
+                                      </p>
+                                    )}
+                                  </div>
+                                )}
 
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              disabled={isProcessingReview}
-                              onClick={() => handleProcessQuickReview(sub.id, 'APPROVED')}
-                              className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
-                            >
-                              <CheckCircle className="w-3 h-3" />
-                              <span>{isApproved ? 'Re-Approve' : 'Approve (+10)'}</span>
-                            </button>
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8D6E63] pt-1">
+                                  <span>Submitted: {new Date(sub.submittedAt).toLocaleString()}</span>
+                                  <div className="flex items-center gap-2">
+                                    {isApproved && (
+                                      <span className="font-bold text-emerald-700">
+                                        +{sub.pointsAwarded ?? fixedPts} Pts awarded
+                                      </span>
+                                    )}
+                                    {(sub.deductedPoints || 0) > 0 && (
+                                      <span className="font-bold text-rose-700 bg-rose-50 px-2 py-0.5 rounded border border-rose-200">
+                                        Reversed: -{sub.deductedPoints} pts
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
 
-                            <button
-                              type="button"
-                              disabled={isProcessingReview}
-                              onClick={() => handleProcessQuickReview(sub.id, 'REJECTED')}
-                              className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
-                            >
-                              <XCircle className="w-3 h-3" />
-                              <span>Reject</span>
-                            </button>
-                          </div>
-                        </div>
+                              {/* Inline Review Action Buttons */}
+                              <div className="pt-3 border-t border-[#2C1810]/10 flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedModalSubmission(sub)}
+                                    className="px-2.5 py-1.5 rounded-xl bg-stone-100 hover:bg-stone-200 text-[#2C1810] text-xs font-bold flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <ExternalLink className="w-3 h-3 text-[#D4AF37]" />
+                                    <span>Photo</span>
+                                  </button>
+                                  {sub.peerReviewEnabled && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenOverrideModal(sub)}
+                                      className="px-2.5 py-1.5 rounded-xl bg-[#2C1810]/5 hover:bg-[#2C1810]/10 text-[#2C1810] text-xs font-bold flex items-center gap-1 cursor-pointer"
+                                    >
+                                      <Scale className="w-3 h-3 text-[#D4AF37]" />
+                                      <span>Votes / Override</span>
+                                    </button>
+                                  )}
+                                </div>
+
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={isProcessingReview}
+                                    onClick={() => handleProcessQuickReview(sub.id, 'APPROVED')}
+                                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+                                  >
+                                    <CheckCircle className="w-3 h-3" />
+                                    <span>
+                                      {isApproved
+                                        ? 'Re-Approve'
+                                        : sub.peerReviewEnabled
+                                        ? `Override Approve (+${fixedPts})`
+                                        : `Approve (+${fixedPts})`}
+                                    </span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    disabled={isProcessingReview}
+                                    onClick={() => handleProcessQuickReview(sub.id, 'REJECTED')}
+                                    className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+                                  >
+                                    <XCircle className="w-3 h-3" />
+                                    <span>{sub.peerReviewEnabled ? 'Override Reject' : 'Reject'}</span>
+                                  </button>
+                                </div>
+                              </div>
+                            </>
+                          );
+                        })()}
                       </div>
                     </div>
                   );
@@ -1267,27 +1498,37 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         </div>
       )}
 
-      {/* Tab 2: Challenge Management */}
+      {/* Tab 2: Challenge Management (Top Admin: Eligibility, 7-day Auto Expiration, Formatted Description & Exclusive Peer Review Toggle) */}
       {activeTab === 'challenges' && (
         <div className="space-y-6">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h2 className="text-lg font-bold text-[#2C1810]">Environmental Campaigns & Challenges</h2>
-              <p className="text-xs text-[#795548]">Create, update, or conclude structured challenges.</p>
+              <p className="text-xs text-[#795548]">
+                Every challenge runs for a fixed 7-day cycle. Top Admin controls Peer Review activation per challenge.
+              </p>
             </div>
             <button
+              type="button"
               onClick={() => setShowChallengeForm(!showChallengeForm)}
-              className="px-4 py-2 rounded-xl bg-[#2C1810] text-[#D4AF37] text-xs font-bold hover:bg-[#3E2723] transition-all border border-[#D4AF37]/50 flex items-center gap-1.5 cursor-pointer"
+              className="self-start sm:self-auto px-4 py-2 rounded-xl bg-[#2C1810] text-[#D4AF37] text-xs font-bold hover:bg-[#3E2723] transition-all border border-[#D4AF37]/50 flex items-center gap-1.5 cursor-pointer"
             >
               <PlusCircle className="w-4 h-4" />
-              <span>{showChallengeForm ? 'Cancel Form' : 'New Challenge'}</span>
+              <span>{showChallengeForm ? 'Cancel Form' : 'New 7-Day Challenge'}</span>
             </button>
           </div>
 
           {showChallengeForm && (
             <form onSubmit={handleSaveChallenge} className="p-6 rounded-2xl bg-[#FDFBF7] border border-[#D4AF37]/50 space-y-4">
-              <h3 className="text-sm font-bold text-[#2C1810] uppercase">Declare New Challenge</h3>
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-[#2C1810] uppercase">Declare New 7-Day Challenge</h3>
+                <span className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-[#2C1810]/5 text-[#2C1810] flex items-center gap-1">
+                  <Calendar className="w-3.5 h-3.5 text-[#D4AF37]" />
+                  <span>Fixed Duration: 7 Days</span>
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
                 <div className="md:col-span-2">
                   <label className="block text-xs font-bold text-[#2C1810] mb-1">Title</label>
                   <input
@@ -1300,27 +1541,121 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-[#2C1810] mb-1">Points Reward</label>
+                  <label className="block text-xs font-bold text-[#2C1810] mb-1">
+                    Points Reward (Fixed)
+                  </label>
                   <input
                     type="number"
                     required
                     min={1}
                     value={challengeForm.pointsReward}
-                    onChange={(e) => setChallengeForm({ ...challengeForm, pointsReward: parseInt(e.target.value) || 25 })}
+                    onChange={(e) =>
+                      setChallengeForm({ ...challengeForm, pointsReward: parseInt(e.target.value) || 15 })
+                    }
                     className="w-full px-3 py-2 rounded-xl bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
                   />
                 </div>
+                <div>
+                  <label className="block text-xs font-bold text-[#2C1810] mb-1">Start Date</label>
+                  <input
+                    type="date"
+                    required
+                    value={challengeForm.startDate || ''}
+                    onChange={(e) => setChallengeForm({ ...challengeForm, startDate: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                  />
+                  <span className="text-[10px] text-[#795548] mt-1 block">
+                    Auto-expires:{' '}
+                    {new Date(
+                      computeSevenDayEndDate(challengeForm.startDate || new Date().toISOString())
+                    ).toLocaleDateString()}
+                  </span>
+                </div>
+              </div>
+
+              {/* Challenge Eligibility Categories */}
+              <div>
+                <label className="block text-xs font-bold text-[#2C1810] mb-1.5">
+                  Challenge Eligibility (Select Qualifying Membership Categories)
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {MEMBERSHIP_CATEGORIES.map((category) => {
+                    const selected = (challengeForm.eligibleCategories || []).includes(category);
+                    return (
+                      <button
+                        key={category}
+                        type="button"
+                        onClick={() => toggleFormCategory(category)}
+                        className={`p-2.5 rounded-xl border text-left flex items-center justify-between text-xs font-bold transition-all cursor-pointer ${
+                          selected
+                            ? 'bg-white border-[#D4AF37] ring-1 ring-[#D4AF37] text-[#2C1810]'
+                            : 'bg-white/60 border-[#2C1810]/15 text-[#795548]'
+                        }`}
+                      >
+                        <MembershipBadgeIcon category={category} showLabel size="sm" />
+                        <span
+                          className={`w-4 h-4 rounded flex items-center justify-center text-[10px] ${
+                            selected ? 'bg-[#2C1810] text-[#D4AF37]' : 'border border-[#2C1810]/25'
+                          }`}
+                        >
+                          {selected ? '✓' : ''}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Top-Admin Exclusive Peer Review Activation Control */}
+              <div className="p-3.5 rounded-xl bg-white border border-[#D4AF37]/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <span className="text-xs font-extrabold text-[#2C1810] flex items-center gap-1.5">
+                    <Scale className="w-4 h-4 text-[#D4AF37]" />
+                    <span>Top Admin Control: Enable Peer Review</span>
+                  </span>
+                  <p className="text-[11px] text-[#795548] mt-0.5">
+                    When ON, participants score via 4–5 peer votes and must review 5 peer submissions to unlock their points.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setChallengeForm((prev) => ({
+                      ...prev,
+                      peerReviewEnabled: !prev.peerReviewEnabled,
+                    }))
+                  }
+                  className={`px-3.5 py-2 rounded-xl text-xs font-extrabold flex items-center gap-2 transition-all cursor-pointer shrink-0 ${
+                    challengeForm.peerReviewEnabled
+                      ? 'bg-[#2C1810] text-[#D4AF37] border border-[#D4AF37]'
+                      : 'bg-stone-100 text-[#5D4037] border border-[#2C1810]/15'
+                  }`}
+                >
+                  {challengeForm.peerReviewEnabled ? (
+                    <>
+                      <ToggleRight className="w-4 h-4 text-[#D4AF37]" />
+                      <span>Enable Peer Review: ON</span>
+                    </>
+                  ) : (
+                    <>
+                      <ToggleLeft className="w-4 h-4" />
+                      <span>Enable Peer Review: OFF</span>
+                    </>
+                  )}
+                </button>
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-[#2C1810] mb-1">Description</label>
+                <label className="block text-xs font-bold text-[#2C1810] mb-1">
+                  Description (Preserves headings, paragraphs, numbered lists & bullet points)
+                </label>
                 <textarea
-                  rows={3}
+                  rows={5}
                   required
                   value={challengeForm.description}
                   onChange={(e) => setChallengeForm({ ...challengeForm, description: e.target.value })}
-                  placeholder="Describe the campaign objectives, behavioral requirements, and dates..."
-                  className="w-full px-3 py-2 rounded-xl bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                  placeholder={'# Challenge Overview\nDescribe campaign goals...\n\n- Step 1: Carry reusable bag\n- Step 2: Upload photo proof'}
+                  className="w-full px-3 py-2 rounded-xl bg-white border border-[#2C1810]/20 text-xs text-[#2C1810] font-sans"
                 />
               </div>
 
@@ -1328,53 +1663,168 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => setShowChallengeForm(false)}
-                  className="px-4 py-2 rounded-xl text-xs font-bold text-[#795548]"
+                  className="px-4 py-2 rounded-xl text-xs font-bold text-[#795548] cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-xl bg-[#2C1810] text-[#D4AF37] text-xs font-bold border border-[#D4AF37]/50"
+                  className="px-5 py-2 rounded-xl bg-[#2C1810] text-[#D4AF37] text-xs font-bold border border-[#D4AF37]/50 cursor-pointer"
                 >
-                  Publish Challenge
+                  Publish 7-Day Challenge
                 </button>
               </div>
             </form>
           )}
 
-          <div className="space-y-3">
-            {challenges.length === 0 ? (
-              <EmptyState
-                icon={Award}
-                title="No Challenges Created"
-                description="Use the button above to publish your first challenge (e.g. '7 Days. Reusable Bags.') to motivate movement members."
-              />
-            ) : (
-              challenges.map((c) => (
-                <div key={c.id} className="p-4 rounded-xl bg-white border border-[#2C1810]/10 flex items-center justify-between gap-4">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs font-bold text-[#2C1810]">{c.title}</span>
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#F7F4EE] text-[#5D4037]">
-                        {c.status}
+          {(() => {
+            const activeAndUpcoming = challenges.filter((c) => !isChallengeExpired(c));
+            const expiredHistory = challenges.filter((c) => isChallengeExpired(c));
+
+            if (challenges.length === 0) {
+              return (
+                <EmptyState
+                  icon={Award}
+                  title="No Challenges Created"
+                  description="Use the button above to publish your first 7-day challenge to motivate movement members."
+                />
+              );
+            }
+
+            return (
+              <div className="space-y-6">
+                {/* Active & Upcoming Challenges */}
+                <div className="space-y-3">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-[#5D4037]">
+                    Active & Scheduled Challenges ({activeAndUpcoming.length})
+                  </h3>
+                  {activeAndUpcoming.length === 0 ? (
+                    <p className="text-xs text-[#8D6E63] p-4 rounded-xl bg-white border border-[#2C1810]/10">
+                      No currently active 7-day challenges. Create a new challenge or renew an expired challenge below.
+                    </p>
+                  ) : (
+                    activeAndUpcoming.map((c) => (
+                      <div
+                        key={c.id}
+                        className="p-4 rounded-xl bg-white border border-[#2C1810]/10 space-y-3"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-sm font-bold text-[#2C1810]">{c.title}</span>
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                {getChallengeRemainingLabel(c)}
+                              </span>
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#2C1810] text-[#D4AF37]">
+                                +{c.pointsReward} pts (Fixed)
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-[#795548]">
+                              Eligible:{' '}
+                              <strong className="text-[#2C1810]">
+                                {formatEligibleCategoriesLabel(c.eligibleCategories, c.eligibilityRequirements)}
+                              </strong>
+                            </p>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 flex-shrink-0">
+                            <button
+                              type="button"
+                              disabled={togglingPeerChallengeId === c.id}
+                              onClick={() => handleTogglePeerReview(c)}
+                              className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold flex items-center gap-1.5 border transition-all cursor-pointer disabled:opacity-50 ${
+                                c.peerReviewEnabled
+                                  ? 'bg-[#2C1810] text-[#D4AF37] border-[#D4AF37]'
+                                  : 'bg-stone-100 text-[#5D4037] border-[#2C1810]/15 hover:bg-stone-200'
+                              }`}
+                            >
+                              {c.peerReviewEnabled ? (
+                                <ToggleRight className="w-3.5 h-3.5 text-[#D4AF37]" />
+                              ) : (
+                                <ToggleLeft className="w-3.5 h-3.5" />
+                              )}
+                              <span>Peer Review: {c.peerReviewEnabled ? 'ON' : 'OFF'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteChallenge(c.id)}
+                              className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 cursor-pointer"
+                              title="Delete Challenge"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="p-3 rounded-xl bg-[#FDFBF7] border border-[#2C1810]/5">
+                          <FormattedDescription text={c.description} />
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                {/* Preserved Expired Challenge History */}
+                {expiredHistory.length > 0 && (
+                  <div className="space-y-3 pt-2 border-t border-[#2C1810]/10">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-[#8D6E63]">
+                        Preserved Challenge History — Expired ({expiredHistory.length})
+                      </h3>
+                      <span className="text-[11px] text-[#8D6E63]">
+                        Auto-archived after 7 days • Renew to launch a fresh 7-day cycle
                       </span>
                     </div>
-                    <p className="text-xs text-[#795548] line-clamp-1 mt-0.5">{c.description}</p>
+                    {expiredHistory.map((c) => (
+                      <div
+                        key={c.id}
+                        className="p-4 rounded-xl bg-[#FDFBF7] border border-[#2C1810]/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      >
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-bold text-[#2C1810]">{c.title}</span>
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-stone-200 text-stone-700">
+                              EXPIRED • +{c.pointsReward} pts
+                            </span>
+                            {c.renewalCount ? (
+                              <span className="text-[10px] font-semibold text-[#795548]">
+                                Renewed {c.renewalCount}x
+                              </span>
+                            ) : null}
+                          </div>
+                          <p className="text-[11px] text-[#795548]">
+                            Eligible: {formatEligibleCategoriesLabel(c.eligibleCategories, c.eligibilityRequirements)} •{' '}
+                            Peer Review: {c.peerReviewEnabled ? 'ON' : 'OFF'}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={togglingPeerChallengeId === c.id}
+                            onClick={() => handleTogglePeerReview(c)}
+                            className="px-2.5 py-1.5 rounded-xl bg-white border border-[#2C1810]/15 text-[11px] font-bold text-[#5D4037] hover:border-[#D4AF37] cursor-pointer"
+                          >
+                            Peer: {c.peerReviewEnabled ? 'ON' : 'OFF'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={renewingChallengeId === c.id}
+                            onClick={() => handleRenewChallenge(c)}
+                            className="px-3.5 py-1.5 rounded-xl bg-[#2C1810] text-[#D4AF37] text-xs font-bold hover:bg-[#3E2723] border border-[#D4AF37]/50 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                          >
+                            <RotateCcw className={`w-3.5 h-3.5 ${renewingChallengeId === c.id ? 'animate-spin' : ''}`} />
+                            <span>{renewingChallengeId === c.id ? 'Renewing...' : 'Renew (7 Days)'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    ))}
                   </div>
-                  <div className="flex items-center gap-2 flex-shrink-0">
-                    <span className="text-xs font-bold text-[#D4AF37]">+{c.pointsReward} pts</span>
-                    <button
-                      onClick={() => handleDeleteChallenge(c.id)}
-                      className="p-1.5 rounded-lg text-red-600 hover:bg-red-50"
-                      title="Delete Challenge"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
       )}
 
@@ -2146,6 +2596,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
             <thead className="bg-[#F7F4EE] border-b border-[#2C1810]/10 text-[#5D4037] uppercase font-bold text-[10px]">
               <tr>
                 <th className="px-6 py-3">Member Name</th>
+                <th className="px-6 py-3">Classification</th>
                 <th className="px-6 py-3">Email</th>
                 <th className="px-6 py-3">Role</th>
                 <th className="px-6 py-3">Verified Points</th>
@@ -2155,7 +2606,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
             <tbody className="divide-y divide-[#2C1810]/5">
               {registeredUsers.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="px-6 py-8 text-center text-[#8D6E63]">
+                  <td colSpan={6} className="px-6 py-8 text-center text-[#8D6E63]">
                     No accounts registered in database yet.
                   </td>
                 </tr>
@@ -2163,6 +2614,9 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                 registeredUsers.map((u) => (
                   <tr key={u.id} className="hover:bg-[#FDFBF7]">
                     <td className="px-6 py-3 font-semibold text-[#2C1810]">{u.fullName}</td>
+                    <td className="px-6 py-3">
+                      <MembershipBadgeIcon category={u.membershipCategory} showLabel size="sm" />
+                    </td>
                     <td className="px-6 py-3 text-[#5D4037]">{u.email}</td>
                     <td className="px-6 py-3">
                       <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#F7F4EE] text-[#2C1810]">
@@ -2229,6 +2683,153 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
               )}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {/* Peer Review Inspector & Top Admin Override Modal */}
+      {overrideModalSub && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-lg rounded-2xl bg-[#fbf7ed] border border-[#D4AF37]/60 shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 bg-[#2C1810] text-[#FDFBF7] flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Scale className="w-4 h-4 text-[#D4AF37]" />
+                <h3 className="text-sm font-bold">Peer Review Breakdown & Override</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOverrideModalSub(null)}
+                className="p-1 rounded-lg hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmOverride} className="p-5 space-y-4 max-h-[80vh] overflow-y-auto">
+              <div className="p-3 rounded-xl bg-white border border-[#2C1810]/10 text-xs space-y-1">
+                <p className="font-bold text-[#2C1810]">
+                  {overrideModalSub.userName} ({overrideModalSub.challengeTitle || 'Challenge'})
+                </p>
+                <p className="text-[#795548]">
+                  Current Status: <strong>{overrideModalSub.status}</strong> • Fixed Challenge Points:{' '}
+                  <strong>{getFixedSubmissionPoints(overrideModalSub)} pts</strong>
+                </p>
+                {overrideModalSub.calculatedPeerPoints !== undefined && (
+                  <p className="text-[#5D4037]">
+                    Peer Score Formula: {overrideModalSub.calculatedPeerPoints} pts (Status:{' '}
+                    {overrideModalSub.peerReviewStatus})
+                  </p>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                <h4 className="text-[11px] font-bold uppercase text-[#5D4037]">
+                  Recorded Peer Votes ({(overrideModalSub.peerReviewVotes || []).length}/5)
+                </h4>
+                {(overrideModalSub.peerReviewVotes || []).length === 0 ? (
+                  <p className="text-xs text-[#8D6E63] italic">No peer votes cast yet.</p>
+                ) : (
+                  <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                    {(overrideModalSub.peerReviewVotes || []).map((v, idx) => (
+                      <div
+                        key={v.id || idx}
+                        className="p-2.5 rounded-xl bg-white border border-[#2C1810]/10 text-[11px] flex items-center justify-between gap-2"
+                      >
+                        <div>
+                          <span className="font-bold text-[#2C1810]">{v.reviewerName || v.reviewerId}</span>
+                          {v.comment && <p className="text-[#795548] mt-0.5">{v.comment}</p>}
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 rounded font-bold shrink-0 ${
+                            v.decision === 'APPROVE'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-rose-100 text-rose-800'
+                          }`}
+                        >
+                          {v.decision}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {overrideModalSub.overrideHistory && overrideModalSub.overrideHistory.length > 0 && (
+                <div className="space-y-1.5">
+                  <h4 className="text-[11px] font-bold uppercase text-[#5D4037]">Override History</h4>
+                  <div className="space-y-1 max-h-28 overflow-y-auto">
+                    {overrideModalSub.overrideHistory.map((h, idx) => (
+                      <div
+                        key={idx}
+                        className="p-2 rounded-lg bg-amber-50/70 border border-amber-200 text-[11px] text-[#5D4037]"
+                      >
+                        <strong>{h.adminEmail}</strong>: {h.previousStatus} → {h.newStatus} ({h.previousPoints} →{' '}
+                        {h.newPoints} pts) — {h.note}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setOverrideStatus('APPROVED')}
+                  className={`py-2 rounded-xl text-xs font-bold border cursor-pointer ${
+                    overrideStatus === 'APPROVED'
+                      ? 'bg-emerald-600 text-white border-emerald-700'
+                      : 'bg-white text-[#2C1810] border-[#2C1810]/15'
+                  }`}
+                >
+                  Approve (+{getFixedSubmissionPoints(overrideModalSub)} pts)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOverrideStatus('REJECTED')}
+                  className={`py-2 rounded-xl text-xs font-bold border cursor-pointer ${
+                    overrideStatus === 'REJECTED'
+                      ? 'bg-rose-600 text-white border-rose-700'
+                      : 'bg-white text-[#2C1810] border-[#2C1810]/15'
+                  }`}
+                >
+                  Reject (0 pts / Reverse)
+                </button>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-[#2C1810] mb-1">
+                  Override Justification Note
+                </label>
+                <textarea
+                  rows={2}
+                  required
+                  value={overrideNote}
+                  onChange={(e) => setOverrideNote(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setOverrideModalSub(null)}
+                  className="px-4 py-2 rounded-xl text-xs font-bold text-[#795548] cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isProcessingOverride}
+                  className="px-5 py-2 rounded-xl bg-[#2C1810] text-[#D4AF37] text-xs font-bold border border-[#D4AF37]/50 cursor-pointer disabled:opacity-50"
+                >
+                  {isProcessingOverride ? 'Applying Override...' : 'Confirm Override'}
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
 

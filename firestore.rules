@@ -11,8 +11,24 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
     function isOwner(userId) {
-      return isSignedIn() && (request.auth.uid == userId || (request.auth.token.email != null && resource.data.email == request.auth.token.email));
+      return isSignedIn() && (
+        request.auth.uid == userId ||
+        (request.auth.token.email != null &&
+         existing().email == request.auth.token.email)
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
     // Designated initial Top Admin Firebase UID or Bootstrapped Admin Email
@@ -29,7 +45,7 @@ service cloud.firestore {
       );
     }
 
-    // Appointed Administrator check (supports lookup by UID or by registered email or users profile)
+    // Appointed Administrator check (only ACTIVE admins qualify)
     function isAppointedAdmin() {
       return isSignedIn() && (
         (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
@@ -38,13 +54,13 @@ service cloud.firestore {
          exists(/databases/$(database)/documents/admins/$(request.auth.token.email)) &&
          get(/databases/$(database)/documents/admins/$(request.auth.token.email)).data.status == 'ACTIVE') ||
         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-         (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'ADMIN' ||
+         ((get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'ADMIN' &&
+           get(/databases/$(database)/documents/users/$(request.auth.uid)).data.adminStatus != 'INACTIVE') ||
           get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'TOP_ADMIN'))
       );
     }
 
-    // TOP_ADMIN role check: direct recognition for creator email/UID,
-    // custom claims, verified admin roster document, or users profile
+    // TOP_ADMIN role check
     function isTopAdmin() {
       return isSignedIn() && (
         isInitialTopAdminUid() ||
@@ -68,33 +84,162 @@ service cloud.firestore {
       );
     }
 
-    function isValidId(id) {
-      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    function isValidUserPayload(data) {
+      return data.fullName is string && data.fullName.size() <= 100 &&
+        data.email is string && data.email.size() <= 120 &&
+        data.role in ['TOP_ADMIN', 'ADMIN', 'REGISTERED_USER'] &&
+        (!('membershipCategory' in data) || data.membershipCategory == null ||
+         data.membershipCategory in ['High School Student', 'College Student', 'Community Individual']) &&
+        (!('bio' in data) || data.bio == null || (data.bio is string && data.bio.size() <= 1000)) &&
+        (!('termsVersion' in data) || data.termsVersion == null || (data.termsVersion is string && data.termsVersion.size() <= 64));
     }
 
-    // Users Collection (Public read for Leaderboard impact ranking)
+    function isValidChallengePayload(data) {
+      return data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
+        data.description is string && data.description.size() > 0 && data.description.size() <= 10000 &&
+        data.pointsReward is number && data.pointsReward >= 0 &&
+        data.status in ['ACTIVE', 'UPCOMING', 'COMPLETED', 'INACTIVE'] &&
+        (!('eligibleCategories' in data) || data.eligibleCategories == null || (data.eligibleCategories is list && data.eligibleCategories.size() <= 3)) &&
+        (!('peerReviewEnabled' in data) || data.peerReviewEnabled == null || data.peerReviewEnabled is bool);
+    }
+
+    // Users Collection (Public read for Leaderboard impact ranking & member profile inspection)
     match /users/{userId} {
       allow get, list: if true;
-      allow create: if isSignedIn();
-      allow update: if isOwner(userId) || isAdmin();
+      allow create: if isSignedIn() && isValidUserPayload(incoming()) && (
+        isTopAdmin() ||
+        (request.auth.uid == userId &&
+         (incoming().role == 'REGISTERED_USER' || isInitialTopAdminUid()) &&
+         (!('verifiedPoints' in incoming()) || incoming().verifiedPoints == 0))
+      );
+      allow update: if isSignedIn() && isValidUserPayload(incoming()) && (
+        isAdmin() ||
+        // Self profile/onboarding/push update without escalating role or editing verifiedPoints
+        (isOwner(userId) &&
+         incoming().role == existing().role &&
+         incoming().diff(existing()).affectedKeys().hasOnly([
+           'fullName', 'profileImageUrl', 'avatarUrl', 'bio',
+           'membershipCategory', 'termsAccepted', 'termsVersion', 'termsAcceptedAt',
+           'fcmTokens', 'pushNotificationsEnabled', 'updatedAt', 'firebaseUid'
+         ])) ||
+        // Atomic peer-review points/impact update when 4th/5th review finalizes another member's score
+        (request.auth.uid != userId &&
+         incoming().diff(existing()).affectedKeys().hasOnly([
+           'verifiedPoints', 'verifiedActionsCount', 'verifiedReusableBagUses',
+           'verifiedBagsAvoided', 'verifiedCo2eAvoidedGramsMin', 'verifiedCo2eAvoidedGramsMax'
+         ]) &&
+         incoming().verifiedPoints >= 0)
+      );
       allow delete: if isTopAdmin();
     }
 
     // Proof Submissions Collection
     match /submissions/{submissionId} {
-      // Top Admin and Appointed Admins can view and list ALL submissions; users can view their own
-      allow read: if isSignedIn() && (isAdmin() || resource.data.userId == request.auth.uid);
-      // Authenticated users create submission
-      allow create: if isSignedIn();
-      // Only authorized Admins and Top Admin can review/approve/reject submissions
-      allow update: if isAdmin();
+      // Top Admin and Active Admins read all; users read their own; signed-in peers read peer-review-enabled submissions
+      allow get, list: if isSignedIn() && (
+        isAdmin() ||
+        existing().userId == request.auth.uid ||
+        existing().peerReviewEnabled == true
+      );
+      // Authenticated users create submission with initial PENDING state and 0 awarded/credited points
+      allow create: if isSignedIn() &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'PENDING' &&
+        (!('pointsAwarded' in incoming()) || incoming().pointsAwarded == 0) &&
+        (!('creditedPoints' in incoming()) || incoming().creditedPoints == 0) &&
+        incoming().description is string && incoming().description.size() <= 2000;
+      // Admins review/override; peers cast bounded peer-review updates on other users' peer-review submissions
+      allow update: if isSignedIn() && (
+        isAdmin() ||
+        (existing().userId != request.auth.uid &&
+         existing().peerReviewEnabled == true &&
+         existing().peerReviewStatus != 'OVERRIDDEN' &&
+         incoming().peerReviewCompletedCount <= 5 &&
+         incoming().diff(existing()).affectedKeys().hasOnly([
+           'status', 'peerReviewVotes', 'peerReviewCompletedCount',
+           'peerReviewApprovalCount', 'peerReviewRejectionCount',
+           'calculatedPeerPoints', 'peerReviewStatus',
+           'pointsEntitlementStatus', 'creditedPoints',
+           'currentPointsEntitlement', 'pointsAwarded',
+           'bagsAvoided', 'co2eGramsMin', 'co2eGramsMax',
+           'actionCredited', 'bagsCountCredited', 'reusableUsesCredited',
+           'co2eMinCredited', 'co2eMaxCredited'
+         ]))
+      );
       allow delete: if isTopAdmin();
     }
 
-    // Challenges (Public read, write strictly by Top Admin)
+    // Peer Reviews Votes Collection (Immutable, 1 per reviewer per submission, no self-review)
+    match /peerReviews/{voteId} {
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() &&
+        isValidId(voteId) &&
+        incoming().reviewerId == request.auth.uid &&
+        incoming().submissionId is string &&
+        incoming().submissionId.size() <= 128 &&
+        incoming().decision in ['APPROVE', 'REJECT'] &&
+        (!('comment' in incoming()) || (incoming().comment is string && incoming().comment.size() <= 500)) &&
+        !exists(/databases/$(database)/documents/peerReviews/$(voteId)) &&
+        exists(/databases/$(database)/documents/submissions/$(incoming().submissionId)) &&
+        get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.userId != request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // Transactional Points Ledger (Immutable audit & anti-duplication log)
+    match /pointsLedger/{txId} {
+      allow get, list: if isSignedIn() && (isAdmin() || existing().userId == request.auth.uid);
+      allow create: if isSignedIn() &&
+        isValidId(txId) &&
+        incoming().type in ['AWARD', 'ADJUSTMENT', 'REVERSAL', 'RESTORE'] &&
+        incoming().pointsDelta is number &&
+        (isAdmin() || incoming().type in ['AWARD', 'ADJUSTMENT']);
+      allow update, delete: if false;
+    }
+
+    // Notifications Collection (User-scoped or ALL broadcast; users may only toggle read status)
+    match /notifications/{notificationId} {
+      allow get, list: if isSignedIn() && (
+        isAdmin() ||
+        existing().userId == request.auth.uid ||
+        existing().userId == 'ALL'
+      );
+      allow create: if isSignedIn() &&
+        incoming().title is string && incoming().title.size() <= 200 &&
+        incoming().message is string && incoming().message.size() <= 1000 &&
+        incoming().read is bool;
+      allow update: if isSignedIn() &&
+        (isAdmin() || existing().userId == request.auth.uid || existing().userId == 'ALL') &&
+        (isAdmin() || incoming().diff(existing()).affectedKeys().hasOnly(['read']));
+      allow delete: if isTopAdmin();
+    }
+
+    // FCM Push Tokens (Strictly owner-scoped or Top Admin)
+    match /pushTokens/{tokenId} {
+      allow get, list: if isSignedIn() && (existing().userId == request.auth.uid || isTopAdmin());
+      allow create: if isSignedIn() &&
+        incoming().userId == request.auth.uid &&
+        incoming().token is string && incoming().token.size() <= 2048;
+      allow update: if isSignedIn() &&
+        existing().userId == request.auth.uid &&
+        incoming().userId == request.auth.uid &&
+        incoming().token is string && incoming().token.size() <= 2048;
+      allow delete: if isSignedIn() && (existing().userId == request.auth.uid || isTopAdmin());
+    }
+
+    // Challenges (Public read; Top Admin full write; Regular Admin cannot toggle peerReviewEnabled)
     match /challenges/{challengeId} {
       allow get, list: if true;
-      allow write: if isTopAdmin();
+      allow create: if isSignedIn() && isValidChallengePayload(incoming()) && (
+        isTopAdmin() ||
+        (isAdmin() && (!('peerReviewEnabled' in incoming()) || incoming().peerReviewEnabled == false))
+      );
+      allow update: if isSignedIn() && isValidChallengePayload(incoming()) && (
+        isTopAdmin() ||
+        (isAdmin() && !incoming().diff(existing()).affectedKeys().hasAny(['peerReviewEnabled'])) ||
+        (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'endDate', 'expiredAt']) &&
+         incoming().status == 'COMPLETED')
+      );
+      allow delete: if isTopAdmin();
     }
 
     // Prizes (Public read, write strictly by Top Admin)
@@ -116,20 +261,23 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // Community Posts (Public read, authenticated create)
+    // Community Posts (Public read, authenticated create, admin moderation)
     match /communityPosts/{postId} {
       allow get, list: if true;
-      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() &&
+        incoming().userId == request.auth.uid &&
+        incoming().title is string && incoming().title.size() <= 300 &&
+        incoming().content is string && incoming().content.size() <= 10000;
       allow update: if isAdmin() ||
-        (isSignedIn() && resource.data.userId == request.auth.uid) ||
-        (isSignedIn() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions', 'likesCount']));
-      allow delete: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+        (isSignedIn() && existing().userId == request.auth.uid) ||
+        (isSignedIn() && incoming().diff(existing()).affectedKeys().hasOnly(['reactions', 'likesCount']));
+      allow delete: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
     }
 
     // Temporary Auth Handoffs for Android APK / Chrome Google OAuth
     match /auth_handoffs/{handoffId} {
-      allow get, list: if true;
-      allow create, update, delete: if true;
+      allow get, list: if isValidId(handoffId);
+      allow create, update, delete: if isValidId(handoffId);
     }
 
     // Organization & Impact Settings (Public read, write by Admins & Top Admin)

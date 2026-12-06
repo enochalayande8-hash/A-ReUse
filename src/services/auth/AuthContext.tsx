@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import { User } from '../../types';
-import { AuthContextValue } from './authTypes';
+import { MembershipCategory, User } from '../../types';
+import { AuthContextValue, ProfileUpdatePayload } from './authTypes';
+import { CURRENT_TERMS_VERSION } from '../../utils/communityPolicy';
 import { api, getStoredToken, setStoredToken } from '../api';
 import {
   auth,
@@ -47,9 +48,17 @@ export const isDesignatedTopAdmin = (email?: string | null, uid?: string | null)
  * otherwise transparently resolves from Firebase Auth + Firestore directly.
  * This guarantees login and signup NEVER fail on static hosting like Vercel.
  */
+interface SessionExtraFields {
+  membershipCategory?: MembershipCategory;
+  termsAccepted?: boolean;
+  termsVersion?: string;
+  termsAcceptedAt?: string;
+}
+
 async function resolveUserSession(
   fbUser: any,
-  customFullName?: string
+  customFullName?: string,
+  extraFields?: SessionExtraFields
 ): Promise<{ user: User; token: string }> {
   const idToken = await fbUser.getIdToken();
   const cleanEmail = (fbUser.email || '').toLowerCase().trim();
@@ -62,6 +71,10 @@ async function resolveUserSession(
       email: cleanEmail,
       fullName: customFullName || fbUser.displayName || undefined,
       idToken,
+      ...(extraFields?.membershipCategory ? { membershipCategory: extraFields.membershipCategory } : {}),
+      ...(extraFields?.termsAccepted !== undefined ? { termsAccepted: extraFields.termsAccepted } : {}),
+      ...(extraFields?.termsVersion ? { termsVersion: extraFields.termsVersion } : {}),
+      ...(extraFields?.termsAcceptedAt ? { termsAcceptedAt: extraFields.termsAcceptedAt } : {}),
     });
     if (res && res.user && res.token) {
       if (isTopAdmin) res.user.role = 'TOP_ADMIN';
@@ -91,7 +104,6 @@ async function resolveUserSession(
         existingUser.adminStatus = 'ACTIVE';
         ensureAdminRecordInFirestore(fbUser.uid, cleanEmail, customFullName || existingUser.fullName, 'ADMIN').catch(() => {});
       } else {
-        // If they were previously an admin but deactivated or removed by Top Admin, downgrade role
         if (existingUser.role === 'ADMIN') {
           existingUser.role = 'REGISTERED_USER';
           existingUser.adminStatus = 'INACTIVE';
@@ -100,6 +112,14 @@ async function resolveUserSession(
     }
     if (customFullName && !existingUser.fullName) {
       existingUser.fullName = customFullName;
+    }
+    if (extraFields?.membershipCategory && !existingUser.membershipCategory) {
+      existingUser.membershipCategory = extraFields.membershipCategory;
+    }
+    if (extraFields?.termsAccepted && !existingUser.termsAccepted) {
+      existingUser.termsAccepted = true;
+      existingUser.termsVersion = extraFields.termsVersion || CURRENT_TERMS_VERSION;
+      existingUser.termsAcceptedAt = extraFields.termsAcceptedAt || new Date().toISOString();
     }
     saveUserToFirestore(existingUser).catch(() => {});
     return { user: existingUser, token: idToken };
@@ -128,6 +148,14 @@ async function resolveUserSession(
     role: initialRole,
     accountStatus: 'ACTIVE',
     ...(initialAdminStatus ? { adminStatus: initialAdminStatus } : {}),
+    ...(extraFields?.membershipCategory ? { membershipCategory: extraFields.membershipCategory } : {}),
+    ...(extraFields?.termsAccepted
+      ? {
+          termsAccepted: true,
+          termsVersion: extraFields.termsVersion || CURRENT_TERMS_VERSION,
+          termsAcceptedAt: extraFields.termsAcceptedAt || new Date().toISOString(),
+        }
+      : {}),
     createdAt: new Date().toISOString(),
     verifiedActionsCount: 0,
     verifiedPoints: 0,
@@ -242,11 +270,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, []);
 
-  // Real-time synchronization of administrative status and capabilities
+  // Real-time synchronization of profile fields, stats, terms, and administrative status
   useEffect(() => {
     if (!user || !db) return;
     const isOwner = isDesignatedTopAdmin(user.email, user.id || (user as any).firebaseUid);
-    if (isOwner) return;
 
     const unsubs: (() => void)[] = [];
     const userId = user.id || (user as any).firebaseUid;
@@ -261,16 +288,34 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             const data = snap.data();
             setUser((prev) => {
               if (!prev) return null;
+              const nextRole = isOwner ? 'TOP_ADMIN' : (data.role || prev.role);
               if (
-                prev.role !== data.role ||
+                prev.role !== nextRole ||
                 prev.adminStatus !== data.adminStatus ||
-                prev.accountStatus !== data.accountStatus
+                prev.accountStatus !== data.accountStatus ||
+                prev.membershipCategory !== data.membershipCategory ||
+                prev.termsAccepted !== data.termsAccepted ||
+                prev.termsVersion !== data.termsVersion ||
+                prev.verifiedPoints !== data.verifiedPoints ||
+                prev.verifiedActionsCount !== data.verifiedActionsCount ||
+                prev.verifiedBagsAvoided !== data.verifiedBagsAvoided ||
+                prev.verifiedReusableBagUses !== data.verifiedReusableBagUses
               ) {
                 return {
                   ...prev,
-                  role: data.role || prev.role,
-                  adminStatus: data.adminStatus,
+                  role: nextRole,
+                  adminStatus: data.adminStatus ?? prev.adminStatus,
                   accountStatus: data.accountStatus || prev.accountStatus,
+                  membershipCategory: data.membershipCategory ?? prev.membershipCategory,
+                  termsAccepted: data.termsAccepted ?? prev.termsAccepted,
+                  termsVersion: data.termsVersion ?? prev.termsVersion,
+                  termsAcceptedAt: data.termsAcceptedAt ?? prev.termsAcceptedAt,
+                  verifiedPoints: data.verifiedPoints ?? prev.verifiedPoints,
+                  verifiedActionsCount: data.verifiedActionsCount ?? prev.verifiedActionsCount,
+                  verifiedBagsAvoided: data.verifiedBagsAvoided ?? prev.verifiedBagsAvoided,
+                  verifiedReusableBagUses: data.verifiedReusableBagUses ?? prev.verifiedReusableBagUses,
+                  verifiedCo2eAvoidedGramsMin: data.verifiedCo2eAvoidedGramsMin ?? prev.verifiedCo2eAvoidedGramsMin,
+                  verifiedCo2eAvoidedGramsMax: data.verifiedCo2eAvoidedGramsMax ?? prev.verifiedCo2eAvoidedGramsMax,
                 };
               }
               return prev;
@@ -281,6 +326,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       } catch (err) {
         console.warn('[AuthContext] Note subscribing to user doc:', err);
       }
+    }
+
+    if (isOwner) {
+      return () => {
+        unsubs.forEach((fn) => fn());
+      };
     }
 
     // 2. Live subscription to admin record document by user ID
@@ -381,7 +432,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const signup = async (fullName: string, email: string, password: string, confirmPassword: string) => {
+  const signup = async (
+    fullName: string,
+    email: string,
+    password: string,
+    confirmPassword: string,
+    membershipCategory?: MembershipCategory,
+    termsAccepted?: boolean
+  ) => {
     setIsLoading(true);
     const cleanEmail = email.trim();
     const cleanName = fullName.trim();
@@ -394,6 +452,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (password.length < 6) {
         throw new Error('Password must be at least 6 characters long.');
       }
+      if (!membershipCategory) {
+        throw new Error('Please select a membership classification.');
+      }
+      if (!termsAccepted) {
+        throw new Error('Please read and accept the Community Rules and Terms & Conditions.');
+      }
+
+      const termsAcceptedAt = new Date().toISOString();
+      const extraFields: SessionExtraFields = {
+        membershipCategory,
+        termsAccepted: true,
+        termsVersion: CURRENT_TERMS_VERSION,
+        termsAcceptedAt,
+      };
 
       // 1. Try Firebase Authentication directly in client browser
       if (auth) {
@@ -405,7 +477,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             await updateFirebaseProfile(fbUser, { displayName: cleanName }).catch(() => {});
           }
 
-          const session = await resolveUserSession(fbUser, cleanName);
+          const session = await resolveUserSession(fbUser, cleanName, extraFields);
 
           setStoredToken(session.token);
           setToken(session.token);
@@ -427,6 +499,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           email: cleanEmail,
           password,
           confirmPassword,
+          ...extraFields,
         });
 
         if (res && res.user) {
@@ -675,12 +748,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const updateProfile = async (fullName?: string, profileImageUrl?: string, bio?: string) => {
-    if (auth?.currentUser && fullName) {
-      await updateFirebaseProfile(auth.currentUser, { displayName: fullName }).catch(() => {});
+  const updateProfile = async (
+    fullNameOrUpdates?: string | ProfileUpdatePayload,
+    profileImageUrl?: string,
+    bio?: string
+  ) => {
+    const payload: ProfileUpdatePayload =
+      typeof fullNameOrUpdates === 'object' && fullNameOrUpdates !== null
+        ? fullNameOrUpdates
+        : {
+            ...(fullNameOrUpdates !== undefined ? { fullName: fullNameOrUpdates } : {}),
+            ...(profileImageUrl !== undefined ? { profileImageUrl } : {}),
+            ...(bio !== undefined ? { bio } : {}),
+          };
+
+    if (auth?.currentUser && payload.fullName) {
+      await updateFirebaseProfile(auth.currentUser, { displayName: payload.fullName }).catch(() => {});
     }
     try {
-      const res = await api.updateProfile({ fullName, profileImageUrl, bio });
+      const res = await api.updateProfile(payload);
       setUser(res.user);
       saveUserToFirestore(res.user).catch(() => {});
     } catch {
@@ -688,12 +774,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (user) {
         const updated: User = {
           ...user,
-          ...(fullName !== undefined ? { fullName } : {}),
-          ...(profileImageUrl !== undefined ? { profileImageUrl } : {}),
-          ...(bio !== undefined ? { bio } : {}),
+          ...(payload.fullName !== undefined ? { fullName: payload.fullName } : {}),
+          ...(payload.profileImageUrl !== undefined ? { profileImageUrl: payload.profileImageUrl } : {}),
+          ...(payload.bio !== undefined ? { bio: payload.bio } : {}),
+          ...(payload.membershipCategory !== undefined ? { membershipCategory: payload.membershipCategory } : {}),
+          ...(payload.termsAccepted !== undefined ? { termsAccepted: payload.termsAccepted } : {}),
+          ...(payload.termsVersion !== undefined ? { termsVersion: payload.termsVersion } : {}),
+          ...(payload.termsAcceptedAt !== undefined ? { termsAcceptedAt: payload.termsAcceptedAt } : {}),
         };
         setUser(updated);
-        saveUserToFirestore(updated).catch(() => {});
+        await saveUserToFirestore(updated).catch(() => {});
       }
     }
   };

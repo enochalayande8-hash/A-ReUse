@@ -1,10 +1,16 @@
-import React, { useState } from 'react';
-import { ProofSubmission } from '../types';
+import React, { useState, useEffect } from 'react';
+import { Challenge, ProofSubmission, SubmissionCategory } from '../types';
 import { useAuth } from '../services/auth/AuthContext';
 import { api } from '../services/api';
 import { createSubmissionInFirestore } from '../services/firebase/firestoreService';
 import { EmptyState } from '../components/EmptyState';
 import { ImageModal } from '../components/ImageModal';
+import {
+  INELIGIBLE_CHALLENGE_MESSAGE,
+  isChallengeActive,
+  isUserEligibleForChallenge,
+  formatEligibleCategoriesLabel,
+} from '../utils/challengeUtils';
 import {
   UploadCloud,
   CheckCircle2,
@@ -14,28 +20,44 @@ import {
   FileText,
   Image as ImageIcon,
   ShieldAlert,
-  ArrowRight,
   Video,
   Film,
-  X,
   Play,
+  Award,
+  Scale,
+  RotateCcw,
 } from 'lucide-react';
 
 interface ProofPageProps {
   userSubmissions?: ProofSubmission[];
+  challenges?: Challenge[];
+  preselectedChallengeId?: string | null;
+  onClearPreselectedChallenge?: () => void;
   onSubmissionSuccess: () => void;
   onNavigateToAuth: () => void;
 }
 
 export const ProofPage: React.FC<ProofPageProps> = ({
   userSubmissions = [],
+  challenges = [],
+  preselectedChallengeId,
+  onClearPreselectedChallenge,
   onSubmissionSuccess,
   onNavigateToAuth,
 }) => {
   const { user, isAuthenticated } = useAuth();
   const safeSubmissions = Array.isArray(userSubmissions) ? userSubmissions : [];
+  const activeChallenges = (Array.isArray(challenges) ? challenges : []).filter((c) =>
+    isChallengeActive(c)
+  );
 
   // Form State
+  const [submissionCategory, setSubmissionCategory] = useState<SubmissionCategory>(
+    preselectedChallengeId ? 'CHALLENGE' : 'PERSONAL'
+  );
+  const [selectedChallengeId, setSelectedChallengeId] = useState<string>(
+    preselectedChallengeId || (activeChallenges[0]?.id ?? '')
+  );
   const [actionType, setActionType] = useState('USED_REUSABLE_BAG');
   const [description, setDescription] = useState('');
   const [evidenceType, setEvidenceType] = useState<'image' | 'video'>('image');
@@ -48,6 +70,25 @@ export const ProofPage: React.FC<ProofPageProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [previewModalSubmission, setPreviewModalSubmission] = useState<ProofSubmission | null>(null);
+
+  useEffect(() => {
+    if (preselectedChallengeId) {
+      setSubmissionCategory('CHALLENGE');
+      setSelectedChallengeId(preselectedChallengeId);
+      setError(null);
+    }
+  }, [preselectedChallengeId]);
+
+  const selectedChallenge =
+    submissionCategory === 'CHALLENGE'
+      ? activeChallenges.find((c) => c.id === selectedChallengeId) || activeChallenges[0] || null
+      : null;
+
+  const isEligibleForSelectedChallenge =
+    submissionCategory !== 'CHALLENGE' ||
+    !selectedChallenge ||
+    !isAuthenticated ||
+    isUserEligibleForChallenge(user, selectedChallenge);
 
   // Compress image file to lightweight canvas JPEG to ensure rapid uploads and fit comfortably in Firestore
   const compressImageFile = (file: File): Promise<string> => {
@@ -149,6 +190,17 @@ export const ProofPage: React.FC<ProofPageProps> = ({
       return;
     }
 
+    if (submissionCategory === 'CHALLENGE') {
+      if (!selectedChallenge) {
+        setError('Please select an active challenge or switch to Personal Environmental Activity.');
+        return;
+      }
+      if (!isUserEligibleForChallenge(user, selectedChallenge)) {
+        setError(INELIGIBLE_CHALLENGE_MESSAGE);
+        return;
+      }
+    }
+
     if (!description.trim()) {
       setError('Please provide a brief description of where and how you performed the action.');
       return;
@@ -212,8 +264,11 @@ export const ProofPage: React.FC<ProofPageProps> = ({
         }
       }
 
+      const isChallengeSubmission = submissionCategory === 'CHALLENGE' && Boolean(selectedChallenge);
       let submissionRecord: ProofSubmission | null = null;
-      let successMessage = 'Proof submitted successfully! It is now pending admin review.';
+      let successMessage = isChallengeSubmission && selectedChallenge?.peerReviewEnabled
+        ? 'Challenge proof submitted! It has entered Peer Review.'
+        : 'Proof submitted successfully! It is now pending admin review.';
 
       // Try server API first
       try {
@@ -225,6 +280,13 @@ export const ProofPage: React.FC<ProofPageProps> = ({
           videoUrl: finalVideoUrl,
           mediaType: evidenceType,
           cloudinaryPublicId: uploadedCloudinaryPublicId,
+          submissionCategory: isChallengeSubmission ? 'CHALLENGE' : 'PERSONAL',
+          ...(isChallengeSubmission && selectedChallenge
+            ? {
+                challengeId: selectedChallenge.id,
+                challengeTitle: selectedChallenge.title,
+              }
+            : {}),
         });
 
         if (res && res.submission) {
@@ -232,11 +294,20 @@ export const ProofPage: React.FC<ProofPageProps> = ({
           if (res.message) successMessage = res.message;
           await createSubmissionInFirestore(res.submission).catch(() => {});
         }
-      } catch (apiErr) {
+      } catch (apiErr: any) {
+        const msg = String(apiErr?.message || '');
+        // Respect server-side eligibility or validation rejections immediately without bypassing via Firestore
+        if (
+          msg === INELIGIBLE_CHALLENGE_MESSAGE ||
+          msg.includes('eligible') ||
+          msg.includes('expired')
+        ) {
+          throw apiErr;
+        }
         console.warn('[ProofPage] Backend submit proof endpoint unavailable, saving directly to Firestore:', apiErr);
       }
 
-      // If backend API was unavailable (e.g. Vercel deployment), save directly to Firestore
+      // If backend API was unavailable (e.g. static deployment), save directly to Firestore
       if (!submissionRecord) {
         const newPostId = 'sub_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
         const newSubmission: ProofSubmission = {
@@ -245,6 +316,25 @@ export const ProofPage: React.FC<ProofPageProps> = ({
           userName: user.fullName || user.email.split('@')[0],
           userEmail: user.email,
           actionType: actionType as any,
+          submissionCategory: isChallengeSubmission ? 'CHALLENGE' : 'PERSONAL',
+          ...(isChallengeSubmission && selectedChallenge
+            ? {
+                challengeId: selectedChallenge.id,
+                challengeTitle: selectedChallenge.title,
+                originalChallengePoints: selectedChallenge.pointsReward,
+                peerReviewEnabled: Boolean(selectedChallenge.peerReviewEnabled),
+                peerReviewStatus: selectedChallenge.peerReviewEnabled
+                  ? 'PENDING_REVIEWS'
+                  : 'NOT_APPLICABLE',
+                peerReviewVotes: [],
+                peerReviewCompletedCount: 0,
+                peerReviewApprovalCount: 0,
+                peerReviewRejectionCount: 0,
+              }
+            : {
+                peerReviewEnabled: false,
+                peerReviewStatus: 'NOT_APPLICABLE',
+              }),
           description: description.trim(),
           evidenceUrl: finalEvidenceUrl,
           proofImageUrl: uploadedProofImageUrl,
@@ -257,6 +347,10 @@ export const ProofPage: React.FC<ProofPageProps> = ({
           bagsAvoided: 0,
           co2eGramsMin: 0,
           co2eGramsMax: 0,
+          pointsEntitlementStatus: 'NONE',
+          creditedPoints: 0,
+          deductedPoints: 0,
+          currentPointsEntitlement: 0,
         };
 
         await createSubmissionInFirestore(newSubmission);
@@ -269,6 +363,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
       setFilePreview(null);
       setVideoPreview(null);
       setVideoSizeMb(null);
+      onClearPreselectedChallenge?.();
       onSubmissionSuccess();
     } catch (err: any) {
       console.error('[ProofPage] Submission error:', err);
@@ -356,6 +451,122 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                 <div className="p-3 rounded-xl bg-[#dce8d8] border border-[#c4d9bf] text-[#365646] text-xs flex items-start gap-2">
                   <CheckCircle2 className="w-4 h-4 text-[#46705b] flex-shrink-0 mt-0.5" />
                   <span>{successMsg}</span>
+                </div>
+              )}
+
+              {/* Submission Category Selector (Feature 4: Personal vs Challenge Distinction) */}
+              <div>
+                <label className="block text-xs font-bold text-[#40281d] uppercase tracking-wider mb-1.5">
+                  Submission Category
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSubmissionCategory('PERSONAL');
+                      setError(null);
+                      onClearPreselectedChallenge?.();
+                    }}
+                    className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                      submissionCategory === 'PERSONAL'
+                        ? 'bg-[#40281d] text-[#fffdf8] border-[#40281d] shadow-xs'
+                        : 'bg-white text-[#40281d] border-[#eadfce] hover:border-[#e2a72e]'
+                    }`}
+                  >
+                    <div className="text-xs font-bold">Personal Activity</div>
+                    <div
+                      className={`text-[10px] mt-0.5 ${
+                        submissionCategory === 'PERSONAL' ? 'text-[#e2a72e]' : 'text-[#78675e]'
+                      }`}
+                    >
+                      Standard 10 pts upon approval
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSubmissionCategory('CHALLENGE');
+                      if (!selectedChallengeId && activeChallenges[0]) {
+                        setSelectedChallengeId(activeChallenges[0].id);
+                      }
+                      setError(null);
+                    }}
+                    className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                      submissionCategory === 'CHALLENGE'
+                        ? 'bg-[#40281d] text-[#fffdf8] border-[#40281d] shadow-xs'
+                        : 'bg-white text-[#40281d] border-[#eadfce] hover:border-[#e2a72e]'
+                    }`}
+                  >
+                    <div className="text-xs font-bold flex items-center gap-1">
+                      <Award className="w-3.5 h-3.5 text-[#e2a72e]" />
+                      <span>Challenge Entry</span>
+                    </div>
+                    <div
+                      className={`text-[10px] mt-0.5 ${
+                        submissionCategory === 'CHALLENGE' ? 'text-[#f4df9e]' : 'text-[#78675e]'
+                      }`}
+                    >
+                      {activeChallenges.length > 0
+                        ? `${activeChallenges.length} active challenge(s)`
+                        : 'No active challenge'}
+                    </div>
+                  </button>
+                </div>
+              </div>
+
+              {/* Challenge Selector & Eligibility Banner */}
+              {submissionCategory === 'CHALLENGE' && (
+                <div className="p-3.5 rounded-2xl bg-[#fbf7ed] border border-[#eadfce] space-y-2.5">
+                  <label className="block text-[11px] font-bold text-[#40281d] uppercase tracking-wider">
+                    Select Active Challenge
+                  </label>
+                  {activeChallenges.length === 0 ? (
+                    <p className="text-xs text-[#78675e]">
+                      No active 7-day challenges are currently running. Switch to Personal Activity to log a standard reusable bag action.
+                    </p>
+                  ) : (
+                    <>
+                      <select
+                        value={selectedChallenge?.id || ''}
+                        onChange={(e) => {
+                          setSelectedChallengeId(e.target.value);
+                          setError(null);
+                        }}
+                        className="w-full px-3 py-2 rounded-xl bg-white border border-[#eadfce] text-xs font-semibold text-[#40281d] focus:border-[#e2a72e] focus:outline-hidden"
+                      >
+                        {activeChallenges.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.title} (+{c.pointsReward} pts{c.peerReviewEnabled ? ' • Peer Review' : ''})
+                          </option>
+                        ))}
+                      </select>
+
+                      {selectedChallenge && (
+                        <div className="text-[11px] text-[#5c463b] flex flex-wrap items-center justify-between gap-1.5">
+                          <span>
+                            Eligible:{' '}
+                            <strong>
+                              {formatEligibleCategoriesLabel(
+                                selectedChallenge.eligibleCategories,
+                                selectedChallenge.eligibilityRequirements
+                              )}
+                            </strong>
+                          </span>
+                          <span className="font-bold text-[#8b6508]">
+                            Fixed +{selectedChallenge.pointsReward} pts
+                          </span>
+                        </div>
+                      )}
+
+                      {!isEligibleForSelectedChallenge && (
+                        <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-semibold flex items-center gap-2">
+                          <AlertCircle className="w-4 h-4 flex-shrink-0 text-red-600" />
+                          <span>{INELIGIBLE_CHALLENGE_MESSAGE}</span>
+                        </div>
+                      )}
+                    </>
+                  )}
                 </div>
               )}
 
@@ -573,24 +784,32 @@ export const ProofPage: React.FC<ProofPageProps> = ({
               {/* Submit Button */}
               <button
                 type="submit"
-                disabled={isLoading}
+                disabled={
+                  isLoading ||
+                  (submissionCategory === 'CHALLENGE' &&
+                    (!selectedChallenge || !isEligibleForSelectedChallenge))
+                }
                 className="w-full py-3 rounded-xl bg-[#40281d] text-[#fffdf8] text-xs font-bold hover:bg-[#523325] disabled:opacity-50 transition-all border border-[#e2a72e]/30 shadow-xs flex items-center justify-center gap-2 cursor-pointer mt-2 active:scale-98"
               >
                 {isLoading ? (
                   <>
                     <div className="w-4 h-4 border-2 border-[#e2a72e] border-t-transparent rounded-full animate-spin" />
-                    <span>Submitting for Admin Verification...</span>
+                    <span>Submitting Verification Proof...</span>
                   </>
                 ) : (
                   <>
                     <UploadCloud className="w-4 h-4 text-[#e2a72e]" />
-                    <span>Submit {evidenceType === 'video' ? 'Video' : 'Photo'} Proof for Admin Review</span>
+                    <span>
+                      {submissionCategory === 'CHALLENGE' && selectedChallenge?.peerReviewEnabled
+                        ? 'Submit Challenge Proof for Peer Review'
+                        : `Submit ${evidenceType === 'video' ? 'Video' : 'Photo'} Proof for Admin Review`}
+                    </span>
                   </>
                 )}
               </button>
 
               <p className="text-[11px] text-[#78675e] text-center pt-0.5">
-                Notice: Submissions do NOT auto-award points. An authorized administrator reviews each piece of evidence to verify compliance.
+                Notice: Submissions do NOT auto-award points. Points are awarded only after verification passes.
               </p>
             </form>
           )}
@@ -628,10 +847,22 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                     key={sub.id}
                     className="p-4 rounded-2xl bg-[#fffdf8] border border-[#eadfce] shadow-2xs space-y-2"
                   >
-                    <div className="flex items-center justify-between">
-                      <span className="font-serif-heading text-xs font-bold text-[#40281d]">
-                        {sub.actionType.replace(/_/g, ' ')}
-                      </span>
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="font-serif-heading text-xs font-bold text-[#40281d]">
+                          {sub.actionType.replace(/_/g, ' ')}
+                        </span>
+                        {sub.submissionCategory === 'CHALLENGE' || sub.challengeId ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#f4df9e]/70 text-[#694c03] border border-[#e8ce82]">
+                            <Award className="w-2.5 h-2.5" />
+                            <span>{sub.challengeTitle || 'Challenge'}</span>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#fbf7ed] text-[#78675e] border border-[#eadfce]">
+                            Personal Post (10 pts)
+                          </span>
+                        )}
+                      </div>
                       {getStatusBadge(sub.status)}
                     </div>
 
@@ -667,6 +898,34 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                       </div>
                     )}
 
+                    {/* Peer review progress & entitlement notice */}
+                    {sub.peerReviewEnabled && (
+                      <div className="mt-2 p-2.5 rounded-xl bg-[#fbf7ed] border border-[#e8ce82] text-[11px] text-[#5c463b] space-y-1">
+                        <div className="flex items-center justify-between font-bold text-[#40281d]">
+                          <span className="flex items-center gap-1">
+                            <Scale className="w-3.5 h-3.5 text-[#8b6508]" />
+                            <span>Peer Review Status</span>
+                          </span>
+                          <span>
+                            {sub.peerReviewCompletedCount || 0}/5 votes
+                            {sub.calculatedPeerPoints !== undefined
+                              ? ` • Score: ${sub.calculatedPeerPoints} pts`
+                              : ''}
+                          </span>
+                        </div>
+                        {sub.pointsEntitlementStatus === 'PENDING_OBLIGATION' && (
+                          <div className="text-[#8b6508] font-semibold">
+                            Points held: Complete 5 peer reviews in the Challenges tab to unlock your points.
+                          </div>
+                        )}
+                        {sub.peerReviewStatus === 'OVERRIDDEN' && (
+                          <div className="text-[#365646] font-semibold">
+                            Finalized by Administrator Override
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     {/* Review result note & points if processed */}
                     {sub.status !== 'PENDING' && (
                       <div className="mt-2 p-2.5 rounded-xl bg-[#fbf7ed] border border-[#eadfce] text-xs space-y-1">
@@ -676,15 +935,23 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                             <span className="text-[#8b6508]">+{sub.pointsAwarded} Points</span>
                           </div>
                         )}
+                        {sub.status === 'REJECTED' && (sub.deductedPoints || 0) > 0 && (
+                          <div className="flex items-center gap-1 text-[11px] font-bold text-rose-700">
+                            <RotateCcw className="w-3 h-3" />
+                            <span>Previously awarded points reversed (-{sub.deductedPoints} pts)</span>
+                          </div>
+                        )}
                         {sub.reviewNote && (
                           <div className="text-[11px] text-[#5c463b]">
                             <span className="font-semibold text-[#40281d]">Review Note: </span>
                             <span>{sub.reviewNote}</span>
                           </div>
                         )}
-                        <div className="text-[10px] text-[#78675e]">
-                          Reviewed by admin on {new Date(sub.reviewedAt || '').toLocaleDateString()}
-                        </div>
+                        {sub.reviewedAt && (
+                          <div className="text-[10px] text-[#78675e]">
+                            Reviewed on {new Date(sub.reviewedAt).toLocaleDateString()}
+                          </div>
+                        )}
                       </div>
                     )}
 

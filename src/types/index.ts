@@ -2,6 +2,11 @@ export type UserRole = 'TOP_ADMIN' | 'ADMIN' | 'REGISTERED_USER';
 
 export type AccountStatus = 'ACTIVE' | 'INACTIVE' | 'SUSPENDED';
 
+export type MembershipCategory =
+  | 'High School Student'
+  | 'College Student'
+  | 'Community Individual';
+
 export interface User {
   id: string;
   fullName: string;
@@ -14,6 +19,12 @@ export interface User {
   avatarUrl?: string;
   bio?: string;
   firebaseUid?: string;
+  membershipCategory?: MembershipCategory;
+  termsAccepted?: boolean;
+  termsVersion?: string;
+  termsAcceptedAt?: string;
+  fcmTokens?: string[];
+  pushNotificationsEnabled?: boolean;
   verifiedActionsCount: number;
   verifiedPoints: number;
   verifiedReusableBagUses: number;
@@ -22,12 +33,76 @@ export interface User {
   verifiedCo2eAvoidedGramsMax: number;
 }
 
-export type ActionType = 
-  | 'USED_REUSABLE_BAG' 
-  | 'REFUSED_SINGLE_USE_BAG' 
+export type ActionType =
+  | 'USED_REUSABLE_BAG'
+  | 'REFUSED_SINGLE_USE_BAG'
   | 'OTHER_ENVIRONMENTAL_ACTION';
 
 export type SubmissionStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
+
+export type SubmissionCategory = 'CHALLENGE' | 'PERSONAL';
+
+export type PeerReviewDecision = 'APPROVE' | 'REJECT';
+
+export type PeerReviewStatus =
+  | 'NOT_APPLICABLE'
+  | 'PENDING_REVIEWS'
+  | 'INITIAL_CALCULATED'
+  | 'AWAITING_OBLIGATION'
+  | 'FINALIZED'
+  | 'IN_REVIEW'
+  | 'PENDING_OBLIGATION'
+  | 'READY_FINALIZED'
+  | 'OVERRIDDEN';
+
+export interface PeerReviewVote {
+  id: string;
+  submissionId: string;
+  challengeId: string;
+  reviewerId: string;
+  reviewerName?: string;
+  decision: PeerReviewDecision;
+  comment?: string;
+  createdAt: string;
+}
+
+export interface PeerReviewQueueItem {
+  submission: ProofSubmission;
+  challengeTitle: string;
+  completedReviews: number;
+  maxReviews: number;
+}
+
+export interface AdminOverrideRecord {
+  action?: 'APPROVED' | 'REJECTED';
+  adminId: string;
+  adminEmail: string;
+  adminName?: string;
+  previousStatus?: string;
+  newStatus?: string;
+  previousPoints?: number;
+  newPoints?: number;
+  note?: string;
+  timestamp: string;
+}
+
+export interface PointsTransaction {
+  id: string;
+  submissionId: string;
+  userId: string;
+  challengeId?: string;
+  type: 'AWARD' | 'REVERSAL' | 'RESTORE' | 'DEDUCTION' | 'RESTORATION' | 'ADJUSTMENT';
+  pointsDelta?: number;
+  deltaPoints?: number;
+  balanceBefore?: number;
+  balanceAfter?: number;
+  reason: string;
+  actorId?: string;
+  actorEmail?: string;
+  actorRole?: string;
+  createdAt?: string;
+  timestamp?: string;
+}
 
 export interface ProofSubmission {
   id: string;
@@ -35,6 +110,10 @@ export interface ProofSubmission {
   userName: string;
   userEmail: string;
   actionType: ActionType;
+  submissionCategory?: SubmissionCategory;
+  challengeId?: string;
+  challengeTitle?: string;
+  originalChallengePoints?: number;
   description: string;
   evidenceUrl: string; // Cloudinary secure delivery, storage URL, or video/image source
   proofImageUrl?: string; // Standard Cloudinary proof image reference
@@ -52,6 +131,31 @@ export interface ProofSubmission {
   bagsAvoided?: number;
   co2eGramsMin?: number;
   co2eGramsMax?: number;
+  // Peer review state
+  peerReviewEnabled?: boolean;
+  peerReviewStatus?: PeerReviewStatus;
+  peerReviewVotes?: PeerReviewVote[];
+  peerReviewCompletedCount?: number;
+  peerReviewApprovalCount?: number;
+  peerReviewRejectionCount?: number;
+  calculatedPeerPoints?: number;
+  // Admin override tracking
+  overriddenBy?: string;
+  overriddenAt?: string;
+  overrideNote?: string;
+  overrideHistory?: AdminOverrideRecord[];
+  // Points ledger & reversal integrity
+  pointsEntitlementStatus?: 'NONE' | 'PENDING_OBLIGATION' | 'CREDITED' | 'REVERSED';
+  originalPointsAllocation?: number;
+  currentPointsEntitlement?: number;
+  creditedPoints?: number;
+  deductedPoints?: number;
+  bagsCountCredited?: number;
+  reusableUsesCredited?: number;
+  co2eMinCredited?: number;
+  co2eMaxCredited?: number;
+  actionCredited?: number;
+  ledgerHistory?: PointsTransaction[];
 }
 
 export type ChallengeStatus = 'ACTIVE' | 'UPCOMING' | 'COMPLETED' | 'INACTIVE';
@@ -66,6 +170,14 @@ export interface Challenge {
   requiredActions: string[];
   pointsReward: number;
   eligibilityRequirements: string;
+  eligibleCategories?: MembershipCategory[];
+  durationDays?: number;
+  peerReviewEnabled?: boolean;
+  expiredAt?: string;
+  renewedAt?: string;
+  renewedBy?: string;
+  renewCount?: number;
+  renewalCount?: number;
   status: ChallengeStatus;
   createdAt: string;
   createdBy: string;
@@ -189,6 +301,7 @@ export interface CommunityPost {
   userId: string;
   userName: string;
   userRole?: 'TOP_ADMIN' | 'ADMIN' | 'REGISTERED_USER';
+  userMembershipCategory?: MembershipCategory;
   userProfileImageUrl?: string;
   userAvatarUrl?: string;
   title: string;
@@ -209,21 +322,33 @@ export type NotificationType =
   | 'ACTION_APPROVED'
   | 'ACTION_REJECTED'
   | 'POINTS_AWARDED'
+  | 'POINTS_DEDUCTED'
+  | 'POINTS_RESTORED'
   | 'BADGE_UNLOCKED'
   | 'COMMUNITY_POST'
   | 'NEW_CHALLENGE'
+  | 'CHALLENGE_EXPIRING_SOON'
+  | 'CHALLENGE_EXPIRED'
+  | 'CHALLENGE_RENEWED'
+  | 'MEMBERSHIP_COMPLETED'
+  | 'TERMS_UPDATED'
+  | 'PEER_REVIEW_ASSIGNED'
+  | 'PEER_REVIEW_OBLIGATION'
+  | 'ADMIN_OVERRIDE'
+  | 'ADMIN_ALERT'
   | 'SYSTEM_ANNOUNCEMENT';
 
 export interface AppNotification {
   id: string;
-  userId: string; // Specific user UID or 'ALL' for community broadcasts
+  userId: string; // Specific user UID, 'ADMINS', or 'ALL' for community broadcasts
   title: string;
   message: string;
   type: NotificationType;
   read: boolean;
   createdAt: string;
-  linkTab?: string; // Tab to navigate to ('proof', 'connect', 'rank', 'win', 'challenge')
+  linkTab?: string; // Tab to navigate to ('proof', 'connect', 'rank', 'win', 'challenge', 'admin-reviews', 'top-admin', 'profile')
   actionLabel?: string;
+  eventKey?: string; // Deduplication key so duplicate alerts are not created
   metadata?: Record<string, any>;
 }
 
@@ -236,6 +361,7 @@ export interface LeaderboardEntry {
   verifiedBagsAvoided: number;
   profileImageUrl?: string;
   bio?: string;
+  membershipCategory?: MembershipCategory;
 }
 
 export interface SystemStats {

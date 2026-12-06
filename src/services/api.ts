@@ -12,6 +12,10 @@ import {
   LeaderboardEntry,
   SystemStats,
   AppNotification,
+  MembershipCategory,
+  SubmissionCategory,
+  PeerReviewDecision,
+  PeerReviewQueueItem,
 } from '../types';
 
 const TOKEN_KEY = 'agm_auth_token';
@@ -88,13 +92,31 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
 
 export const api = {
   // Auth
-  firebaseSession: (payload: { uid: string; email: string; fullName?: string; idToken?: string }) =>
+  firebaseSession: (payload: {
+    uid: string;
+    email: string;
+    fullName?: string;
+    idToken?: string;
+    membershipCategory?: MembershipCategory;
+    termsAccepted?: boolean;
+    termsVersion?: string;
+    termsAcceptedAt?: string;
+  }) =>
     request<{ user: User; token: string; message: string }>('/api/auth/firebase-session', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
-  signup: (payload: { fullName: string; email: string; password: string; confirmPassword: string }) =>
+  signup: (payload: {
+    fullName: string;
+    email: string;
+    password: string;
+    confirmPassword: string;
+    membershipCategory?: MembershipCategory;
+    termsAccepted?: boolean;
+    termsVersion?: string;
+    termsAcceptedAt?: string;
+  }) =>
     request<{ user: User; token: string; message: string }>('/api/auth/signup', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -120,7 +142,16 @@ export const api = {
   getMe: () =>
     request<{ user: User }>('/api/auth/me'),
 
-  updateProfile: (payload: { fullName?: string; profileImageUrl?: string; avatarUrl?: string; bio?: string }) =>
+  updateProfile: (payload: {
+    fullName?: string;
+    profileImageUrl?: string;
+    avatarUrl?: string;
+    bio?: string;
+    membershipCategory?: MembershipCategory;
+    termsAccepted?: boolean;
+    termsVersion?: string;
+    termsAcceptedAt?: string;
+  }) =>
     request<{ user: User; message: string }>('/api/auth/profile', {
       method: 'PUT',
       body: JSON.stringify(payload),
@@ -156,6 +187,9 @@ export const api = {
     videoUrl?: string;
     mediaType?: 'image' | 'video';
     cloudinaryPublicId?: string;
+    submissionCategory?: SubmissionCategory;
+    challengeId?: string;
+    challengeTitle?: string;
   }) =>
     request<{ submission: ProofSubmission; message: string }>('/api/proof/submit', {
       method: 'POST',
@@ -168,7 +202,7 @@ export const api = {
   getMySubmissions: () =>
     request<{ submissions: ProofSubmission[] }>('/api/proof/my'),
 
-  // Admin Proof Reviews
+  // Admin Proof Reviews & Peer Review Overrides
   getAdminSubmissions: (status?: string) => {
     const url = status ? `/api/admin/submissions?status=${encodeURIComponent(status)}` : '/api/admin/submissions';
     return request<{ submissions: ProofSubmission[] }>(url);
@@ -176,6 +210,34 @@ export const api = {
 
   reviewSubmission: (id: string, payload: { status: 'APPROVED' | 'REJECTED'; reviewNote?: string; customPoints?: number }) =>
     request<{ submission: ProofSubmission; message: string }>(`/api/admin/submissions/${id}/review`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  overrideSubmission: (id: string, payload: { status: 'APPROVED' | 'REJECTED'; reviewNote?: string }) =>
+    request<{ submission: ProofSubmission; message: string }>(`/api/admin/submissions/${id}/override`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Peer Reviews
+  getPeerReviewQueue: (challengeId?: string) => {
+    const url = challengeId
+      ? `/api/peer-reviews/queue?challengeId=${encodeURIComponent(challengeId)}`
+      : '/api/peer-reviews/queue';
+    return request<{
+      assignments: PeerReviewQueueItem[];
+      obligations: Record<string, { completed: number; required: number; challengeTitle: string }>;
+    }>(url);
+  },
+
+  submitPeerReview: (submissionId: string, payload: { decision: PeerReviewDecision; comment?: string }) =>
+    request<{
+      submission: ProofSubmission;
+      reviewerObligationCount: number;
+      releasedCount: number;
+      message: string;
+    }>(`/api/submissions/${submissionId}/peer-review`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -194,6 +256,11 @@ export const api = {
     request<{ challenge: Challenge; message: string }>(`/api/admin/challenges/${id}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
+    }),
+
+  renewChallenge: (id: string) =>
+    request<{ challenge: Challenge; message: string }>(`/api/admin/challenges/${id}/renew`, {
+      method: 'POST',
     }),
 
   deleteChallenge: (id: string) =>
@@ -306,6 +373,7 @@ export const api = {
     videoUrl?: string;
     mediaType?: 'image' | 'video';
     userProfileImageUrl?: string;
+    userMembershipCategory?: MembershipCategory;
   }) =>
     request<{ post: CommunityPost; message: string }>('/api/community/posts', {
       method: 'POST',
@@ -335,7 +403,7 @@ export const api = {
       method: 'DELETE',
     }),
 
-  // Notifications
+  // Notifications & Push Tokens
   getNotifications: () =>
     request<{ notifications: AppNotification[] }>('/api/notifications'),
 
@@ -348,4 +416,17 @@ export const api = {
     request<{ success: boolean; message: string }>('/api/notifications/read-all', {
       method: 'POST',
     }),
+
+  registerPushToken: (token: string) =>
+    request<{ success: boolean; message: string }>('/api/notifications/register-token', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    }),
+
+  unregisterPushToken: (token?: string) =>
+    request<{ success: boolean }>('/api/notifications/unregister-token', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    }),
 };
+

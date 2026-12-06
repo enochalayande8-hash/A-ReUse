@@ -3,7 +3,8 @@ import { LeaderboardEntry, User } from '../types';
 import { useAuth } from '../services/auth/AuthContext';
 import { EmptyState } from '../components/EmptyState';
 import { UserProfileModal } from '../components/UserProfileModal';
-import { TrendingUp, User as UserIcon, Award, Sparkles } from 'lucide-react';
+import { MembershipBadgeIcon } from '../components/MembershipBadgeIcon';
+import { TrendingUp, Sparkles } from 'lucide-react';
 
 interface RankPageProps {
   leaderboard?: LeaderboardEntry[];
@@ -23,6 +24,7 @@ export const RankPage: React.FC<RankPageProps> = ({ leaderboard = [], onNavigate
         fullName: entry.userName,
         profileImageUrl: entry.profileImageUrl,
         bio: entry.bio,
+        membershipCategory: entry.membershipCategory,
         verifiedPoints: entry.verifiedPoints,
         verifiedActionsCount: entry.verifiedActionsCount,
         verifiedBagsAvoided: entry.verifiedBagsAvoided,
@@ -121,6 +123,7 @@ export const RankPage: React.FC<RankPageProps> = ({ leaderboard = [], onNavigate
                         >
                           {entry.userName || 'Movement Member'}
                         </button>
+                        <MembershipBadgeIcon category={entry.membershipCategory} size="sm" />
                         {isCurrent && (
                           <span className="text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-[#40281d] text-[#fffdf8]">
                             You

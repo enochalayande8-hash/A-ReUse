@@ -3,6 +3,7 @@ import { User } from '../types';
 import { getUserFromFirestore } from '../services/firebase/firestoreService';
 import { api } from '../services/api';
 import { getUserBadges, MovementBadge } from '../utils/badgeUtils';
+import { MembershipBadgeIcon } from './MembershipBadgeIcon';
 import {
   X,
   User as UserIcon,
@@ -209,6 +210,9 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                 >
                   {isTopAdmin ? 'Top Admin' : isAdmin ? 'Admin' : 'Member'}
                 </span>
+                {user.membershipCategory && (
+                  <MembershipBadgeIcon category={user.membershipCategory} showLabel size="sm" />
+                )}
               </div>
 
               {/* Short Bio */}

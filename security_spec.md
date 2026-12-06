@@ -1,36 +1,25 @@
-# Awareness Global Movement - Security Specification
+# A-ReUse (Awareness Global Movement) - Security Specification
 
 ## 1. Data Invariants
-1. **Initial Top Admin Identity**: Initial Top Admin authority is strictly bound to Firebase Auth UID `Bo6cQS55HedBDEADJtcdTyaHqNa2`.
-2. **Role Hierarchy**: `TOP_ADMIN` > `ADMIN` > `REGISTERED_USER`.
-3. **No Self-Elevation**: Regular users and `ADMIN` accounts can never elevate themselves or change their own role to `TOP_ADMIN`.
-4. **No Direct Point or Metric Tampering**: Only authorized administrator reviews and trusted backend services can increment verified actions, award points, or alter official impact totals (bags avoided, CO2e avoided).
-5. **No Proof Self-Approval**: Proof submissions created by users must start with status `PENDING`, `pointsAwarded: 0`, and no reviewer identity. Administrators cannot review their own submissions.
-6. **One-Time Bootstrap**: The server-side bootstrap secret (`BOOTSTRAP_SECRET`) is never exposed in frontend code, Firestore, HTML, or logs. Once bootstrapped, the endpoint refuses further initialization.
-7. **Immutable Audit Logs**: Sensitive administrator operations (`TOP_ADMIN_ADDED_ADMIN`, `ADMIN_DEACTIVATED`, `PROOF_APPROVED`, `PROOF_REJECTED`, `CHALLENGE_CREATED`, `CHALLENGE_UPDATED`, `PRIZE_CREATED`, `PRIZE_UPDATED`, `SETTINGS_UPDATED`) create append-only audit records that cannot be modified or deleted.
+1. **Initial Top Admin Identity**: Initial Top Admin authority is strictly bound to Firebase Auth UID `Bo6cQS55HedBDEADJtcdTyaHqNa2` and owner email `enochalayande8@gmail.com`.
+2. **Role Hierarchy**: `TOP_ADMIN` > `ADMIN` (must be `ACTIVE`) > `REGISTERED_USER`. Deactivated admins lose all admin capabilities immediately.
+3. **No Self-Elevation or Profile Tampering**: Regular users can edit only their own profile fields, membership onboarding (`membershipCategory`, `termsAccepted`, `termsVersion`, `termsAcceptedAt`), and push preferences; they cannot alter `role` or inflate `verifiedPoints`.
+4. **Top-Admin-Exclusive Peer Review Activation**: Only `TOP_ADMIN` may set or toggle `peerReviewEnabled` on `/challenges/{challengeId}`. Regular `ADMIN` accounts are blocked in UI, server API, and Firestore rules.
+5. **Challenge Points Integrity**: Challenge submissions lock `originalChallengePoints` at creation; ordinary review cannot arbitrarily inflate awarded points.
+6. **Peer Review Restrictions & Immutability**: `/peerReviews/{voteId}` is append-only (`allow update, delete: if false`), blocks self-review (`submission.userId != request.auth.uid`), blocks duplicate votes (`!exists(voteId)`), and limits submissions to at most 5 reviews.
+7. **Transactional Points Reversal & Ledger**: `/pointsLedger/{txId}` is strictly immutable (`allow update, delete: if false`), preventing duplicate point awards on repeated re-approvals and reversing credited points cleanly on rejection.
+8. **Push Tokens & Notification Privacy**: `/pushTokens/{tokenId}` is strictly readable and writable only by the token owner or `TOP_ADMIN`. Notifications allow end-users to toggle `read` status only.
 
-## 2. The "Dirty Dozen" Attack Payloads & Security Defenses
-1. **Self-Promotion to TOP_ADMIN**: An attacker creates a profile with `role: "TOP_ADMIN"`.
-   * *Result*: PERMISSION_DENIED (`request.resource.data.role == 'REGISTERED_USER'` enforced).
-2. **Awarding Points on Submission Creation**: An attacker submits a proof with `status: "APPROVED"` and `pointsAwarded: 1000`.
-   * *Result*: PERMISSION_DENIED (`status == 'PENDING'` and `pointsAwarded == 0` enforced).
-3. **Profile Modification Escalation**: An attacker attempts to update their own `role` or `verifiedPoints` via client SDK.
-   * *Result*: PERMISSION_DENIED (`affectedKeys().hasOnly(['fullName', 'profileImageUrl'])` enforced).
-4. **Self-Review by Admin**: An administrator attempts to approve their own submitted proof.
-   * *Result*: PERMISSION_DENIED (`resource.data.userId != request.auth.uid` enforced on review updates).
-5. **Unauthorized Challenge/Prize Modification**: A regular user attempts to edit challenges or prizes.
-   * *Result*: PERMISSION_DENIED (`isTopAdmin()` enforced for write).
-6. **Audit Log Deletion**: An administrator attempts to delete an audit trail document.
-   * *Result*: PERMISSION_DENIED (`allow update, delete: if false;` enforced).
-7. **ID Token Spoofing on Bootstrap**: An unauthenticated user calls `/api/auth/claim-top-admin`.
-   * *Result*: 401 Unauthorized / 403 Forbidden.
-8. **Bootstrap Secret Brute Force**: An attacker makes repeated guesses to `/api/auth/claim-top-admin`.
-   * *Result*: 429 Too Many Requests via rate limiting and safe timing comparison.
-9. **Rogue Admin Creation**: A standard `ADMIN` attempts to create another `TOP_ADMIN`.
-   * *Result*: PERMISSION_DENIED (`isTopAdmin()` required on `/admins/{adminId}`).
-10. **Impact Settings Alteration**: A non-Top Admin writes to `/settings/impact`.
-    * *Result*: PERMISSION_DENIED (`isTopAdmin()` enforced).
-11. **Foreign Proof Creation**: An attacker attempts to create a submission under another user's UID (`userId != request.auth.uid`).
-    * *Result*: PERMISSION_DENIED (`request.resource.data.userId == request.auth.uid` enforced).
-12. **Blanket Read Harvesting**: An unauthenticated client attempts to query all submissions.
-    * *Result*: PERMISSION_DENIED (`isSignedIn()` and owner/admin check enforced).
+## 2. Adversarial Test Matrix
+1. **Self-Promotion to TOP_ADMIN**: Profile creation or update attempting `role: "TOP_ADMIN"` -> `PERMISSION_DENIED`.
+2. **Regular Admin Toggling `peerReviewEnabled`**: Non-Top-Admin attempting to update `peerReviewEnabled` on `/challenges/{id}` -> `PERMISSION_DENIED`.
+3. **Self-Awarding Points on Submission Creation**: Submitting proof with `status: "APPROVED"` or `pointsAwarded > 0` -> `PERMISSION_DENIED`.
+4. **Self Peer Review**: Reviewing own submission in `/peerReviews/{voteId}` -> `PERMISSION_DENIED`.
+5. **Duplicate Peer Review**: Writing second vote document for same `submissionId_reviewerId` -> `PERMISSION_DENIED`.
+6. **Vote Tampering / Deletion**: Updating or deleting existing `/peerReviews/{voteId}` -> `PERMISSION_DENIED`.
+7. **Ledger Forgery / Deletion**: Modifying or deleting `/pointsLedger/{txId}` -> `PERMISSION_DENIED`.
+8. **Foreign Token Theft**: Reading or overwriting another user's `/pushTokens/{tokenId}` -> `PERMISSION_DENIED`.
+9. **Unauthorized Challenge Creation/Renewal**: Regular member creating or renewing a challenge -> `PERMISSION_DENIED`.
+10. **Audit Log Deletion**: Admin attempting to delete `/auditLogs/{id}` -> `PERMISSION_DENIED`.
+11. **Notification Tampering**: Member changing `title` or `message` on a notification -> `PERMISSION_DENIED` (`affectedKeys().hasOnly(['read'])`).
+12. **Inactive Admin Review**: Deactivated admin (`status: "INACTIVE"`) attempting to review a submission -> `PERMISSION_DENIED`.

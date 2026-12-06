@@ -16,6 +16,9 @@ import { AdminReviewPage } from './pages/AdminReviewPage';
 import { TopAdminPanel } from './pages/TopAdminPanel';
 import { ChromeAuthReceiver } from './components/ChromeAuthReceiver';
 import { NotificationCenter } from './components/NotificationCenter';
+import { MembershipAndTermsModal } from './components/MembershipAndTermsModal';
+import { CURRENT_TERMS_VERSION } from './utils/communityPolicy';
+import { subscribeForegroundPushMessages } from './services/firebase/messagingService';
 import { api } from './services/api';
 import {
   fetchChallengesFromFirestore,
@@ -37,7 +40,7 @@ import {
 } from './types';
 
 const MainContent: React.FC = () => {
-  const { user, isAuthenticated, isAdmin, isTopAdmin, refreshUser } = useAuth();
+  const { user, isAuthenticated, isAdmin, isTopAdmin, refreshUser, updateProfile } = useAuth();
 
   // Navigation State
   const [currentTab, setCurrentTab] = useState<string>('home');
@@ -57,6 +60,22 @@ const MainContent: React.FC = () => {
   const [userSubmissions, setUserSubmissions] = useState<ProofSubmission[]>([]);
   const [pendingReviewsCount, setPendingReviewsCount] = useState<number>(0);
   const [orgProfile, setOrgProfile] = useState<OrganizationProfile>(DEFAULT_ORGANIZATION_PROFILE);
+  const [preselectedChallengeId, setPreselectedChallengeId] = useState<string | null>(null);
+
+  const normalizeTab = (tab?: string | null): string => {
+    if (!tab) return 'home';
+    if (tab === 'challenges') return 'challenge';
+    return tab;
+  };
+
+  const handleNavigateTab = (tab: string) => {
+    setCurrentTab(normalizeTab(tab));
+  };
+
+  const handleSelectChallengeForProof = (challengeId: string) => {
+    setPreselectedChallengeId(challengeId);
+    setCurrentTab('proof');
+  };
 
   // Fetch Public Data
   const fetchPublicData = async () => {
@@ -138,11 +157,46 @@ const MainContent: React.FC = () => {
 
   useEffect(() => {
     fetchPublicData();
+
+    // Deep-link via URL ?tab= query parameter (e.g., opened from a push notification)
+    if (typeof window !== 'undefined') {
+      const urlTab = new URLSearchParams(window.location.search).get('tab');
+      if (urlTab) {
+        setCurrentTab(normalizeTab(urlTab));
+      }
+    }
+
+    // Listen to Service Worker notification click messages
+    const handleSwMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'NOTIFICATION_NAVIGATE' && event.data?.tab) {
+        setCurrentTab(normalizeTab(event.data.tab));
+      }
+    };
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    }
+
+    return () => {
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+      }
+    };
   }, []);
 
   useEffect(() => {
     fetchUserData();
-  }, [isAuthenticated, isAdmin]);
+    let unsubPush: (() => void) | null = null;
+    if (isAuthenticated && user?.id) {
+      unsubPush = subscribeForegroundPushMessages(() => {
+        fetchPublicData();
+        fetchUserData();
+        refreshUser();
+      });
+    }
+    return () => {
+      if (unsubPush) unsubPush();
+    };
+  }, [isAuthenticated, isAdmin, user?.id]);
 
   // Immediately redirect if administrative access is revoked or deactivated
   useEffect(() => {
@@ -176,12 +230,21 @@ const MainContent: React.FC = () => {
     refreshUser();
   };
 
+  // Existing members missing membership classification or updated Community Rules / Terms acceptance
+  const needsClassificationOrTermsPrompt = Boolean(
+    isAuthenticated &&
+      user &&
+      (!user.membershipCategory ||
+        !user.termsAccepted ||
+        user.termsVersion !== CURRENT_TERMS_VERSION)
+  );
+
   return (
     <div className="min-h-screen flex flex-col bg-[#fbf7ed] text-[#40281d] selection:bg-[#e2a72e]/30 selection:text-[#40281d] w-full max-w-full overflow-x-hidden">
       {/* Top Navigation */}
       <Navbar
         currentTab={currentTab}
-        onSelectTab={setCurrentTab}
+        onSelectTab={handleNavigateTab}
         onOpenOwnerSetup={() => setOwnerSetupModalOpen(true)}
         onOpenAuthModal={handleOpenAuth}
         onOpenNotifications={() => setNotificationsModalOpen(true)}
@@ -201,7 +264,8 @@ const MainContent: React.FC = () => {
         {currentTab === 'home' && (
           <HomeDashboard
             challenges={challenges}
-            onNavigate={setCurrentTab}
+            onNavigate={handleNavigateTab}
+            onSelectChallengeForProof={handleSelectChallengeForProof}
             pendingSubmissionsCount={pendingReviewsCount}
           />
         )}
@@ -210,13 +274,21 @@ const MainContent: React.FC = () => {
           <ChallengePage
             challenges={challenges}
             onNavigateToProof={() => setCurrentTab('proof')}
+            onSelectChallengeForProof={handleSelectChallengeForProof}
             onNavigateToTopAdmin={isTopAdmin ? () => setCurrentTab('top-admin') : undefined}
+            onChallengeDataUpdated={() => {
+              fetchUserData();
+              fetchPublicData();
+            }}
           />
         )}
 
         {currentTab === 'proof' && (
           <ProofPage
             userSubmissions={userSubmissions}
+            challenges={challenges}
+            preselectedChallengeId={preselectedChallengeId}
+            onClearPreselectedChallenge={() => setPreselectedChallengeId(null)}
             onSubmissionSuccess={handleProofSubmitted}
             onNavigateToAuth={() => handleOpenAuth('login')}
           />
@@ -254,7 +326,11 @@ const MainContent: React.FC = () => {
         )}
 
         {currentTab === 'admin-reviews' && (
-          <AdminReviewPage onReviewCompleted={handleAdminReviewDone} />
+          <AdminReviewPage
+            challenges={challenges}
+            onReviewCompleted={handleAdminReviewDone}
+            onChallengesUpdated={fetchPublicData}
+          />
         )}
 
         {currentTab === 'top-admin' && (
@@ -276,9 +352,21 @@ const MainContent: React.FC = () => {
       <NotificationCenter
         isOpen={notificationsModalOpen}
         onClose={() => setNotificationsModalOpen(false)}
-        onNavigateTab={setCurrentTab}
+        onNavigateTab={handleNavigateTab}
         onUnreadCountChange={setUnreadNotificationsCount}
       />
+
+      {/* Compulsory Membership Classification & Community Rules/Terms Prompt for Existing Users */}
+      {needsClassificationOrTermsPrompt && user && (
+        <MembershipAndTermsModal
+          user={user}
+          onComplete={async (updates) => {
+            await updateProfile(updates);
+            await refreshUser();
+            fetchPublicData();
+          }}
+        />
+      )}
 
       {/* Auth Modal */}
       <Modal

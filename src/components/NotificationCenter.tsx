@@ -8,6 +8,13 @@ import {
 } from '../services/firebase/firestoreService';
 import { useAuth } from '../services/auth/AuthContext';
 import {
+  requestAndRegisterPushNotifications,
+  subscribeForegroundPushMessages,
+  getPushPermissionStatus,
+  showLocalDeviceNotification,
+  PushPermissionStatus,
+} from '../services/firebase/messagingService';
+import {
   Bell,
   X,
   CheckCheck,
@@ -18,9 +25,10 @@ import {
   MessageSquare,
   Smartphone,
   ChevronRight,
-  ExternalLink,
-  ShieldAlert,
   Volume2,
+  Scale,
+  RotateCcw,
+  RefreshCw,
 } from 'lucide-react';
 
 interface NotificationCenterProps {
@@ -40,14 +48,12 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [filter, setFilter] = useState<'all' | 'unread'>('all');
   const [isLoading, setIsLoading] = useState(false);
-  const [browserPermission, setBrowserPermission] = useState<NotificationPermission>('default');
+  const [browserPermission, setBrowserPermission] = useState<PushPermissionStatus>('default');
   const [phoneTestMessage, setPhoneTestMessage] = useState<string | null>(null);
 
   // Check browser Notification permission on mount
   useEffect(() => {
-    if (typeof window !== 'undefined' && 'Notification' in window) {
-      setBrowserPermission(Notification.permission);
-    }
+    setBrowserPermission(getPushPermissionStatus());
   }, []);
 
   // Fetch notifications
@@ -97,14 +103,25 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
 
   useEffect(() => {
     loadNotifications();
-    // Refresh periodically every 30 seconds
     const timer = setInterval(() => {
       loadNotifications();
     }, 30000);
-    return () => clearInterval(timer);
+
+    // Subscribe to foreground FCM push messages to refresh notifications in real time
+    let unsubscribePush: (() => void) | null = null;
+    if (isAuthenticated && user?.id) {
+      unsubscribePush = subscribeForegroundPushMessages(() => {
+        loadNotifications();
+      });
+    }
+
+    return () => {
+      clearInterval(timer);
+      if (unsubscribePush) unsubscribePush();
+    };
   }, [user?.id, isAuthenticated]);
 
-  // Request browser / phone notifications permission
+  // Request browser / phone notifications permission and register FCM push token
   const handleRequestPhonePermission = async () => {
     if (typeof window === 'undefined' || !('Notification' in window)) {
       setPhoneTestMessage('Web notifications are not supported on this specific browser.');
@@ -112,48 +129,40 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
     }
 
     try {
-      const permission = await Notification.requestPermission();
-      setBrowserPermission(permission);
+      const res = await requestAndRegisterPushNotifications(user?.id || '');
+      setBrowserPermission(res.permission);
 
-      if (permission === 'granted') {
-        setPhoneTestMessage('Phone alerts successfully enabled! Sending confirmation alert...');
-        // Dispatch test notification to verify mobile banner
-        sendMobileNotification(
-          'Awareness Movement Alerts Active! 🔔',
-          'You will receive verified updates on your actions, points, reviews, and community discussions on your phone.'
+      if (res.permission === 'granted') {
+        if (res.fcmToken) {
+          await api.registerPushToken(res.fcmToken).catch(() => {});
+        }
+        setPhoneTestMessage(
+          res.fcmToken
+            ? 'Phone push alerts & FCM delivery enabled!'
+            : 'Phone alerts enabled! Sending confirmation alert...'
         );
-      } else if (permission === 'denied') {
+        await showLocalDeviceNotification(
+          'Awareness Movement Alerts Active! 🔔',
+          'You will receive real-time alerts for challenges, peer reviews, points, and community activity.',
+          'home'
+        );
+      } else if (res.permission === 'denied') {
         setPhoneTestMessage('Alerts were denied. You can re-enable them anytime in your browser site settings.');
+      } else {
+        setPhoneTestMessage(res.message);
       }
     } catch (err) {
       console.warn('[NotificationCenter] Notification request error:', err);
     }
   };
 
-  const sendMobileNotification = (title: string, body: string) => {
-    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
-      try {
-        const notif = new Notification(title, {
-          body,
-          icon: '/InShot_20260917_104142121.png',
-          badge: '/InShot_20260917_104142121.png',
-        });
-        notif.onclick = () => {
-          window.focus();
-          notif.close();
-        };
-      } catch (e) {
-        console.warn('System notification trigger note:', e);
-      }
-    }
-  };
-
-  const handleTestNotification = () => {
-    sendMobileNotification(
+  const handleTestNotification = async () => {
+    await showLocalDeviceNotification(
       'Movement Action Update 🌍',
-      'This is a sample phone notification from Awareness Global Movement. Your mobile alerts are working perfectly!'
+      'This is a sample phone notification from Awareness Global Movement. Your alerts are active!',
+      'challenge'
     );
-    setPhoneTestMessage('Test alert sent! Check your phone notification tray or screen banner.');
+    setPhoneTestMessage('Test alert sent! Check your device notification tray or screen banner.');
     setTimeout(() => setPhoneTestMessage(null), 5000);
   };
 
@@ -344,16 +353,31 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
               let Icon = Bell;
               let iconColor = 'text-[#e2a72e] bg-[#e2a72e]/10';
 
-              if (n.type === 'ACTION_APPROVED') {
+              if (n.type === 'ACTION_APPROVED' || n.type === 'POINTS_AWARDED' || n.type === 'POINTS_RESTORED') {
                 Icon = Award;
                 iconColor = 'text-[#46705b] bg-[#eaf2ec]';
-              } else if (n.type === 'ACTION_REJECTED') {
-                Icon = AlertCircle;
+              } else if (n.type === 'ACTION_REJECTED' || n.type === 'POINTS_DEDUCTED') {
+                Icon = n.type === 'POINTS_DEDUCTED' ? RotateCcw : AlertCircle;
                 iconColor = 'text-rose-600 bg-rose-50';
               } else if (n.type === 'COMMUNITY_POST') {
                 Icon = MessageSquare;
                 iconColor = 'text-sky-700 bg-sky-50';
-              } else if (n.type === 'NEW_CHALLENGE') {
+              } else if (
+                n.type === 'PEER_REVIEW_ASSIGNED' ||
+                n.type === 'PEER_REVIEW_OBLIGATION' ||
+                n.type === ('REVIEW_OBLIGATION' as any) ||
+                n.type === 'ADMIN_OVERRIDE'
+              ) {
+                Icon = Scale;
+                iconColor = 'text-[#8b6508] bg-[#f4df9e]/50';
+              } else if (n.type === 'CHALLENGE_RENEWED') {
+                Icon = RefreshCw;
+                iconColor = 'text-[#46705b] bg-[#dce8d8]';
+              } else if (
+                n.type === 'NEW_CHALLENGE' ||
+                n.type === 'CHALLENGE_EXPIRING_SOON' ||
+                n.type === 'CHALLENGE_EXPIRED'
+              ) {
                 Icon = Sparkles;
                 iconColor = 'text-[#e2a72e] bg-[#fbf7ed] border border-[#e2a72e]/30';
               }

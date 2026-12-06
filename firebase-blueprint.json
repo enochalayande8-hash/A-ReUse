@@ -2,14 +2,21 @@
   "entities": {
     "User": {
       "title": "User",
-      "description": "Registered movement member profile and verified environmental impact metrics.",
+      "description": "Registered movement member profile, membership classification, terms consent, and verified environmental impact metrics.",
       "type": "object",
       "properties": {
         "fullName": { "type": "string", "maxLength": 100 },
         "email": { "type": "string", "maxLength": 120 },
         "role": { "type": "string", "enum": ["TOP_ADMIN", "ADMIN", "REGISTERED_USER"] },
         "accountStatus": { "type": "string", "enum": ["ACTIVE", "INACTIVE", "SUSPENDED"] },
-        "createdAt": { "type": "string" },
+        "adminStatus": { "type": "string", "enum": ["ACTIVE", "INACTIVE"] },
+        "membershipCategory": { "type": "string", "enum": ["High School Student", "College Student", "Community Individual"] },
+        "termsAccepted": { "type": "boolean" },
+        "termsVersion": { "type": "string", "maxLength": 64 },
+        "termsAcceptedAt": { "type": "string", "maxLength": 64 },
+        "fcmTokens": { "type": "array" },
+        "pushNotificationsEnabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 64 },
         "verifiedActionsCount": { "type": "number" },
         "verifiedPoints": { "type": "number" },
         "verifiedReusableBagUses": { "type": "number" },
@@ -24,19 +31,35 @@
     },
     "ProofSubmission": {
       "title": "ProofSubmission",
-      "description": "User submitted evidence of environmental reusable bag or refusal action.",
+      "description": "User submitted evidence for personal environmental posts or 7-day challenges, including peer review votes, obligation holds, and reversal tracking.",
       "type": "object",
       "properties": {
         "userId": { "type": "string", "maxLength": 128 },
         "userName": { "type": "string", "maxLength": 100 },
         "userEmail": { "type": "string", "maxLength": 120 },
+        "userMembershipCategory": { "type": "string", "enum": ["High School Student", "College Student", "Community Individual"] },
         "actionType": { "type": "string", "enum": ["USED_REUSABLE_BAG", "REFUSED_SINGLE_USE_BAG", "OTHER_ENVIRONMENTAL_ACTION"] },
+        "submissionCategory": { "type": "string", "enum": ["CHALLENGE", "PERSONAL"] },
+        "challengeId": { "type": "string", "maxLength": 128 },
+        "challengeTitle": { "type": "string", "maxLength": 200 },
+        "originalChallengePoints": { "type": "number" },
+        "peerReviewEnabled": { "type": "boolean" },
+        "peerReviewVotes": { "type": "array" },
+        "peerReviewCompletedCount": { "type": "number" },
+        "peerReviewApprovalCount": { "type": "number" },
+        "peerReviewRejectionCount": { "type": "number" },
+        "calculatedPeerPoints": { "type": "number" },
+        "peerReviewStatus": { "type": "string", "enum": ["PENDING_REVIEWS", "INITIAL_CALCULATED", "FINALIZED", "AWAITING_OBLIGATION", "OVERRIDDEN"] },
+        "pointsEntitlementStatus": { "type": "string", "enum": ["NONE", "PENDING_OBLIGATION", "CREDITED", "REVERSED"] },
+        "currentPointsEntitlement": { "type": "number" },
+        "creditedPoints": { "type": "number" },
+        "deductedPoints": { "type": "number" },
         "description": { "type": "string", "maxLength": 2000 },
         "evidenceUrl": { "type": "string", "maxLength": 5000000 },
-        "submittedAt": { "type": "string" },
+        "submittedAt": { "type": "string", "maxLength": 64 },
         "status": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED"] },
         "reviewedBy": { "type": "string", "maxLength": 128 },
-        "reviewedAt": { "type": "string" },
+        "reviewedAt": { "type": "string", "maxLength": 64 },
         "reviewNote": { "type": "string", "maxLength": 1000 },
         "pointsAwarded": { "type": "number" },
         "bagsAvoided": { "type": "number" },
@@ -47,22 +70,94 @@
     },
     "Challenge": {
       "title": "Challenge",
-      "description": "Environmental movement campaigns configured by Top Admins.",
+      "description": "Fixed 7-day environmental challenges with membership eligibility and Top-Admin-controlled peer review settings.",
       "type": "object",
       "properties": {
         "title": { "type": "string", "maxLength": 200 },
-        "description": { "type": "string", "maxLength": 5000 },
-        "startDate": { "type": "string" },
-        "endDate": { "type": "string" },
+        "description": { "type": "string", "maxLength": 10000 },
+        "startDate": { "type": "string", "maxLength": 64 },
+        "endDate": { "type": "string", "maxLength": 64 },
+        "durationDays": { "type": "number" },
+        "eligibleCategories": { "type": "array" },
+        "peerReviewEnabled": { "type": "boolean" },
+        "renewalCount": { "type": "number" },
+        "renewedAt": { "type": "string", "maxLength": 64 },
+        "renewedBy": { "type": "string", "maxLength": 128 },
         "rules": { "type": "array" },
         "requiredActions": { "type": "array" },
         "pointsReward": { "type": "number" },
         "eligibilityRequirements": { "type": "string", "maxLength": 1000 },
         "status": { "type": "string", "enum": ["ACTIVE", "UPCOMING", "COMPLETED", "INACTIVE"] },
-        "createdAt": { "type": "string" },
-        "createdBy": { "type": "string" }
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "createdBy": { "type": "string", "maxLength": 128 }
       },
       "required": ["title", "description", "status", "pointsReward"]
+    },
+    "PeerReviewVote": {
+      "title": "PeerReviewVote",
+      "description": "Immutable peer review vote (APPROVE/REJECT) on a peer-review-enabled challenge submission.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 256 },
+        "submissionId": { "type": "string", "maxLength": 128 },
+        "challengeId": { "type": "string", "maxLength": 128 },
+        "reviewerId": { "type": "string", "maxLength": 128 },
+        "reviewerName": { "type": "string", "maxLength": 100 },
+        "decision": { "type": "string", "enum": ["APPROVE", "REJECT"] },
+        "comment": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["submissionId", "challengeId", "reviewerId", "decision", "createdAt"]
+    },
+    "PointsTransaction": {
+      "title": "PointsTransaction",
+      "description": "Immutable transactional ledger preventing duplicate awards and recording reversals and restorations.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 200 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "submissionId": { "type": "string", "maxLength": 128 },
+        "challengeId": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "enum": ["AWARD", "ADJUSTMENT", "REVERSAL", "RESTORE"] },
+        "pointsDelta": { "type": "number" },
+        "balanceBefore": { "type": "number" },
+        "balanceAfter": { "type": "number" },
+        "reason": { "type": "string", "maxLength": 500 },
+        "actorId": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["userId", "submissionId", "type", "pointsDelta", "createdAt"]
+    },
+    "AppNotification": {
+      "title": "AppNotification",
+      "description": "Unified in-app and push notification log with eventKey deduplication and tab deep-linking.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 256 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 200 },
+        "message": { "type": "string", "maxLength": 1000 },
+        "type": { "type": "string", "maxLength": 64 },
+        "read": { "type": "boolean" },
+        "linkTab": { "type": "string", "maxLength": 64 },
+        "eventKey": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["userId", "title", "message", "type", "read", "createdAt"]
+    },
+    "PushToken": {
+      "title": "PushToken",
+      "description": "Registered FCM Web Push device token scoped to an authenticated user.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 256 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "token": { "type": "string", "maxLength": 2048 },
+        "platform": { "type": "string", "maxLength": 200 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["userId", "token", "updatedAt"]
     },
     "Prize": {
       "title": "Prize",
@@ -90,8 +185,8 @@
         "name": { "type": "string", "maxLength": 100 },
         "role": { "type": "string", "enum": ["TOP_ADMIN", "ADMIN"] },
         "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE"] },
-        "createdAt": { "type": "string" },
-        "createdBy": { "type": "string" }
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "createdBy": { "type": "string", "maxLength": 128 }
       },
       "required": ["userId", "email", "role", "status"]
     },
@@ -106,7 +201,7 @@
         "targetId": { "type": "string", "maxLength": 128 },
         "targetType": { "type": "string", "maxLength": 50 },
         "details": { "type": "string", "maxLength": 3000 },
-        "timestamp": { "type": "string" }
+        "timestamp": { "type": "string", "maxLength": 64 }
       },
       "required": ["adminId", "adminEmail", "action", "details", "timestamp"]
     },
@@ -117,17 +212,18 @@
       "properties": {
         "userId": { "type": "string", "maxLength": 128 },
         "userName": { "type": "string", "maxLength": 100 },
-        "userRole": { "type": "string" },
+        "userRole": { "type": "string", "maxLength": 32 },
+        "userMembershipCategory": { "type": "string", "enum": ["High School Student", "College Student", "Community Individual"] },
         "userProfileImageUrl": { "type": "string", "maxLength": 5000000 },
         "userAvatarUrl": { "type": "string", "maxLength": 5000000 },
         "title": { "type": "string", "maxLength": 300 },
         "content": { "type": "string", "maxLength": 10000 },
         "category": { "type": "string", "enum": ["CAMPAIGN", "DISCUSSION", "ACHIEVEMENT", "INITIATIVE"] },
-        "createdAt": { "type": "string" },
+        "createdAt": { "type": "string", "maxLength": 64 },
         "likesCount": { "type": "number" },
         "imageUrl": { "type": "string", "maxLength": 5000000 },
         "isPinned": { "type": "boolean" },
-        "pinnedAt": { "type": "string" },
+        "pinnedAt": { "type": "string", "maxLength": 64 },
         "pinnedBy": { "type": "string", "maxLength": 120 }
       },
       "required": ["userId", "title", "content", "category", "createdAt"]
@@ -136,15 +232,31 @@
   "firestore": {
     "/users/{userId}": {
       "schema": "User",
-      "description": "User profiles and aggregate verified metrics."
+      "description": "User profiles, membership categories, terms consent, and aggregate verified metrics."
     },
     "/submissions/{submissionId}": {
       "schema": "ProofSubmission",
-      "description": "Submitted environmental evidence and administrative review records."
+      "description": "Submitted environmental evidence, peer review tallies, and administrative review records."
     },
     "/challenges/{challengeId}": {
       "schema": "Challenge",
-      "description": "Campaign challenges."
+      "description": "7-day environmental campaign challenges with eligibility and peer review configuration."
+    },
+    "/peerReviews/{voteId}": {
+      "schema": "PeerReviewVote",
+      "description": "Immutable peer review votes keyed by submissionId_reviewerId."
+    },
+    "/pointsLedger/{txId}": {
+      "schema": "PointsTransaction",
+      "description": "Immutable points awards, reversals, adjustments, and restorations ledger."
+    },
+    "/notifications/{notificationId}": {
+      "schema": "AppNotification",
+      "description": "Member and broadcast notifications with deduplication keys."
+    },
+    "/pushTokens/{tokenId}": {
+      "schema": "PushToken",
+      "description": "User-scoped FCM web push registration tokens."
     },
     "/prizes/{prizeId}": {
       "schema": "Prize",

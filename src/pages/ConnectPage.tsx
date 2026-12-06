@@ -14,6 +14,7 @@ import { getUserBadges } from '../utils/badgeUtils';
 import { EmptyState } from '../components/EmptyState';
 import { ImageModal } from '../components/ImageModal';
 import { UserProfileModal } from '../components/UserProfileModal';
+import { MembershipBadgeIcon } from '../components/MembershipBadgeIcon';
 import {
   MessageSquare,
   Send,
@@ -248,6 +249,7 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
           imageUrl: imagePreview || undefined,
           videoUrl: attachedVideoUrl || undefined,
           mediaType,
+          userMembershipCategory: user?.membershipCategory,
         });
 
         if (res && res.post) {
@@ -267,6 +269,7 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
           userId: user.id,
           userName: user.fullName || user.email.split('@')[0],
           userRole: user.role,
+          userMembershipCategory: user.membershipCategory,
           userProfileImageUrl: userAvatar,
           title: title.trim(),
           content: content.trim(),
@@ -792,6 +795,7 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
                           id: post.userId,
                           fullName: post.userName,
                           role: post.userRole,
+                          membershipCategory: post.userMembershipCategory,
                           profileImageUrl: post.userProfileImageUrl || post.userAvatarUrl,
                         },
                       })
@@ -813,10 +817,11 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
                     )}
 
                     <div>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="text-xs font-bold text-[#40281d] group-hover:text-[#8b6508] group-hover:underline transition-colors">
                           {post.userName || 'Movement Member'}
                         </span>
+                        <MembershipBadgeIcon category={post.userMembershipCategory} size="sm" />
                         {post.userRole === 'TOP_ADMIN' && (
                           <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded-full bg-[#D4AF37]/20 text-[#8b6508] text-[9px] font-bold border border-[#D4AF37]/40">
                             <Crown className="w-2.5 h-2.5 text-[#8b6508]" />
@@ -1170,6 +1175,7 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
                               <h4 className="text-xs font-bold text-[#40281d] group-hover:text-[#8b6508] transition-colors truncate">
                                 {member.fullName || 'Movement Champion'}
                               </h4>
+                              <MembershipBadgeIcon category={member.membershipCategory} size="sm" />
 
                               {member.role === 'TOP_ADMIN' && (
                                 <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded-full bg-[#D4AF37]/20 text-[#8b6508] text-[9px] font-extrabold border border-[#D4AF37]/40">

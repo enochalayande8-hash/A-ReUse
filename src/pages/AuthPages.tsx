@@ -1,8 +1,29 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { useAuth } from '../services/auth/AuthContext';
-import { Mail, Lock, Eye, EyeOff, User, AlertCircle, CheckCircle2, ArrowLeft, ExternalLink, RefreshCw } from 'lucide-react';
+import {
+  Mail,
+  Lock,
+  Eye,
+  EyeOff,
+  User,
+  AlertCircle,
+  CheckCircle2,
+  ArrowLeft,
+  ExternalLink,
+  BookOpen,
+  GraduationCap,
+  ShieldCheck,
+  ScrollText,
+} from 'lucide-react';
 import { BrandLogo } from '../components/BrandLogo';
 import { startChromeGoogleAuthHandoff, listenForHandoffCompletion } from '../services/auth/chromeAuthHandoff';
+import { MembershipCategory } from '../types';
+import {
+  COMMUNITY_RULES,
+  TERMS_AND_CONDITIONS,
+  CURRENT_TERMS_VERSION,
+  MEMBERSHIP_CATEGORIES,
+} from '../utils/communityPolicy';
 
 interface AuthPagesProps {
   initialMode?: 'login' | 'signup' | 'forgot-password';
@@ -23,6 +44,9 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [membershipCategory, setMembershipCategory] = useState<MembershipCategory | ''>('');
+  const [agreedToTerms, setAgreedToTerms] = useState(false);
+  const [showPolicyDetails, setShowPolicyDetails] = useState(true);
   const [showPassword, setShowPassword] = useState(false);
 
   // State
@@ -182,9 +206,19 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
       return;
     }
 
+    if (!membershipCategory) {
+      setError('Please select your membership classification.');
+      return;
+    }
+
+    if (!agreedToTerms) {
+      setError('You must read and accept the Community Rules and Terms & Conditions to register.');
+      return;
+    }
+
     setIsLoading(true);
     try {
-      await signup(fullName.trim(), email.trim(), password, confirmPassword);
+      await signup(fullName.trim(), email.trim(), password, confirmPassword, membershipCategory, agreedToTerms);
       setSuccessMsg('Account created successfully! Welcome to Awareness Global Movement.');
       if (onSuccess) {
         setTimeout(() => {
@@ -561,6 +595,105 @@ export const AuthPages: React.FC<AuthPagesProps> = ({
                 className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white border border-[#2C1810]/20 text-sm text-[#2C1810] placeholder-[#A1887F] focus:outline-hidden focus:ring-2 focus:ring-[#D4AF37]"
               />
             </div>
+          </div>
+
+          {/* Membership Classification Selection */}
+          <div>
+            <label className="block text-xs font-bold text-[#2C1810] uppercase tracking-wider mb-1.5">
+              Membership Classification *
+            </label>
+            <div className="grid grid-cols-1 gap-2">
+              {MEMBERSHIP_CATEGORIES.map((category) => {
+                const selected = membershipCategory === category;
+                const Icon =
+                  category === 'High School Student'
+                    ? BookOpen
+                    : category === 'College Student'
+                    ? GraduationCap
+                    : User;
+                return (
+                  <button
+                    key={category}
+                    type="button"
+                    disabled={isLoading}
+                    onClick={() => setMembershipCategory(category)}
+                    className={`w-full px-3.5 py-2.5 rounded-xl border text-left flex items-center justify-between transition-all cursor-pointer ${
+                      selected
+                        ? 'bg-[#FDFBF7] border-[#D4AF37] ring-2 ring-[#D4AF37]/30 text-[#2C1810]'
+                        : 'bg-white border-[#2C1810]/15 hover:border-[#2C1810]/35 text-[#5D4037]'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5 text-xs font-bold">
+                      <Icon className="w-4 h-4 text-[#D4AF37]" />
+                      <span>{category}</span>
+                    </span>
+                    <span
+                      className={`w-4 h-4 rounded-full border flex items-center justify-center ${
+                        selected ? 'border-[#2C1810] bg-[#2C1810]' : 'border-[#2C1810]/30'
+                      }`}
+                    >
+                      {selected && <span className="w-1.5 h-1.5 rounded-full bg-[#D4AF37]" />}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Community Rules and Terms & Conditions Agreement */}
+          <div className="rounded-xl border border-[#2C1810]/15 bg-[#FDFBF7] p-3 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#2C1810] flex items-center gap-1.5">
+                <ScrollText className="w-3.5 h-3.5 text-[#D4AF37]" />
+                <span>Community Rules & Terms</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowPolicyDetails((v) => !v)}
+                className="text-[11px] font-bold text-[#795548] hover:text-[#2C1810] underline cursor-pointer"
+              >
+                {showPolicyDetails ? 'Hide Policy' : 'Read Policy'}
+              </button>
+            </div>
+
+            {showPolicyDetails && (
+              <div className="max-h-44 overflow-y-auto rounded-lg bg-white border border-[#2C1810]/10 p-3 space-y-3 text-[11px] text-[#5D4037] leading-relaxed">
+                <div>
+                  <p className="font-extrabold text-[#2C1810] uppercase text-[10px] mb-1">
+                    Community Rules
+                  </p>
+                  <ol className="list-decimal pl-4 space-y-1">
+                    {COMMUNITY_RULES.map((rule, i) => (
+                      <li key={i}>{rule}</li>
+                    ))}
+                  </ol>
+                </div>
+                <div className="border-t border-[#2C1810]/10 pt-2">
+                  <p className="font-extrabold text-[#2C1810] uppercase text-[10px] mb-1 flex items-center gap-1">
+                    <ShieldCheck className="w-3 h-3 text-[#46705b]" />
+                    <span>Terms and Conditions ({CURRENT_TERMS_VERSION})</span>
+                  </p>
+                  <ol className="list-decimal pl-4 space-y-1">
+                    {TERMS_AND_CONDITIONS.map((term, i) => (
+                      <li key={i}>{term}</li>
+                    ))}
+                  </ol>
+                </div>
+              </div>
+            )}
+
+            <label className="flex items-start gap-2 cursor-pointer text-[11px] text-[#2C1810] leading-snug">
+              <input
+                type="checkbox"
+                checked={agreedToTerms}
+                onChange={(e) => setAgreedToTerms(e.target.checked)}
+                disabled={isLoading}
+                className="mt-0.5 w-4 h-4 accent-[#2C1810] cursor-pointer"
+              />
+              <span>
+                I accept the <strong>Community Rules</strong> and <strong>Terms and Conditions</strong> and confirm my membership classification is accurate.
+              </span>
+            </label>
           </div>
 
           <button
