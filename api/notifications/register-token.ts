@@ -7,8 +7,8 @@ import {
 } from '../_lib/firebaseAdmin.js';
 import {
   allowMethods,
-  ApiRequest,
-  ApiResponse,
+  type ApiRequest,
+  type ApiResponse,
   authenticateRequest,
   buildPushTokenDocId,
   HttpAuthError,

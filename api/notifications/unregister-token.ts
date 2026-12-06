@@ -1,4 +1,4 @@
-import { DocumentReference, FieldValue } from 'firebase-admin/firestore';
+import { type DocumentReference, FieldValue } from 'firebase-admin/firestore';
 import {
   getAdminFirestore,
   hasServiceAccountCredentials,
@@ -6,8 +6,8 @@ import {
 } from '../_lib/firebaseAdmin.js';
 import {
   allowMethods,
-  ApiRequest,
-  ApiResponse,
+  type ApiRequest,
+  type ApiResponse,
   authenticateRequest,
   buildPushTokenDocId,
   HttpAuthError,

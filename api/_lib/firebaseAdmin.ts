@@ -1,15 +1,15 @@
 import process from 'node:process';
 import {
-  App as AdminApp,
+  type App as AdminApp,
   cert,
   getApp,
   getApps,
   initializeApp,
-  ServiceAccount,
+  type ServiceAccount,
 } from 'firebase-admin/app';
-import { Auth, getAuth } from 'firebase-admin/auth';
-import { Firestore, getFirestore, initializeFirestore } from 'firebase-admin/firestore';
-import { getMessaging, Messaging } from 'firebase-admin/messaging';
+import { type Auth, getAuth } from 'firebase-admin/auth';
+import { type Firestore, getFirestore, initializeFirestore } from 'firebase-admin/firestore';
+import { getMessaging, type Messaging } from 'firebase-admin/messaging';
 
 export const DEFAULT_FIREBASE_PROJECT_ID = 'a-reuse';
 export const DEFAULT_FIRESTORE_DATABASE_ID =

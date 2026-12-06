@@ -4,8 +4,8 @@ import {
 } from '../_lib/firebaseAdmin.js';
 import {
   allowMethods,
-  ApiRequest,
-  ApiResponse,
+  type ApiRequest,
+  type ApiResponse,
   getQueryParam,
   sendJson,
 } from '../_lib/notificationAuth.js';

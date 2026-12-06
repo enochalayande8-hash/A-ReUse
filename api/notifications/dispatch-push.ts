@@ -1,5 +1,5 @@
-import { FieldValue, Firestore } from 'firebase-admin/firestore';
-import { BatchResponse } from 'firebase-admin/messaging';
+import { FieldValue, type Firestore } from 'firebase-admin/firestore';
+import type { BatchResponse } from 'firebase-admin/messaging';
 import {
   classifyServerFcmError,
   getAdminFirestore,
@@ -10,8 +10,8 @@ import {
 } from '../_lib/firebaseAdmin.js';
 import {
   allowMethods,
-  ApiRequest,
-  ApiResponse,
+  type ApiRequest,
+  type ApiResponse,
   authenticateRequest,
   buildPushTokenDocId,
   HttpAuthError,
@@ -19,7 +19,7 @@ import {
   isValidFcmToken,
   readJsonBody,
   sendJson,
-  VerifiedDispatchNotification,
+  type VerifiedDispatchNotification,
   verifyPushDispatchAuthorization,
 } from '../_lib/notificationAuth.js';
 
