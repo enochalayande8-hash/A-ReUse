@@ -2,7 +2,11 @@ import React, { useState, useEffect } from 'react';
 import { Challenge, ProofSubmission, SubmissionCategory } from '../types';
 import { useAuth } from '../services/auth/AuthContext';
 import { api } from '../services/api';
-import { createSubmissionInFirestore } from '../services/firebase/firestoreService';
+import {
+  createSubmissionInFirestore,
+  createNotificationInFirestore,
+  fetchAdminsFromFirestore,
+} from '../services/firebase/firestoreService';
 import { EmptyState } from '../components/EmptyState';
 import { ImageModal } from '../components/ImageModal';
 import {
@@ -354,6 +358,43 @@ export const ProofPage: React.FC<ProofPageProps> = ({
         };
 
         await createSubmissionInFirestore(newSubmission);
+        // Notify submitter directly in Firestore
+        await createNotificationInFirestore({
+          id: `notif_${newSubmission.userId}_sub_${newSubmission.id}`,
+          userId: newSubmission.userId,
+          title: newSubmission.peerReviewEnabled ? 'Challenge Proof Entered Peer Review ⚖️' : 'Proof Submitted for Review 📸',
+          message: newSubmission.peerReviewEnabled
+            ? `Your submission for "${newSubmission.challengeTitle || 'challenge'}" is live! Remember to review at least 5 peers' submissions to unlock your points.`
+            : `Your ${newSubmission.actionType.replace(/_/g, ' ').toLowerCase()} evidence is queued for administrator review.`,
+          type: newSubmission.peerReviewEnabled ? 'PEER_REVIEW_OBLIGATION' : 'ACTION_SUBMITTED',
+          read: false,
+          createdAt: new Date().toISOString(),
+          linkTab: newSubmission.peerReviewEnabled ? 'challenges' : 'proof',
+          actionLabel: newSubmission.peerReviewEnabled ? 'Review Peers' : 'View Submissions',
+          eventKey: `sub_self_${newSubmission.id}`,
+        });
+        // Notify active admins for non-peer-review submissions
+        if (!newSubmission.peerReviewEnabled) {
+          const activeAdmins = await fetchAdminsFromFirestore().catch(() => []);
+          const notifiedIds = new Set<string>();
+          for (const adm of activeAdmins) {
+            if (adm.status === 'ACTIVE' && adm.userId && adm.userId !== newSubmission.userId && !notifiedIds.has(adm.userId)) {
+              notifiedIds.add(adm.userId);
+              await createNotificationInFirestore({
+                id: `notif_${adm.userId}_sub_${newSubmission.id}`,
+                userId: adm.userId,
+                title: 'New Proof Submission to Review 📋',
+                message: `${newSubmission.userName} submitted ${newSubmission.actionType.replace(/_/g, ' ').toLowerCase()} proof.`,
+                type: 'ACTION_SUBMITTED',
+                read: false,
+                createdAt: new Date().toISOString(),
+                linkTab: 'admin-reviews',
+                actionLabel: 'Review Proof',
+                eventKey: `sub_admin_${adm.userId}_${newSubmission.id}`,
+              });
+            }
+          }
+        }
         submissionRecord = newSubmission;
       }
 

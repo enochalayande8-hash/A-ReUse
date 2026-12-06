@@ -319,6 +319,7 @@ export interface CommunityPost {
 }
 
 export type NotificationType =
+  | 'ACTION_SUBMITTED'
   | 'ACTION_APPROVED'
   | 'ACTION_REJECTED'
   | 'POINTS_AWARDED'
@@ -345,6 +346,7 @@ export interface AppNotification {
   message: string;
   type: NotificationType;
   read: boolean;
+  readBy?: string[];
   createdAt: string;
   linkTab?: string; // Tab to navigate to ('proof', 'connect', 'rank', 'win', 'challenge', 'admin-reviews', 'top-admin', 'profile')
   actionLabel?: string;

@@ -9,6 +9,7 @@ import {
   fetchChallengesFromFirestore,
   saveChallengeToFirestore,
   renewChallengeInFirestore,
+  createNotificationInFirestore,
 } from '../services/firebase/firestoreService';
 import { EmptyState } from '../components/EmptyState';
 import { ImageModal } from '../components/ImageModal';
@@ -351,6 +352,21 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
           createdBy: user?.id || 'admin',
         };
         await saveChallengeToFirestore(newChallenge);
+        if (newChallenge.status === 'ACTIVE') {
+          await createNotificationInFirestore({
+            id: `notif_ALL_chal_${newChallenge.id}`,
+            userId: 'ALL',
+            title: 'New Movement Challenge Available! 🌱',
+            message: `"${newChallenge.title}" is now active! Earn +${newChallenge.pointsReward} points upon verification.`,
+            type: 'NEW_CHALLENGE',
+            read: false,
+            createdAt: new Date().toISOString(),
+            linkTab: 'challenges',
+            actionLabel: 'Join Challenge',
+            eventKey: `new_chal_${newChallenge.id}`,
+            metadata: { challengeId: newChallenge.id },
+          });
+        }
       }
 
       setFeedback({ type: 'success', text: '7-day challenge published successfully.' });

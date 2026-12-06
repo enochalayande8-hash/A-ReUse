@@ -18,7 +18,10 @@ import { ChromeAuthReceiver } from './components/ChromeAuthReceiver';
 import { NotificationCenter } from './components/NotificationCenter';
 import { MembershipAndTermsModal } from './components/MembershipAndTermsModal';
 import { CURRENT_TERMS_VERSION } from './utils/communityPolicy';
-import { subscribeForegroundPushMessages } from './services/firebase/messagingService';
+import {
+  subscribeForegroundPushMessages,
+  syncExistingPushRegistration,
+} from './services/firebase/messagingService';
 import { api } from './services/api';
 import {
   fetchChallengesFromFirestore,
@@ -27,6 +30,7 @@ import {
   fetchOrgProfileFromFirestore,
   fetchUserSubmissionsFromFirestore,
   fetchAdminSubmissionsFromFirestore,
+  fetchPeerReviewQueueFromFirestore,
   fetchLeaderboardFromFirestore,
 } from './services/firebase/firestoreService';
 import {
@@ -59,6 +63,8 @@ const MainContent: React.FC = () => {
   const [communityPosts, setCommunityPosts] = useState<CommunityPost[]>([]);
   const [userSubmissions, setUserSubmissions] = useState<ProofSubmission[]>([]);
   const [pendingReviewsCount, setPendingReviewsCount] = useState<number>(0);
+  const [pendingPeerReviewsCount, setPendingPeerReviewsCount] = useState<number>(0);
+  const [focusPeerReview, setFocusPeerReview] = useState<boolean>(false);
   const [orgProfile, setOrgProfile] = useState<OrganizationProfile>(DEFAULT_ORGANIZATION_PROFILE);
   const [preselectedChallengeId, setPreselectedChallengeId] = useState<string | null>(null);
 
@@ -70,6 +76,11 @@ const MainContent: React.FC = () => {
 
   const handleNavigateTab = (tab: string) => {
     setCurrentTab(normalizeTab(tab));
+  };
+
+  const handleNavigateToPeerReview = () => {
+    setFocusPeerReview(true);
+    setCurrentTab('challenge');
   };
 
   const handleSelectChallengeForProof = (challengeId: string) => {
@@ -127,6 +138,7 @@ const MainContent: React.FC = () => {
     if (!isAuthenticated) {
       setUserSubmissions([]);
       setPendingReviewsCount(0);
+      setPendingPeerReviewsCount(0);
       return;
     }
 
@@ -149,6 +161,21 @@ const MainContent: React.FC = () => {
           count = pendingSubs.length;
         }
         setPendingReviewsCount(count);
+        setPendingPeerReviewsCount(0);
+      } else if (user?.id) {
+        let peerCount = 0;
+        try {
+          const peerRes = await api.getPeerReviewQueue();
+          peerCount = peerRes.assignments?.length || 0;
+        } catch {
+          const fsPeer = await fetchPeerReviewQueueFromFirestore(user.id).catch(() => ({
+            assignments: [],
+            obligations: {},
+          }));
+          peerCount = fsPeer.assignments.length;
+        }
+        setPendingReviewsCount(0);
+        setPendingPeerReviewsCount(peerCount);
       }
     } catch (err) {
       console.error('Failed to fetch user submissions:', err);
@@ -168,8 +195,9 @@ const MainContent: React.FC = () => {
 
     // Listen to Service Worker notification click messages
     const handleSwMessage = (event: MessageEvent) => {
-      if (event.data?.type === 'NOTIFICATION_NAVIGATE' && event.data?.tab) {
-        setCurrentTab(normalizeTab(event.data.tab));
+      const targetTab = event.data?.linkTab || event.data?.tab;
+      if (event.data?.type === 'NOTIFICATION_NAVIGATE' && targetTab) {
+        setCurrentTab(normalizeTab(targetTab));
       }
     };
     if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
@@ -187,6 +215,13 @@ const MainContent: React.FC = () => {
     fetchUserData();
     let unsubPush: (() => void) | null = null;
     if (isAuthenticated && user?.id) {
+      syncExistingPushRegistration(user.id)
+        .then((token) => {
+          if (token) {
+            api.registerPushToken(token).catch(() => {});
+          }
+        })
+        .catch(() => {});
       unsubPush = subscribeForegroundPushMessages(() => {
         fetchPublicData();
         fetchUserData();
@@ -248,8 +283,9 @@ const MainContent: React.FC = () => {
         onOpenOwnerSetup={() => setOwnerSetupModalOpen(true)}
         onOpenAuthModal={handleOpenAuth}
         onOpenNotifications={() => setNotificationsModalOpen(true)}
+        onNavigateToPeerReview={handleNavigateToPeerReview}
         unreadNotificationsCount={unreadNotificationsCount}
-        pendingReviewsCount={pendingReviewsCount}
+        pendingReviewsCount={isAdmin ? pendingReviewsCount : pendingPeerReviewsCount}
         orgProfile={orgProfile}
       />
 
@@ -266,7 +302,8 @@ const MainContent: React.FC = () => {
             challenges={challenges}
             onNavigate={handleNavigateTab}
             onSelectChallengeForProof={handleSelectChallengeForProof}
-            pendingSubmissionsCount={pendingReviewsCount}
+            onNavigateToPeerReview={handleNavigateToPeerReview}
+            pendingSubmissionsCount={isAdmin ? pendingReviewsCount : pendingPeerReviewsCount}
           />
         )}
 
@@ -276,6 +313,8 @@ const MainContent: React.FC = () => {
             onNavigateToProof={() => setCurrentTab('proof')}
             onSelectChallengeForProof={handleSelectChallengeForProof}
             onNavigateToTopAdmin={isTopAdmin ? () => setCurrentTab('top-admin') : undefined}
+            focusPeerReview={focusPeerReview}
+            onClearFocusPeerReview={() => setFocusPeerReview(false)}
             onChallengeDataUpdated={() => {
               fetchUserData();
               fetchPublicData();

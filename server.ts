@@ -439,6 +439,7 @@ interface DbSchema {
     message: string;
     type: string;
     read: boolean;
+    readBy?: string[];
     createdAt: string;
     linkTab?: string;
     actionLabel?: string;
@@ -565,10 +566,18 @@ async function sendFcmMulticastAsync(userId: string, notif: DbSchema['notificati
     const tokenMap = db.pushTokens || {};
     let tokens: string[] = [];
     if (userId === 'ALL') {
-      const all = Object.values(tokenMap).flat();
-      tokens = Array.from(new Set(all)).filter(Boolean);
+      const fromMap = Object.values(tokenMap).flat();
+      const fromUsers = db.users.flatMap((u) => u.fcmTokens || []);
+      tokens = Array.from(new Set([...fromMap, ...fromUsers])).filter(Boolean);
     } else {
-      tokens = Array.from(new Set(tokenMap[userId] || [])).filter(Boolean);
+      const matchedUser = db.users.find((u) => u.id === userId || u.firebaseUid === userId);
+      const userTokenBuckets = [
+        ...(tokenMap[userId] || []),
+        ...(matchedUser ? tokenMap[matchedUser.id] || [] : []),
+        ...(matchedUser?.firebaseUid ? tokenMap[matchedUser.firebaseUid] || [] : []),
+        ...(matchedUser?.fcmTokens || []),
+      ];
+      tokens = Array.from(new Set(userTokenBuckets)).filter(Boolean);
     }
     if (tokens.length === 0) return;
 
@@ -3413,37 +3422,84 @@ async function startServer() {
       return res.status(400).json({ error: 'Valid push token is required.' });
     }
     if (!db.pushTokens) db.pushTokens = {};
-    const existing = db.pushTokens[user.id] || [];
-    if (!existing.includes(token)) {
-      db.pushTokens[user.id] = [...existing, token].slice(-5);
+    const keys = Array.from(new Set([user.id, user.firebaseUid].filter((v): v is string => Boolean(v))));
+    for (const k of keys) {
+      const existing = db.pushTokens[k] || [];
+      if (!existing.includes(token)) {
+        db.pushTokens[k] = [...existing, token].slice(-5);
+      }
     }
+    user.fcmTokens = Array.from(new Set([...(user.fcmTokens || []), token])).slice(-5);
     user.pushNotificationsEnabled = true;
     saveDatabase(db);
-    res.json({ success: true, message: 'Device push token registered.' });
+    res.json({
+      success: true,
+      serverFcmReady: Boolean(adminMessaging),
+      message: 'Device push token registered.',
+    });
   });
 
   app.post('/api/notifications/unregister-token', requireAuth, (req, res) => {
     const user = (req as any).user as DbSchema['users'][0];
     const { token } = req.body;
-    if (db.pushTokens && db.pushTokens[user.id]) {
-      db.pushTokens[user.id] = token
-        ? db.pushTokens[user.id].filter((t) => t !== token)
-        : [];
+    const keys = Array.from(new Set([user.id, user.firebaseUid].filter((v): v is string => Boolean(v))));
+    if (db.pushTokens) {
+      for (const k of keys) {
+        if (db.pushTokens[k]) {
+          db.pushTokens[k] = token ? db.pushTokens[k].filter((t) => t !== token) : [];
+        }
+      }
+    }
+    if (token && user.fcmTokens) {
+      user.fcmTokens = user.fcmTokens.filter((t) => t !== token);
     }
     user.pushNotificationsEnabled = false;
     saveDatabase(db);
     res.json({ success: true });
   });
 
+  // Best-effort FCM dispatch trigger for client-created Firestore notifications
+  app.post('/api/notifications/dispatch-push', requireAuth, (req, res) => {
+    const { userId, title, message, type, linkTab, eventKey, id } = req.body || {};
+    if (!userId || !title || !message) {
+      return res.status(400).json({ error: 'userId, title, and message are required.' });
+    }
+    const notif: DbSchema['notifications'][0] = {
+      id: id || 'notif_' + crypto.randomUUID(),
+      userId: String(userId),
+      title: String(title),
+      message: String(message),
+      type: String(type || 'SYSTEM_ANNOUNCEMENT'),
+      read: false,
+      readBy: [],
+      createdAt: new Date().toISOString(),
+      ...(linkTab ? { linkTab: String(linkTab) } : {}),
+      ...(eventKey ? { eventKey: String(eventKey) } : {}),
+    };
+    void sendFcmMulticastAsync(String(userId), notif);
+    res.json({ success: true, serverFcmReady: Boolean(adminMessaging) });
+  });
+
   // Get notifications for current user (plus global broadcast notifications)
   app.get('/api/notifications', async (req, res) => {
     sweepChallengeExpirations();
     const authUser = await getAuthUser(req);
-    const userId = authUser?.id || '';
-
-    const list = (db.notifications || []).filter(
-      n => n.userId === 'ALL' || (userId && n.userId === userId)
+    const candidateIds = Array.from(
+      new Set([authUser?.id, authUser?.firebaseUid].filter((v): v is string => Boolean(v)))
     );
+
+    const list = (db.notifications || [])
+      .filter((n) => n.userId === 'ALL' || candidateIds.includes(n.userId))
+      .map((n) => {
+        if (n.userId === 'ALL') {
+          const readBy = Array.isArray(n.readBy) ? n.readBy : [];
+          return {
+            ...n,
+            read: candidateIds.some((id) => readBy.includes(id)),
+          };
+        }
+        return n;
+      });
 
     const sorted = [...list].sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
@@ -3454,10 +3510,19 @@ async function startServer() {
 
   // Mark single notification as read
   app.post('/api/notifications/:id/read', requireAuth, (req, res) => {
+    const user = (req as any).user as DbSchema['users'][0];
     const { id } = req.params;
     const notif = (db.notifications || []).find(n => n.id === id);
     if (notif) {
-      notif.read = true;
+      const candidateIds = Array.from(
+        new Set([user.id, user.firebaseUid].filter((v): v is string => Boolean(v)))
+      );
+      if (notif.userId === 'ALL') {
+        notif.readBy = Array.from(new Set([...(notif.readBy || []), ...candidateIds]));
+      } else {
+        notif.read = true;
+        notif.readBy = Array.from(new Set([...(notif.readBy || []), ...candidateIds]));
+      }
       saveDatabase(db);
     }
     res.json({ success: true, message: 'Notification marked as read.' });
@@ -3466,10 +3531,16 @@ async function startServer() {
   // Mark all notifications as read for current user
   app.post('/api/notifications/read-all', requireAuth, (req, res) => {
     const user = (req as any).user as DbSchema['users'][0];
+    const candidateIds = Array.from(
+      new Set([user.id, user.firebaseUid].filter((v): v is string => Boolean(v)))
+    );
     if (db.notifications) {
       db.notifications.forEach(n => {
-        if (n.userId === user.id || n.userId === 'ALL') {
+        if (n.userId === 'ALL') {
+          n.readBy = Array.from(new Set([...(n.readBy || []), ...candidateIds]));
+        } else if (candidateIds.includes(n.userId)) {
           n.read = true;
+          n.readBy = Array.from(new Set([...(n.readBy || []), ...candidateIds]));
         }
       });
       saveDatabase(db);

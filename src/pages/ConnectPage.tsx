@@ -9,6 +9,7 @@ import {
   deleteCommunityPostFromFirestore,
   compressImageToDataUrl,
   fetchRegisteredUsersFromFirestore,
+  createNotificationInFirestore,
 } from '../services/firebase/firestoreService';
 import { getUserBadges } from '../utils/badgeUtils';
 import { EmptyState } from '../components/EmptyState';
@@ -284,6 +285,19 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
         };
 
         await addCommunityPostToFirestore(newPost);
+        await createNotificationInFirestore({
+          id: `notif_ALL_post_${newPost.id}`,
+          userId: 'ALL',
+          title: `${newPost.userName} shared a community update 💬`,
+          message: `"${newPost.title}"`,
+          type: 'COMMUNITY_POST',
+          read: false,
+          createdAt: new Date().toISOString(),
+          linkTab: 'connect',
+          actionLabel: 'View Discussion',
+          eventKey: `post_${newPost.id}`,
+          metadata: { postId: newPost.id },
+        });
         createdPost = newPost;
       }
 

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useAuth } from '../services/auth/AuthContext';
 import { Challenge } from '../types';
 import { FormattedDescription } from '../components/FormattedDescription';
+import { StartChallengeNoticeModal } from '../components/StartChallengeNoticeModal';
 import {
   INELIGIBLE_CHALLENGE_MESSAGE,
   isChallengeActive,
@@ -31,6 +32,7 @@ interface HomeDashboardProps {
   challenges?: Challenge[];
   onNavigate: (tab: string) => void;
   onSelectChallengeForProof?: (challengeId: string) => void;
+  onNavigateToPeerReview?: () => void;
   pendingSubmissionsCount?: number;
 }
 
@@ -38,9 +40,12 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   challenges = [],
   onNavigate,
   onSelectChallengeForProof,
+  onNavigateToPeerReview,
+  pendingSubmissionsCount = 0,
 }) => {
-  const { user, isAuthenticated } = useAuth();
+  const { user, isAuthenticated, isAdmin } = useAuth();
   const [eligibilityError, setEligibilityError] = useState<string | null>(null);
+  const [pendingNoticeChallenge, setPendingNoticeChallenge] = useState<Challenge | null>(null);
   const safeChallenges = Array.isArray(challenges) ? challenges : [];
 
   const activeChallenge = safeChallenges.find((c) => isChallengeActive(c));
@@ -57,6 +62,11 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
       setEligibilityError(INELIGIBLE_CHALLENGE_MESSAGE);
       return;
     }
+    setPendingNoticeChallenge(challenge);
+  };
+
+  const handleConfirmChallengeNotice = (challenge: Challenge) => {
+    setPendingNoticeChallenge(null);
     if (onSelectChallengeForProof) {
       onSelectChallengeForProof(challenge.id);
     } else {
@@ -118,6 +128,38 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           </div>
         </button>
       </section>
+
+      {!isAdmin && (
+        <section>
+          <button
+            onClick={() => (onNavigateToPeerReview ? onNavigateToPeerReview() : onNavigate('challenge'))}
+            className="w-full p-3.5 rounded-2xl bg-[#fffdf8] hover:bg-[#fbf7ed] border border-[#e8ce82] text-[#40281d] shadow-2xs flex items-center justify-between gap-3 transition-all cursor-pointer group"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-[#f4df9e]/70 text-[#8b6508] flex items-center justify-center shrink-0">
+                <Scale className="w-4 h-4" />
+              </div>
+              <div className="text-left min-w-0">
+                <div className="text-xs sm:text-sm font-bold text-[#40281d] flex items-center gap-2">
+                  <span>Review Fellow Submissions</span>
+                  {pendingSubmissionsCount > 0 && (
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-[#e2a72e] text-[#40281d]">
+                      {pendingSubmissionsCount} waiting
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-[#78675e] truncate">
+                  Complete 5 peer reviews after submitting to unlock challenge points
+                </p>
+              </div>
+            </div>
+            <span className="px-3 py-1.5 rounded-xl bg-[#40281d] text-[#fffdf8] text-xs font-bold shrink-0 flex items-center gap-1 group-hover:bg-[#523325]">
+              <span>Review</span>
+              <ArrowRight className="w-3 h-3 text-[#e2a72e]" />
+            </span>
+          </button>
+        </section>
+      )}
 
       {/* 3. Current Challenge (Warm, inviting movement card) */}
       <section className="app-card p-5 sm:p-6 border border-[#eadfce]">
@@ -355,6 +397,12 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           </div>
         </div>
       </section>
+
+      <StartChallengeNoticeModal
+        challenge={pendingNoticeChallenge}
+        onConfirm={handleConfirmChallengeNotice}
+        onCancel={() => setPendingNoticeChallenge(null)}
+      />
     </div>
   );
 };

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Challenge, PeerReviewDecision, PeerReviewQueueItem, ProofSubmission } from '../types';
 import { useAuth } from '../services/auth/AuthContext';
 import { api } from '../services/api';
@@ -9,6 +9,7 @@ import {
 import { EmptyState } from '../components/EmptyState';
 import { FormattedDescription } from '../components/FormattedDescription';
 import { ImageModal } from '../components/ImageModal';
+import { StartChallengeNoticeModal } from '../components/StartChallengeNoticeModal';
 import {
   INELIGIBLE_CHALLENGE_MESSAGE,
   isChallengeActive,
@@ -40,6 +41,8 @@ interface ChallengePageProps {
   onSelectChallengeForProof?: (challengeId: string) => void;
   onNavigateToTopAdmin?: () => void;
   onChallengeDataUpdated?: () => void;
+  focusPeerReview?: boolean;
+  onClearFocusPeerReview?: () => void;
 }
 
 export const ChallengePage: React.FC<ChallengePageProps> = ({
@@ -48,8 +51,10 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
   onSelectChallengeForProof,
   onNavigateToTopAdmin,
   onChallengeDataUpdated,
+  focusPeerReview = false,
+  onClearFocusPeerReview,
 }) => {
-  const { user, isAuthenticated, isTopAdmin, refreshUser } = useAuth();
+  const { user, isAuthenticated, isAdmin, isTopAdmin, refreshUser } = useAuth();
   const safeChallenges = Array.isArray(challenges) ? challenges : [];
   // Feature 5: Expired challenges (>7 days) automatically disappear from active challenges view
   const activeChallenges = safeChallenges.filter((c) => isChallengeActive(c));
@@ -58,6 +63,8 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
     activeChallenges.length > 0 ? activeChallenges[0].id : null
   );
   const [eligibilityError, setEligibilityError] = useState<string | null>(null);
+  const [pendingNoticeChallenge, setPendingNoticeChallenge] = useState<Challenge | null>(null);
+  const peerReviewSectionRef = useRef<HTMLElement | null>(null);
 
   // Peer Review Queue & Mandatory 5-Review Obligation State (Features 8 & 9)
   const [queueItems, setQueueItems] = useState<PeerReviewQueueItem[]>([]);
@@ -110,6 +117,20 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
     loadPeerReviewQueue();
   }, [loadPeerReviewQueue]);
 
+  const scrollToPeerReview = useCallback(() => {
+    peerReviewSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, []);
+
+  useEffect(() => {
+    if (focusPeerReview) {
+      const timer = setTimeout(() => {
+        scrollToPeerReview();
+        onClearFocusPeerReview?.();
+      }, 90);
+      return () => clearTimeout(timer);
+    }
+  }, [focusPeerReview, scrollToPeerReview, onClearFocusPeerReview]);
+
   const handleSelectChallenge = (id: string) => {
     setSelectedChallengeId(id);
     setEligibilityError(null);
@@ -117,12 +138,17 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
 
   const handleStartChallenge = (challenge: Challenge) => {
     setEligibilityError(null);
-    if (!isAuthenticated || !user) {
-      onNavigateToProof();
+    if (isAuthenticated && user && !isUserEligibleForChallenge(user, challenge)) {
+      setEligibilityError(INELIGIBLE_CHALLENGE_MESSAGE);
       return;
     }
-    if (!isUserEligibleForChallenge(user, challenge)) {
-      setEligibilityError(INELIGIBLE_CHALLENGE_MESSAGE);
+    setPendingNoticeChallenge(challenge);
+  };
+
+  const handleConfirmChallengeNotice = (challenge: Challenge) => {
+    setPendingNoticeChallenge(null);
+    if (!isAuthenticated || !user) {
+      onNavigateToProof();
       return;
     }
     if (onSelectChallengeForProof) {
@@ -187,7 +213,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
 
   const obligationEntries = Object.entries(obligations);
   const showPeerReviewSection =
-    isAuthenticated && (queueItems.length > 0 || obligationEntries.length > 0);
+    !isAdmin || (isAuthenticated && (queueItems.length > 0 || obligationEntries.length > 0));
 
   return (
     <div className="space-y-6 animate-fadeIn pb-8">
@@ -207,15 +233,33 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
             </p>
           </div>
 
-          {isTopAdmin && onNavigateToTopAdmin && (
-            <button
-              onClick={onNavigateToTopAdmin}
-              className="self-start sm:self-auto px-4 py-2 rounded-xl bg-[#40281d] text-[#e2a72e] text-xs font-bold hover:bg-[#523325] transition-all border border-[#e2a72e]/40 flex items-center gap-2 shadow-xs cursor-pointer"
-            >
-              <PlusCircle className="w-3.5 h-3.5" />
-              <span>Manage Challenges</span>
-            </button>
-          )}
+          <div className="flex items-center gap-2 self-start sm:self-auto">
+            {!isAdmin && (
+              <button
+                type="button"
+                onClick={scrollToPeerReview}
+                className="px-4 py-2 rounded-xl bg-[#fbf7ed] text-[#40281d] text-xs font-bold hover:bg-[#f4df9e]/60 transition-all border border-[#e8ce82] flex items-center gap-2 shadow-2xs cursor-pointer"
+              >
+                <Scale className="w-3.5 h-3.5 text-[#8b6508]" />
+                <span>Review</span>
+                {queueItems.length > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full text-[10px] font-extrabold bg-[#e2a72e] text-[#40281d]">
+                    {queueItems.length}
+                  </span>
+                )}
+              </button>
+            )}
+
+            {isTopAdmin && onNavigateToTopAdmin && (
+              <button
+                onClick={onNavigateToTopAdmin}
+                className="px-4 py-2 rounded-xl bg-[#40281d] text-[#e2a72e] text-xs font-bold hover:bg-[#523325] transition-all border border-[#e2a72e]/40 flex items-center gap-2 shadow-xs cursor-pointer"
+              >
+                <PlusCircle className="w-3.5 h-3.5" />
+                <span>Manage Challenges</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
@@ -407,7 +451,11 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
 
       {/* Peer Review Participation Queue & Obligation Progress (Features 8 & 9) */}
       {showPeerReviewSection && (
-        <section className="app-card p-5 sm:p-6 border border-[#eadfce] space-y-4">
+        <section
+          id="peer-review-section"
+          ref={peerReviewSectionRef}
+          className="app-card p-5 sm:p-6 border border-[#eadfce] space-y-4"
+        >
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#eadfce] pb-3">
             <div>
               <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#8b6508]">
@@ -500,7 +548,18 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
           )}
 
           {/* Assigned Submissions to Review */}
-          {isLoadingQueue ? (
+          {!isAuthenticated ? (
+            <div className="p-4 rounded-2xl bg-[#fbf7ed] border border-[#eadfce] text-xs text-[#5c463b] flex flex-col sm:flex-row items-center justify-between gap-3">
+              <span>Sign in to inspect fellow members&apos; submissions and complete your 5 peer reviews.</span>
+              <button
+                type="button"
+                onClick={onNavigateToProof}
+                className="px-4 py-2 rounded-xl bg-[#40281d] text-[#fffdf8] text-xs font-bold hover:bg-[#523325] cursor-pointer shrink-0"
+              >
+                Sign In to Review
+              </button>
+            </div>
+          ) : isLoadingQueue ? (
             <div className="py-6 text-center text-xs text-[#78675e]">
               Loading peer review assignments...
             </div>
@@ -611,6 +670,11 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
           status={previewSubmission.status}
         />
       )}
+      <StartChallengeNoticeModal
+        challenge={pendingNoticeChallenge}
+        onConfirm={handleConfirmChallengeNotice}
+        onCancel={() => setPendingNoticeChallenge(null)}
+      />
     </div>
   );
 };

@@ -1,8 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { AppNotification } from '../types';
 import { api } from '../services/api';
 import {
   fetchUserNotificationsFromFirestore,
+  subscribeToUserNotificationsInFirestore,
   markNotificationReadInFirestore,
   markAllNotificationsReadInFirestore,
 } from '../services/firebase/firestoreService';
@@ -11,8 +12,11 @@ import {
   requestAndRegisterPushNotifications,
   subscribeForegroundPushMessages,
   getPushPermissionStatus,
+  getPushDiagnostics,
+  syncExistingPushRegistration,
   showLocalDeviceNotification,
   PushPermissionStatus,
+  PushDiagnostics,
 } from '../services/firebase/messagingService';
 import {
   Bell,
@@ -38,6 +42,31 @@ interface NotificationCenterProps {
   onUnreadCountChange?: (count: number) => void;
 }
 
+const SHOWN_OS_NOTIF_KEY = 'agm_shown_os_notif_ids';
+
+const getShownOsNotifIds = (): Set<string> => {
+  try {
+    if (typeof localStorage === 'undefined') return new Set();
+    const raw = localStorage.getItem(SHOWN_OS_NOTIF_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(parsed) ? parsed : []);
+  } catch {
+    return new Set();
+  }
+};
+
+const markOsNotifShown = (id: string) => {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const set = getShownOsNotifIds();
+    set.add(id);
+    const bounded = Array.from(set).slice(-100);
+    localStorage.setItem(SHOWN_OS_NOTIF_KEY, JSON.stringify(bounded));
+  } catch {
+    // ignore storage errors
+  }
+};
+
 export const NotificationCenter: React.FC<NotificationCenterProps> = ({
   isOpen,
   onClose,
@@ -49,77 +78,137 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
   const [filter, setFilter] = useState<'all' | 'unread'>('all');
   const [isLoading, setIsLoading] = useState(false);
   const [browserPermission, setBrowserPermission] = useState<PushPermissionStatus>('default');
+  const [pushDiagnostics, setPushDiagnostics] = useState<PushDiagnostics>(() => getPushDiagnostics());
   const [phoneTestMessage, setPhoneTestMessage] = useState<string | null>(null);
 
-  // Check browser Notification permission on mount
-  useEffect(() => {
+  const fsListRef = useRef<AppNotification[]>([]);
+  const apiListRef = useRef<AppNotification[]>([]);
+  const initialSyncDoneRef = useRef<boolean>(false);
+
+  const refreshDiagnostics = useCallback(() => {
     setBrowserPermission(getPushPermissionStatus());
+    setPushDiagnostics(getPushDiagnostics());
   }, []);
 
-  // Fetch notifications
-  const loadNotifications = async () => {
-    setIsLoading(true);
-    try {
+  const mergeAndEmitNotifications = useCallback(
+    (allowOsAlert: boolean) => {
       const mergedMap = new Map<string, AppNotification>();
-
-      // 1. Try Firestore
-      try {
-        const fsNotifs = await fetchUserNotificationsFromFirestore(user?.id);
-        fsNotifs.forEach((n) => mergedMap.set(n.id, n));
-      } catch (err) {
-        console.warn('[NotificationCenter] Firestore fetch note:', err);
-      }
-
-      // 2. Try Server API
-      try {
-        const res = await api.getNotifications();
-        if (res && res.notifications) {
-          res.notifications.forEach((n) => {
-            if (!mergedMap.has(n.id)) {
-              mergedMap.set(n.id, n);
-            }
-          });
+      fsListRef.current.forEach((n) => mergedMap.set(n.id, n));
+      apiListRef.current.forEach((n) => {
+        if (!mergedMap.has(n.id)) {
+          mergedMap.set(n.id, n);
         }
-      } catch {
-        // Backend offline or standalone client
-      }
+      });
 
       const combined = Array.from(mergedMap.values()).sort(
         (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
       );
 
       setNotifications(combined);
-
       const unreadCount = combined.filter((n) => !n.read).length;
       if (onUnreadCountChange) {
         onUnreadCountChange(unreadCount);
       }
+
+      if (!initialSyncDoneRef.current) {
+        // Seed existing IDs so opening the app doesn't spam historical alerts
+        combined.forEach((n) => {
+          if (n.id) markOsNotifShown(n.id);
+        });
+        initialSyncDoneRef.current = true;
+        return;
+      }
+
+      if (allowOsAlert && getPushPermissionStatus() === 'granted') {
+        const shownIds = getShownOsNotifIds();
+        const newlyArrivedUnread = combined.filter((n) => !n.read && n.id && !shownIds.has(n.id));
+        newlyArrivedUnread.slice(0, 3).forEach((n) => {
+          markOsNotifShown(n.id);
+          showLocalDeviceNotification(n.title, n.message, n.linkTab || 'home', n.id);
+        });
+      }
+    },
+    [onUnreadCountChange]
+  );
+
+  // Check browser Notification permission on mount and whenever drawer opens
+  useEffect(() => {
+    refreshDiagnostics();
+  }, [isOpen, refreshDiagnostics]);
+
+  // Fetch notifications from Firestore & API
+  const loadNotifications = useCallback(async () => {
+    if (!isAuthenticated || (!user?.id && !user?.firebaseUid)) {
+      fsListRef.current = [];
+      apiListRef.current = [];
+      setNotifications([]);
+      onUnreadCountChange?.(0);
+      return;
+    }
+
+    setIsLoading(true);
+    try {
+      const [fsNotifs, apiRes] = await Promise.all([
+        fetchUserNotificationsFromFirestore(user?.id, user?.firebaseUid).catch(() => []),
+        api.getNotifications().catch(() => ({ notifications: [] })),
+      ]);
+
+      fsListRef.current = fsNotifs;
+      apiListRef.current = apiRes?.notifications || [];
+      mergeAndEmitNotifications(true);
     } catch (err) {
       console.warn('[NotificationCenter] Error loading notifications:', err);
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [isAuthenticated, user?.id, user?.firebaseUid, mergeAndEmitNotifications, onUnreadCountChange]);
 
   useEffect(() => {
+    initialSyncDoneRef.current = false;
+
+    if (!isAuthenticated || (!user?.id && !user?.firebaseUid)) {
+      setNotifications([]);
+      onUnreadCountChange?.(0);
+      return;
+    }
+
     loadNotifications();
+
+    const userIds = [user?.id, user?.firebaseUid].filter((v): v is string => Boolean(v && v.trim()));
+    const unsubscribeFirestore = subscribeToUserNotificationsInFirestore(userIds, (fsNotifs) => {
+      fsListRef.current = fsNotifs;
+      mergeAndEmitNotifications(true);
+    });
+
+    if (user?.id) {
+      syncExistingPushRegistration(user.id)
+        .then((token) => {
+          if (token) {
+            api.registerPushToken(token).catch(() => {});
+          }
+          refreshDiagnostics();
+        })
+        .catch(() => {});
+    }
+
     const timer = setInterval(() => {
       loadNotifications();
     }, 30000);
 
-    // Subscribe to foreground FCM push messages to refresh notifications in real time
-    let unsubscribePush: (() => void) | null = null;
-    if (isAuthenticated && user?.id) {
-      unsubscribePush = subscribeForegroundPushMessages(() => {
-        loadNotifications();
-      });
-    }
+    // Subscribe to foreground FCM push messages to refresh notifications and surface alert
+    const unsubscribePush = subscribeForegroundPushMessages((payload) => {
+      loadNotifications();
+      if (getPushPermissionStatus() === 'granted') {
+        showLocalDeviceNotification(payload.title, payload.body, payload.linkTab || 'home');
+      }
+    });
 
     return () => {
       clearInterval(timer);
-      if (unsubscribePush) unsubscribePush();
+      unsubscribeFirestore();
+      unsubscribePush();
     };
-  }, [user?.id, isAuthenticated]);
+  }, [user?.id, user?.firebaseUid, isAuthenticated, loadNotifications, mergeAndEmitNotifications, onUnreadCountChange, refreshDiagnostics]);
 
   // Request browser / phone notifications permission and register FCM push token
   const handleRequestPhonePermission = async () => {
@@ -130,24 +219,18 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
 
     try {
       const res = await requestAndRegisterPushNotifications(user?.id || '');
-      setBrowserPermission(res.permission);
+      refreshDiagnostics();
 
       if (res.permission === 'granted') {
         if (res.fcmToken) {
           await api.registerPushToken(res.fcmToken).catch(() => {});
         }
-        setPhoneTestMessage(
-          res.fcmToken
-            ? 'Phone push alerts & FCM delivery enabled!'
-            : 'Phone alerts enabled! Sending confirmation alert...'
-        );
+        setPhoneTestMessage(res.message);
         await showLocalDeviceNotification(
           'Awareness Movement Alerts Active! 🔔',
           'You will receive real-time alerts for challenges, peer reviews, points, and community activity.',
           'home'
         );
-      } else if (res.permission === 'denied') {
-        setPhoneTestMessage('Alerts were denied. You can re-enable them anytime in your browser site settings.');
       } else {
         setPhoneTestMessage(res.message);
       }
@@ -157,29 +240,34 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
   };
 
   const handleTestNotification = async () => {
-    await showLocalDeviceNotification(
+    const ok = await showLocalDeviceNotification(
       'Movement Action Update 🌍',
       'This is a sample phone notification from Awareness Global Movement. Your alerts are active!',
       'challenge'
     );
-    setPhoneTestMessage('Test alert sent! Check your device notification tray or screen banner.');
+    setPhoneTestMessage(
+      ok
+        ? 'Test alert sent! Check your device notification tray or screen banner.'
+        : 'Unable to display alert — check browser notification settings.'
+    );
     setTimeout(() => setPhoneTestMessage(null), 5000);
   };
 
   // Mark single notification read
   const handleMarkAsRead = async (id: string, linkTab?: string) => {
-    setNotifications((prev) =>
-      prev.map((n) => (n.id === id ? { ...n, read: true } : n))
-    );
+    const targetNotif = notifications.find((n) => n.id === id);
+    const updatedList = notifications.map((n) => (n.id === id ? { ...n, read: true } : n));
+    setNotifications(updatedList);
 
     try {
-      await markNotificationReadInFirestore(id);
+      const readerId = user?.id || user?.firebaseUid;
+      await markNotificationReadInFirestore(id, readerId, targetNotif?.userId === 'ALL');
       api.markNotificationRead(id).catch(() => {});
     } catch {
       // optimistic update
     }
 
-    const newUnread = notifications.filter((n) => n.id !== id && !n.read).length;
+    const newUnread = updatedList.filter((n) => !n.read).length;
     if (onUnreadCountChange) onUnreadCountChange(newUnread);
 
     if (linkTab) {
@@ -195,7 +283,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
 
     try {
       if (user?.id) {
-        await markAllNotificationsReadInFirestore(user.id);
+        await markAllNotificationsReadInFirestore(user.id, user.firebaseUid);
       }
       await api.markAllNotificationsRead().catch(() => {});
     } catch {
@@ -255,7 +343,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
                 {browserPermission === 'granted' ? (
                   <span className="text-[10px] font-bold text-[#46705b] bg-[#eaf2ec] px-2 py-0.5 rounded-full border border-[#d2e4d7] flex items-center gap-1">
                     <CheckCircle2 className="w-3 h-3" />
-                    Active on Phone
+                    {pushDiagnostics.fcmToken ? 'Background Push Active' : 'Session Alerts Active'}
                   </span>
                 ) : (
                   <button
@@ -267,9 +355,17 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
                 )}
               </div>
               <p className="text-[11px] text-[#78675e] mt-1 leading-snug">
-                {browserPermission === 'granted'
-                  ? 'Your browser will push real-time alerts when your proof is approved or new challenges begin.'
-                  : 'Get immediate phone notifications when admins verify your reusable bag actions or award points.'}
+                {pushDiagnostics.isIosNonStandalone
+                  ? 'On iPhone/iPad, tap Share → "Add to Home Screen" and open A-ReUse from your Home Screen to enable phone notifications.'
+                  : pushDiagnostics.isInIframe && browserPermission !== 'granted'
+                  ? 'Preview frames block notification prompts. Open the standalone app link directly in your phone browser to allow outside-the-app alerts.'
+                  : browserPermission === 'granted'
+                  ? pushDiagnostics.fcmToken
+                    ? 'Background push notifications and active-session phone alerts are enabled.'
+                    : pushDiagnostics.hasVapidKey
+                    ? 'Active-session phone alerts are active while A-ReUse is open. Background FCM token pending browser support.'
+                    : 'Active-session phone alerts fire while A-ReUse is open. Closed-app background push requires Firebase Web Push VAPID configuration.'
+                  : 'Get immediate phone notifications when new challenges start, peer reviews update, or points are awarded.'}
               </p>
 
               {browserPermission === 'granted' && (

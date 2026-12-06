@@ -79,6 +79,7 @@ import {
   reviewSubmissionInFirestore,
   compressImageToDataUrl,
   fetchSystemStatsFromFirestore,
+  createNotificationInFirestore,
 } from '../services/firebase/firestoreService';
 
 interface TopAdminPanelProps {
@@ -352,6 +353,21 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
           createdBy: user?.id || 'admin',
         };
         await saveChallengeToFirestore(newChallenge);
+        if (newChallenge.status === 'ACTIVE') {
+          await createNotificationInFirestore({
+            id: `notif_ALL_chal_${newChallenge.id}`,
+            userId: 'ALL',
+            title: 'New Movement Challenge Available! 🌱',
+            message: `"${newChallenge.title}" is now active! Earn +${newChallenge.pointsReward} points upon verification.`,
+            type: 'NEW_CHALLENGE',
+            read: false,
+            createdAt: now.toISOString(),
+            linkTab: 'challenges',
+            actionLabel: 'Join Challenge',
+            eventKey: `new_chal_${newChallenge.id}`,
+            metadata: { challengeId: newChallenge.id },
+          });
+        }
       });
       showMsg(
         'success',

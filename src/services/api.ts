@@ -418,7 +418,7 @@ export const api = {
     }),
 
   registerPushToken: (token: string) =>
-    request<{ success: boolean; message: string }>('/api/notifications/register-token', {
+    request<{ success: boolean; serverFcmReady?: boolean; message: string }>('/api/notifications/register-token', {
       method: 'POST',
       body: JSON.stringify({ token }),
     }),
@@ -427,6 +427,20 @@ export const api = {
     request<{ success: boolean }>('/api/notifications/unregister-token', {
       method: 'POST',
       body: JSON.stringify({ token }),
+    }),
+
+  dispatchPushNotification: (payload: {
+    id?: string;
+    userId: string;
+    title: string;
+    message: string;
+    type?: string;
+    linkTab?: string;
+    eventKey?: string;
+  }) =>
+    request<{ success: boolean; serverFcmReady?: boolean }>('/api/notifications/dispatch-push', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 };
 

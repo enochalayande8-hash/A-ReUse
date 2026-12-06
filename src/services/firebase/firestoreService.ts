@@ -13,6 +13,7 @@ import {
   onSnapshot,
   limit,
   runTransaction,
+  arrayUnion,
 } from 'firebase/firestore';
 import { db, auth } from './firebaseConfig';
 import {
@@ -1053,13 +1054,27 @@ export async function fetchPeerReviewQueueFromFirestore(
 }> {
   if (!db || !userId) return { assignments: [], obligations: {} };
   try {
-    const [subsSnap, reviewsSnap, challengesSnap] = await Promise.all([
-      getDocs(collection(db, 'submissions')),
+    const peerEnabledQuery = query(
+      collection(db, 'submissions'),
+      where('peerReviewEnabled', '==', true)
+    );
+    const ownSubsQuery = query(
+      collection(db, 'submissions'),
+      where('userId', '==', userId)
+    );
+
+    const [peerSnap, ownSnap, reviewsSnap, challengesSnap] = await Promise.all([
+      getDocs(peerEnabledQuery).catch(() => ({ docs: [] })),
+      getDocs(ownSubsQuery).catch(() => ({ docs: [] })),
       getDocs(collection(db, 'peerReviews')).catch(() => ({ docs: [] })),
       getDocs(collection(db, 'challenges')).catch(() => ({ docs: [] })),
     ]);
 
-    const allSubs = subsSnap.docs.map((d) => ({ id: d.id, ...d.data() } as ProofSubmission));
+    const subMap = new Map<string, ProofSubmission>();
+    [...(peerSnap.docs || []), ...(ownSnap.docs || [])].forEach((d) => {
+      subMap.set(d.id, { id: d.id, ...d.data() } as ProofSubmission);
+    });
+    const allSubs = Array.from(subMap.values());
     const allVotes = (reviewsSnap.docs || []).map((d) => d.data() as PeerReviewVote & { submissionId: string; challengeId: string });
     const challengeMap = new Map<string, Challenge>();
     (challengesSnap.docs || []).forEach((d) => challengeMap.set(d.id, { id: d.id, ...d.data() } as Challenge));
@@ -2019,6 +2034,21 @@ export async function fetchSystemStatsFromFirestore(): Promise<SystemStats> {
 // NOTIFICATIONS IN FIRESTORE
 // ----------------------------------------------------
 
+function normalizeNotificationReadState(
+  notif: AppNotification,
+  userIds: string[]
+): AppNotification {
+  if (notif.userId === 'ALL') {
+    const readByList = Array.isArray(notif.readBy) ? notif.readBy : [];
+    const isReadForUser = userIds.some((uid) => readByList.includes(uid));
+    return {
+      ...notif,
+      read: isReadForUser,
+    };
+  }
+  return notif;
+}
+
 export async function createNotificationInFirestore(notification: AppNotification): Promise<void> {
   if (!db || !notification?.id) return;
   try {
@@ -2027,27 +2057,66 @@ export async function createNotificationInFirestore(notification: AppNotificatio
       : notification.id;
     const notifRef = doc(db, 'notifications', docId);
     if (notification.eventKey) {
-      const existing = await getDoc(notifRef);
-      if (existing.exists()) {
+      const existing = await getDoc(notifRef).catch(() => null);
+      if (existing?.exists()) {
         return; // Deduplicate identical eventKey notifications
       }
     }
-    await setDoc(notifRef, { ...notification, id: docId }, { merge: true });
+    const cleanPayload: Record<string, any> = {
+      ...notification,
+      id: docId,
+      ...(notification.userId === 'ALL' && !notification.readBy ? { readBy: [] } : {}),
+    };
+    await setDoc(notifRef, cleanPayload, { merge: true });
+
+    // Best-effort server FCM dispatch for phone/background tray delivery
+    import('../api')
+      .then(({ api }) =>
+        api.dispatchPushNotification({
+          id: docId,
+          userId: notification.userId,
+          title: notification.title,
+          message: notification.message,
+          type: notification.type,
+          linkTab: notification.linkTab,
+          eventKey: notification.eventKey,
+        })
+      )
+      .catch(() => {});
   } catch (err) {
     console.warn('[Firestore] createNotification error:', err);
   }
 }
 
-export async function fetchUserNotificationsFromFirestore(userId?: string): Promise<AppNotification[]> {
+export async function fetchUserNotificationsFromFirestore(
+  userId?: string,
+  firebaseUid?: string
+): Promise<AppNotification[]> {
   if (!db) return [];
+  const candidateIds = Array.from(
+    new Set([userId, firebaseUid, auth?.currentUser?.uid].filter((v): v is string => Boolean(v && v.trim())))
+  );
+  if (candidateIds.length === 0) return [];
+
   try {
     const notifCol = collection(db, 'notifications');
-    const snap = await getDocs(notifCol);
-    const all = snap.docs.map((d) => ({ id: d.id, ...d.data() } as AppNotification));
+    const queries = [
+      getDocs(query(notifCol, where('userId', '==', 'ALL'))).catch(() => ({ docs: [] })),
+      ...candidateIds.map((uid) =>
+        getDocs(query(notifCol, where('userId', '==', uid))).catch(() => ({ docs: [] }))
+      ),
+    ];
 
-    // Filter to user-specific or ALL broadcast
-    const relevant = all.filter((n) => n.userId === 'ALL' || (userId && n.userId === userId));
-    return relevant.sort(
+    const snaps = await Promise.all(queries);
+    const map = new Map<string, AppNotification>();
+    for (const snap of snaps) {
+      for (const d of snap.docs || []) {
+        const raw = { id: d.id, ...d.data() } as AppNotification;
+        map.set(d.id, normalizeNotificationReadState(raw, candidateIds));
+      }
+    }
+
+    return Array.from(map.values()).sort(
       (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
     );
   } catch (err) {
@@ -2056,23 +2125,103 @@ export async function fetchUserNotificationsFromFirestore(userId?: string): Prom
   }
 }
 
-export async function markNotificationReadInFirestore(notificationId: string): Promise<void> {
+export function subscribeToUserNotificationsInFirestore(
+  userIds: string[],
+  onUpdate: (notifications: AppNotification[]) => void
+): () => void {
+  if (!db) return () => {};
+  const cleanIds = Array.from(
+    new Set([...userIds, auth?.currentUser?.uid].filter((v): v is string => Boolean(v && v.trim())))
+  );
+  if (cleanIds.length === 0) return () => {};
+
+  const notifCol = collection(db, 'notifications');
+  const sourceMaps = new Map<string, Map<string, AppNotification>>();
+
+  const emitMerged = () => {
+    const combined = new Map<string, AppNotification>();
+    sourceMaps.forEach((m) => {
+      m.forEach((val, key) => combined.set(key, normalizeNotificationReadState(val, cleanIds)));
+    });
+    const sorted = Array.from(combined.values()).sort(
+      (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+    );
+    onUpdate(sorted);
+  };
+
+  const unsubs: Array<() => void> = [];
+  const targets = ['ALL', ...cleanIds];
+
+  targets.forEach((targetId) => {
+    const bucket = new Map<string, AppNotification>();
+    sourceMaps.set(targetId, bucket);
+    try {
+      const q = query(notifCol, where('userId', '==', targetId));
+      const unsub = onSnapshot(
+        q,
+        (snap) => {
+          bucket.clear();
+          snap.docs.forEach((d) => {
+            bucket.set(d.id, { id: d.id, ...d.data() } as AppNotification);
+          });
+          emitMerged();
+        },
+        (err) => {
+          console.warn(`[Firestore] Notification listener note (${targetId}):`, err?.message || err);
+        }
+      );
+      unsubs.push(unsub);
+    } catch {
+      // ignore setup failure
+    }
+  });
+
+  return () => {
+    unsubs.forEach((fn) => fn());
+  };
+}
+
+export async function markNotificationReadInFirestore(
+  notificationId: string,
+  userId?: string,
+  isBroadcast?: boolean
+): Promise<void> {
   if (!db || !notificationId) return;
   try {
     const notifRef = doc(db, 'notifications', notificationId);
-    await updateDoc(notifRef, { read: true });
+    const readerId = userId || auth?.currentUser?.uid;
+    if (isBroadcast && readerId) {
+      await updateDoc(notifRef, { readBy: arrayUnion(readerId) });
+    } else {
+      await updateDoc(notifRef, {
+        read: true,
+        ...(readerId ? { readBy: arrayUnion(readerId) } : {}),
+      });
+    }
   } catch (err) {
     console.warn('[Firestore] markNotificationRead error:', err);
   }
 }
 
-export async function markAllNotificationsReadInFirestore(userId: string): Promise<void> {
+export async function markAllNotificationsReadInFirestore(
+  userId: string,
+  firebaseUid?: string
+): Promise<void> {
   if (!db || !userId) return;
+  const candidateIds = Array.from(
+    new Set([userId, firebaseUid, auth?.currentUser?.uid].filter((v): v is string => Boolean(v && v.trim())))
+  );
   try {
-    const list = await fetchUserNotificationsFromFirestore(userId);
-    const unread = list.filter((n) => !n.read && (n.userId === userId || n.userId === 'ALL'));
+    const list = await fetchUserNotificationsFromFirestore(userId, firebaseUid);
+    const unread = list.filter((n) => !n.read);
     await Promise.all(
-      unread.map((n) => updateDoc(doc(db, 'notifications', n.id), { read: true }).catch(() => {}))
+      unread.map((n) => {
+        const ref = doc(db, 'notifications', n.id);
+        if (n.userId === 'ALL') {
+          return updateDoc(ref, { readBy: arrayUnion(...candidateIds) }).catch(() => {});
+        }
+        return updateDoc(ref, { read: true, readBy: arrayUnion(...candidateIds) }).catch(() => {});
+      })
     );
   } catch (err) {
     console.warn('[Firestore] markAllNotificationsRead error:', err);

@@ -209,7 +209,7 @@ service cloud.firestore {
         incoming().read is bool;
       allow update: if isSignedIn() &&
         (isAdmin() || existing().userId == request.auth.uid || existing().userId == 'ALL') &&
-        (isAdmin() || incoming().diff(existing()).affectedKeys().hasOnly(['read']));
+        (isAdmin() || incoming().diff(existing()).affectedKeys().hasOnly(['read', 'readBy']));
       allow delete: if isTopAdmin();
     }
 
