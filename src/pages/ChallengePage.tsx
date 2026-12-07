@@ -37,6 +37,7 @@ import {
 
 interface ChallengePageProps {
   challenges?: Challenge[];
+  isActive?: boolean;
   onNavigateToProof: () => void;
   onSelectChallengeForProof?: (challengeId: string) => void;
   onNavigateToTopAdmin?: () => void;
@@ -47,6 +48,7 @@ interface ChallengePageProps {
 
 export const ChallengePage: React.FC<ChallengePageProps> = ({
   challenges = [],
+  isActive = true,
   onNavigateToProof,
   onSelectChallengeForProof,
   onNavigateToTopAdmin,
@@ -89,23 +91,56 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
 
     setIsLoadingQueue(true);
     try {
-      let loaded = false;
-      try {
-        const res = await api.getPeerReviewQueue();
-        if (res && Array.isArray(res.assignments)) {
-          setQueueItems(res.assignments);
-          setObligations(res.obligations || {});
-          loaded = true;
+      const [apiRes, fsRes] = await Promise.all([
+        api.getPeerReviewQueue().catch(() => null),
+        fetchPeerReviewQueueFromFirestore(user.id).catch(() => null),
+      ]);
+
+      const mergedBySubId = new Map<string, PeerReviewQueueItem>();
+      if (apiRes && Array.isArray(apiRes.assignments)) {
+        for (const item of apiRes.assignments) {
+          if (item?.submission?.id) {
+            mergedBySubId.set(item.submission.id, item);
+          }
         }
-      } catch {
-        // Fallback to Firestore
+      }
+      if (fsRes && Array.isArray(fsRes.assignments)) {
+        for (const item of fsRes.assignments) {
+          if (item?.submission?.id) {
+            // Firestore holds authoritative persistent vote counts
+            mergedBySubId.set(item.submission.id, item);
+          }
+        }
       }
 
-      if (!loaded) {
-        const fsRes = await fetchPeerReviewQueueFromFirestore(user.id);
-        setQueueItems(fsRes.assignments);
-        setObligations(fsRes.obligations);
+      const mergedObligations: Record<string, { completed: number; required: number; challengeTitle: string }> = {
+        ...(apiRes?.obligations || {}),
+      };
+      if (fsRes?.obligations) {
+        for (const [cId, ob] of Object.entries(fsRes.obligations)) {
+          const prev = mergedObligations[cId];
+          mergedObligations[cId] = prev
+            ? {
+                completed: Math.max(prev.completed, ob.completed),
+                required: ob.required || prev.required,
+                challengeTitle: ob.challengeTitle || prev.challengeTitle,
+              }
+            : ob;
+        }
       }
+
+      const sortedMerged = Array.from(mergedBySubId.values()).sort((a, b) => {
+        if (a.completedReviews !== b.completedReviews) {
+          return a.completedReviews - b.completedReviews;
+        }
+        return (
+          new Date(a.submission.submittedAt || 0).getTime() -
+          new Date(b.submission.submittedAt || 0).getTime()
+        );
+      });
+
+      setQueueItems(sortedMerged);
+      setObligations(mergedObligations);
     } catch (err) {
       console.warn('[ChallengePage] Unable to load peer review queue:', err);
     } finally {
@@ -114,8 +149,10 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
   }, [isAuthenticated, user?.id]);
 
   useEffect(() => {
-    loadPeerReviewQueue();
-  }, [loadPeerReviewQueue]);
+    if (isActive) {
+      loadPeerReviewQueue();
+    }
+  }, [isActive, loadPeerReviewQueue]);
 
   const scrollToPeerReview = useCallback(() => {
     peerReviewSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -123,13 +160,14 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
 
   useEffect(() => {
     if (focusPeerReview) {
+      loadPeerReviewQueue();
       const timer = setTimeout(() => {
         scrollToPeerReview();
         onClearFocusPeerReview?.();
       }, 90);
       return () => clearTimeout(timer);
     }
-  }, [focusPeerReview, scrollToPeerReview, onClearFocusPeerReview]);
+  }, [focusPeerReview, loadPeerReviewQueue, scrollToPeerReview, onClearFocusPeerReview]);
 
   const handleSelectChallenge = (id: string) => {
     setSelectedChallengeId(id);
@@ -142,7 +180,11 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
       setEligibilityError(INELIGIBLE_CHALLENGE_MESSAGE);
       return;
     }
-    setPendingNoticeChallenge(challenge);
+    if (challenge.peerReviewEnabled) {
+      setPendingNoticeChallenge(challenge);
+    } else {
+      handleConfirmChallengeNotice(challenge);
+    }
   };
 
   const handleConfirmChallengeNotice = (challenge: Challenge) => {
@@ -166,31 +208,34 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
 
     try {
       let message = 'Peer review recorded.';
-      let apiSucceeded = false;
+      let succeeded = false;
 
+      // Primary: Firestore atomic transaction (authoritative cloud persistence)
       try {
-        const res = await api.submitPeerReview(submissionId, { decision, comment });
-        if (res && res.submission) {
-          message = res.message || message;
-          apiSucceeded = true;
-        }
-      } catch (apiErr: any) {
-        // Only fall back to Firestore when the server endpoint is unreachable/404, not on validation errors
-        const msg = String(apiErr?.message || '');
+        const fsRes = await submitPeerReviewInFirestore(submissionId, decision, user, comment);
+        message = fsRes.message || message;
+        succeeded = true;
+        // Best-effort sync to server JSON store if it also tracks this submission
+        api.submitPeerReview(submissionId, { decision, comment }).catch(() => {});
+      } catch (fsErr: any) {
+        const fsMsg = String(fsErr?.message || '');
+        // Only fall back to local server API when submission isn't stored in Firestore
         if (
-          msg.includes('Service endpoint not found') ||
-          msg.includes('not configured') ||
-          msg.includes('Network connection failed')
+          fsMsg.includes('Submission not found') ||
+          fsMsg.includes('Database') ||
+          fsMsg.includes('offline')
         ) {
-          const fsRes = await submitPeerReviewInFirestore(submissionId, decision, user, comment);
-          message = fsRes.message || message;
-          apiSucceeded = true;
+          const apiRes = await api.submitPeerReview(submissionId, { decision, comment });
+          if (apiRes && apiRes.submission) {
+            message = apiRes.message || message;
+            succeeded = true;
+          }
         } else {
-          throw apiErr;
+          throw fsErr;
         }
       }
 
-      if (apiSucceeded) {
+      if (succeeded) {
         setPeerFeedback({ type: 'success', text: message });
         setPeerComments((prev) => {
           const next = { ...prev };
@@ -212,8 +257,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
   };
 
   const obligationEntries = Object.entries(obligations);
-  const showPeerReviewSection =
-    !isAdmin || (isAuthenticated && (queueItems.length > 0 || obligationEntries.length > 0));
+  const showPeerReviewSection = true;
 
   return (
     <div className="space-y-6 animate-fadeIn pb-8">
@@ -234,21 +278,19 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
           </div>
 
           <div className="flex items-center gap-2 self-start sm:self-auto">
-            {!isAdmin && (
-              <button
-                type="button"
-                onClick={scrollToPeerReview}
-                className="px-4 py-2 rounded-xl bg-[#fbf7ed] text-[#40281d] text-xs font-bold hover:bg-[#f4df9e]/60 transition-all border border-[#e8ce82] flex items-center gap-2 shadow-2xs cursor-pointer"
-              >
-                <Scale className="w-3.5 h-3.5 text-[#8b6508]" />
-                <span>Review</span>
-                {queueItems.length > 0 && (
-                  <span className="px-1.5 py-0.2 rounded-full text-[10px] font-extrabold bg-[#e2a72e] text-[#40281d]">
-                    {queueItems.length}
-                  </span>
-                )}
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={scrollToPeerReview}
+              className="px-4 py-2 rounded-xl bg-[#fbf7ed] text-[#40281d] text-xs font-bold hover:bg-[#f4df9e]/60 transition-all border border-[#e8ce82] flex items-center gap-2 shadow-2xs cursor-pointer"
+            >
+              <Scale className="w-3.5 h-3.5 text-[#8b6508]" />
+              <span>Review</span>
+              {queueItems.length > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full text-[10px] font-extrabold bg-[#e2a72e] text-[#40281d]">
+                  {queueItems.length}
+                </span>
+              )}
+            </button>
 
             {isTopAdmin && onNavigateToTopAdmin && (
               <button

@@ -12,6 +12,7 @@ export interface AuthState {
 export interface ProfileUpdatePayload {
   fullName?: string;
   profileImageUrl?: string;
+  avatarUrl?: string;
   bio?: string;
   membershipCategory?: MembershipCategory;
   termsAccepted?: boolean;

@@ -131,10 +131,18 @@ export const api = {
     email: string;
     fullName?: string;
     idToken?: string;
+    profileImageUrl?: string;
+    bio?: string;
     membershipCategory?: MembershipCategory;
     termsAccepted?: boolean;
     termsVersion?: string;
     termsAcceptedAt?: string;
+    verifiedActionsCount?: number;
+    verifiedPoints?: number;
+    verifiedReusableBagUses?: number;
+    verifiedBagsAvoided?: number;
+    verifiedCo2eAvoidedGramsMin?: number;
+    verifiedCo2eAvoidedGramsMax?: number;
   }) =>
     request<{ user: User; token: string; message: string }>('/api/auth/firebase-session', {
       method: 'POST',
@@ -201,6 +209,123 @@ export const api = {
     request<{ topAdminExists: boolean }>('/api/auth/top-admin-status'),
 
   // Proof Submissions & Media Uploads
+  getCloudinarySignature: (payload: {
+    resourceType: 'image' | 'video';
+    folderType?: 'proof' | 'community' | 'profile' | 'brand';
+  }) =>
+    request<{
+      configured: boolean;
+      cloudName: string;
+      apiKey: string;
+      timestamp: number;
+      signature: string;
+      folder: string;
+      resourceType: 'image' | 'video';
+    }>('/api/upload/cloudinary-signature', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  uploadMediaFast: async (
+    fileOrBlob: File | Blob,
+    options: {
+      resourceType: 'image' | 'video';
+      folderType?: 'proof' | 'community' | 'profile' | 'brand';
+      onProgress?: (percent: number) => void;
+    }
+  ): Promise<{ url: string; cloudinaryPublicId?: string; via: 'cloudinary-direct' | 'server-binary' }> => {
+    const { resourceType, folderType = 'proof', onProgress } = options;
+    onProgress?.(2);
+
+    // Path A: Direct Signed Binary Upload to Cloudinary (fastest, zero server hop)
+    try {
+      const sig = await api.getCloudinarySignature({ resourceType, folderType });
+      if (sig?.configured && sig.signature && sig.cloudName && sig.apiKey) {
+        const formData = new FormData();
+        formData.append('file', fileOrBlob);
+        formData.append('api_key', sig.apiKey);
+        formData.append('timestamp', String(sig.timestamp));
+        formData.append('signature', sig.signature);
+        formData.append('folder', sig.folder);
+
+        const directRes = await new Promise<{ url: string; cloudinaryPublicId?: string }>((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open('POST', `https://api.cloudinary.com/v1_1/${sig.cloudName}/${sig.resourceType}/upload`);
+          xhr.upload.onprogress = (ev) => {
+            if (ev.lengthComputable && ev.total > 0) {
+              const pct = Math.min(98, Math.max(5, Math.round((ev.loaded / ev.total) * 100)));
+              onProgress?.(pct);
+            }
+          };
+          xhr.onload = () => {
+            try {
+              const parsed = JSON.parse(xhr.responseText || '{}');
+              if (xhr.status >= 200 && xhr.status < 300 && parsed.secure_url) {
+                onProgress?.(100);
+                resolve({
+                  url: parsed.secure_url,
+                  cloudinaryPublicId: parsed.public_id,
+                });
+              } else {
+                reject(new Error(parsed?.error?.message || 'Direct cloud upload failed.'));
+              }
+            } catch {
+              reject(new Error('Invalid cloud upload response.'));
+            }
+          };
+          xhr.onerror = () => reject(new Error('Network error during direct cloud upload.'));
+          xhr.send(formData);
+        });
+
+        return { ...directRes, via: 'cloudinary-direct' };
+      }
+    } catch (directErr) {
+      console.warn('[Upload] Direct Cloudinary upload fallback to server binary stream:', directErr);
+    }
+
+    // Path B: Binary Stream to Express Server -> Cloudinary
+    const token = await resolveAuthToken(false);
+    const endpoint =
+      resourceType === 'video'
+        ? '/api/upload/video-binary'
+        : `/api/upload/image-binary?folderType=${encodeURIComponent(folderType)}`;
+    const contentType =
+      fileOrBlob.type || (resourceType === 'video' ? 'video/mp4' : 'image/jpeg');
+
+    const serverRes = await new Promise<{ url: string; cloudinaryPublicId?: string }>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', endpoint);
+      if (token) {
+        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      }
+      xhr.setRequestHeader('Content-Type', contentType);
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          const pct = Math.min(95, Math.max(5, Math.round((ev.loaded / ev.total) * 95)));
+          onProgress?.(pct);
+        }
+      };
+      xhr.onload = () => {
+        try {
+          const parsed = JSON.parse(xhr.responseText || '{}');
+          const url = parsed.videoUrl || parsed.imageUrl || parsed.proofImageUrl;
+          if (xhr.status >= 200 && xhr.status < 300 && url) {
+            onProgress?.(100);
+            resolve({ url, cloudinaryPublicId: parsed.cloudinaryPublicId });
+          } else {
+            reject(new Error(parsed?.error || `Server binary upload failed (${xhr.status}).`));
+          }
+        } catch {
+          reject(new Error('Server binary upload endpoint unavailable.'));
+        }
+      };
+      xhr.onerror = () => reject(new Error('Network error during server binary upload.'));
+      xhr.send(fileOrBlob);
+    });
+
+    return { ...serverRes, via: 'server-binary' };
+  },
+
   uploadProofImage: (image: string) =>
     request<{ success: boolean; proofImageUrl: string; cloudinaryPublicId?: string; message?: string }>('/api/proof/upload-image', {
       method: 'POST',

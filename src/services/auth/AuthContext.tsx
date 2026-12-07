@@ -19,7 +19,11 @@ import {
 } from '../firebase/firebaseAuth';
 import {
   saveUserToFirestore,
+  updateUserProfileFieldsInFirestore,
   getUserFromFirestore,
+  getUserByEmailFromFirestore,
+  reconcileUserStatsFromFirestore,
+  isGenericDisplayName,
   checkIfUserIsAdminInFirestore,
   ensureAdminRecordInFirestore,
 } from '../firebase/firestoreService';
@@ -65,109 +69,175 @@ async function resolveUserSession(
   const cleanEmail = (fbUser.email || '').toLowerCase().trim();
   const isTopAdmin = isDesignatedTopAdmin(cleanEmail, fbUser.uid);
 
-  // 1. Attempt backend session exchange (works when deployed on fullstack Node like Render)
-  try {
-    const res = await api.firebaseSession({
-      uid: fbUser.uid,
-      email: cleanEmail,
-      fullName: customFullName || fbUser.displayName || undefined,
-      idToken,
-      ...(extraFields?.membershipCategory ? { membershipCategory: extraFields.membershipCategory } : {}),
-      ...(extraFields?.termsAccepted !== undefined ? { termsAccepted: extraFields.termsAccepted } : {}),
-      ...(extraFields?.termsVersion ? { termsVersion: extraFields.termsVersion } : {}),
-      ...(extraFields?.termsAcceptedAt ? { termsAcceptedAt: extraFields.termsAcceptedAt } : {}),
-    });
-    if (res && res.user && res.token) {
-      if (isTopAdmin) res.user.role = 'TOP_ADMIN';
-      return { user: res.user, token: res.token };
-    }
-  } catch (apiErr) {
-    console.warn('[Auth] Backend API session unreachable, resolving client-side via Firestore:', apiErr);
-  }
-
-  // 2. Client-side Firestore resolution (guaranteed to succeed on Vercel, Netlify, etc.)
+  // 1. Read authoritative user profile & metrics from Firestore FIRST
   let existingUser: User | null = null;
   try {
     existingUser = await getUserFromFirestore(fbUser.uid);
+    if (!existingUser && cleanEmail) {
+      const byEmail = await getUserByEmailFromFirestore(cleanEmail);
+      if (byEmail) {
+        existingUser = {
+          ...byEmail,
+          id: fbUser.uid,
+          firebaseUid: fbUser.uid,
+        };
+      }
+    }
   } catch (fsErr) {
     console.warn('[Firestore] Note reading user document:', fsErr);
   }
 
-  if (existingUser) {
-    if (isTopAdmin) {
-      existingUser.role = 'TOP_ADMIN';
-      existingUser.adminStatus = 'ACTIVE';
-      ensureAdminRecordInFirestore(fbUser.uid, cleanEmail, customFullName || existingUser.fullName, 'TOP_ADMIN').catch(() => {});
-    } else {
-      const isAppointed = await checkIfUserIsAdminInFirestore(fbUser.uid, cleanEmail);
-      if (isAppointed) {
-        existingUser.role = 'ADMIN';
-        existingUser.adminStatus = 'ACTIVE';
-        ensureAdminRecordInFirestore(fbUser.uid, cleanEmail, customFullName || existingUser.fullName, 'ADMIN').catch(() => {});
-      } else {
-        if (existingUser.role === 'ADMIN') {
-          existingUser.role = 'REGISTERED_USER';
-          existingUser.adminStatus = 'INACTIVE';
-        }
-      }
-    }
-    if (customFullName && !existingUser.fullName) {
-      existingUser.fullName = customFullName;
-    }
-    if (extraFields?.membershipCategory && !existingUser.membershipCategory) {
-      existingUser.membershipCategory = extraFields.membershipCategory;
-    }
-    if (extraFields?.termsAccepted && !existingUser.termsAccepted) {
-      existingUser.termsAccepted = true;
-      existingUser.termsVersion = extraFields.termsVersion || CURRENT_TERMS_VERSION;
-      existingUser.termsAcceptedAt = extraFields.termsAcceptedAt || new Date().toISOString();
-    }
-    saveUserToFirestore(existingUser).catch(() => {});
-    return { user: existingUser, token: idToken };
-  }
+  let resolvedRole: 'TOP_ADMIN' | 'ADMIN' | 'REGISTERED_USER' = isTopAdmin
+    ? 'TOP_ADMIN'
+    : (existingUser?.role as any) || 'REGISTERED_USER';
+  let resolvedAdminStatus: 'ACTIVE' | 'INACTIVE' | undefined = existingUser?.adminStatus;
 
-  // 3. New user profile initialization in Firestore
-  let initialRole: 'TOP_ADMIN' | 'ADMIN' | 'REGISTERED_USER' = isTopAdmin ? 'TOP_ADMIN' : 'REGISTERED_USER';
-  let initialAdminStatus: 'ACTIVE' | 'INACTIVE' | undefined = undefined;
-  if (!isTopAdmin) {
+  if (isTopAdmin) {
+    resolvedRole = 'TOP_ADMIN';
+    resolvedAdminStatus = 'ACTIVE';
+    ensureAdminRecordInFirestore(
+      fbUser.uid,
+      cleanEmail,
+      customFullName || existingUser?.fullName || fbUser.displayName,
+      'TOP_ADMIN'
+    ).catch(() => {});
+  } else {
     const isAppointed = await checkIfUserIsAdminInFirestore(fbUser.uid, cleanEmail);
     if (isAppointed) {
-      initialRole = 'ADMIN';
-      initialAdminStatus = 'ACTIVE';
+      resolvedRole = 'ADMIN';
+      resolvedAdminStatus = 'ACTIVE';
+      ensureAdminRecordInFirestore(
+        fbUser.uid,
+        cleanEmail,
+        customFullName || existingUser?.fullName || fbUser.displayName,
+        'ADMIN'
+      ).catch(() => {});
+    } else if (resolvedRole === 'ADMIN') {
+      resolvedRole = 'REGISTERED_USER';
+      resolvedAdminStatus = 'INACTIVE';
     }
   }
 
-  if (initialRole === 'TOP_ADMIN' || initialRole === 'ADMIN') {
-    ensureAdminRecordInFirestore(fbUser.uid, cleanEmail, customFullName || fbUser.displayName, initialRole).catch(() => {});
-  }
+  const isPrivilegedAdmin = resolvedRole === 'TOP_ADMIN' || resolvedRole === 'ADMIN';
 
-  const newUser: User = {
+  const bestInitialName =
+    [customFullName, existingUser?.fullName, fbUser.displayName].find(
+      (n) => n && !isGenericDisplayName(n, cleanEmail)
+    ) ||
+    existingUser?.fullName ||
+    fbUser.displayName ||
+    cleanEmail.split('@')[0] ||
+    'Movement Member';
+
+  let resolvedUser: User = {
     id: fbUser.uid,
     firebaseUid: fbUser.uid,
     email: cleanEmail,
-    fullName: customFullName || fbUser.displayName || cleanEmail.split('@')[0] || 'Movement Member',
-    role: initialRole,
-    accountStatus: 'ACTIVE',
-    ...(initialAdminStatus ? { adminStatus: initialAdminStatus } : {}),
-    ...(extraFields?.membershipCategory ? { membershipCategory: extraFields.membershipCategory } : {}),
-    ...(extraFields?.termsAccepted
+    fullName: bestInitialName,
+    role: resolvedRole,
+    accountStatus: existingUser?.accountStatus || 'ACTIVE',
+    ...(resolvedAdminStatus ? { adminStatus: resolvedAdminStatus } : {}),
+    ...(existingUser?.profileImageUrl || fbUser.photoURL
+      ? { profileImageUrl: existingUser?.profileImageUrl || fbUser.photoURL }
+      : {}),
+    ...(existingUser?.avatarUrl ? { avatarUrl: existingUser.avatarUrl } : {}),
+    ...(existingUser?.bio !== undefined ? { bio: existingUser.bio } : {}),
+    ...(extraFields?.membershipCategory || existingUser?.membershipCategory
+      ? { membershipCategory: extraFields?.membershipCategory || existingUser?.membershipCategory }
+      : {}),
+    ...(extraFields?.termsAccepted || existingUser?.termsAccepted
       ? {
           termsAccepted: true,
-          termsVersion: extraFields.termsVersion || CURRENT_TERMS_VERSION,
-          termsAcceptedAt: extraFields.termsAcceptedAt || new Date().toISOString(),
+          termsVersion: existingUser?.termsVersion || extraFields?.termsVersion || CURRENT_TERMS_VERSION,
+          termsAcceptedAt: existingUser?.termsAcceptedAt || extraFields?.termsAcceptedAt || new Date().toISOString(),
         }
       : {}),
-    createdAt: new Date().toISOString(),
-    verifiedActionsCount: 0,
-    verifiedPoints: 0,
-    verifiedReusableBagUses: 0,
-    verifiedBagsAvoided: 0,
-    verifiedCo2eAvoidedGramsMin: 0,
-    verifiedCo2eAvoidedGramsMax: 0,
+    ...(existingUser?.pushNotificationsEnabled !== undefined
+      ? { pushNotificationsEnabled: existingUser.pushNotificationsEnabled }
+      : {}),
+    createdAt: existingUser?.createdAt || new Date().toISOString(),
+    verifiedActionsCount: existingUser?.verifiedActionsCount || 0,
+    verifiedPoints: existingUser?.verifiedPoints || 0,
+    verifiedReusableBagUses: existingUser?.verifiedReusableBagUses || 0,
+    verifiedBagsAvoided: existingUser?.verifiedBagsAvoided || 0,
+    verifiedCo2eAvoidedGramsMin: existingUser?.verifiedCo2eAvoidedGramsMin || 0,
+    verifiedCo2eAvoidedGramsMax: existingUser?.verifiedCo2eAvoidedGramsMax || 0,
   };
 
-  saveUserToFirestore(newUser).catch(() => {});
-  return { user: newUser, token: idToken };
+  // 2. Reconcile verified stats & wiped profile fields when user doc is missing or has zero/placeholder data
+  const shouldReconcile =
+    !existingUser ||
+    (Number(resolvedUser.verifiedPoints) || 0) === 0 ||
+    (Number(resolvedUser.verifiedActionsCount) || 0) === 0 ||
+    (Number(resolvedUser.verifiedBagsAvoided) || 0) === 0 ||
+    isGenericDisplayName(resolvedUser.fullName, cleanEmail) ||
+    !resolvedUser.membershipCategory ||
+    !resolvedUser.profileImageUrl;
+
+  if (shouldReconcile) {
+    resolvedUser = await reconcileUserStatsFromFirestore(resolvedUser, isPrivilegedAdmin);
+  }
+
+  // Initialize doc in Firestore if brand new, or safely fill missing profile fields without overwriting stats
+  saveUserToFirestore(resolvedUser).catch(() => {});
+
+  // 3. Synchronize backend Express session (hydrating db.json up to Firestore truth, NEVER downgrading)
+  try {
+    const res = await api.firebaseSession({
+      uid: fbUser.uid,
+      email: cleanEmail,
+      fullName: resolvedUser.fullName,
+      idToken,
+      ...(resolvedUser.profileImageUrl ? { profileImageUrl: resolvedUser.profileImageUrl } : {}),
+      ...(resolvedUser.bio !== undefined ? { bio: resolvedUser.bio } : {}),
+      ...(resolvedUser.membershipCategory ? { membershipCategory: resolvedUser.membershipCategory } : {}),
+      ...(resolvedUser.termsAccepted !== undefined ? { termsAccepted: resolvedUser.termsAccepted } : {}),
+      ...(resolvedUser.termsVersion ? { termsVersion: resolvedUser.termsVersion } : {}),
+      ...(resolvedUser.termsAcceptedAt ? { termsAcceptedAt: resolvedUser.termsAcceptedAt } : {}),
+      verifiedActionsCount: resolvedUser.verifiedActionsCount,
+      verifiedPoints: resolvedUser.verifiedPoints,
+      verifiedReusableBagUses: resolvedUser.verifiedReusableBagUses,
+      verifiedBagsAvoided: resolvedUser.verifiedBagsAvoided,
+      verifiedCo2eAvoidedGramsMin: resolvedUser.verifiedCo2eAvoidedGramsMin,
+      verifiedCo2eAvoidedGramsMax: resolvedUser.verifiedCo2eAvoidedGramsMax,
+    });
+    if (res && res.user && res.token) {
+      const mergedUser: User = {
+        ...res.user,
+        ...resolvedUser,
+        fullName: !isGenericDisplayName(resolvedUser.fullName, cleanEmail)
+          ? resolvedUser.fullName
+          : res.user.fullName,
+        membershipCategory: resolvedUser.membershipCategory || res.user.membershipCategory,
+        termsAccepted: resolvedUser.termsAccepted || res.user.termsAccepted,
+        termsVersion: resolvedUser.termsVersion || res.user.termsVersion,
+        termsAcceptedAt: resolvedUser.termsAcceptedAt || res.user.termsAcceptedAt,
+        profileImageUrl: resolvedUser.profileImageUrl || res.user.profileImageUrl,
+        bio: resolvedUser.bio ?? res.user.bio,
+        verifiedActionsCount: Math.max(resolvedUser.verifiedActionsCount || 0, res.user.verifiedActionsCount || 0),
+        verifiedPoints: Math.max(resolvedUser.verifiedPoints || 0, res.user.verifiedPoints || 0),
+        verifiedReusableBagUses: Math.max(
+          resolvedUser.verifiedReusableBagUses || 0,
+          res.user.verifiedReusableBagUses || 0
+        ),
+        verifiedBagsAvoided: Math.max(resolvedUser.verifiedBagsAvoided || 0, res.user.verifiedBagsAvoided || 0),
+        verifiedCo2eAvoidedGramsMin: Math.max(
+          resolvedUser.verifiedCo2eAvoidedGramsMin || 0,
+          res.user.verifiedCo2eAvoidedGramsMin || 0
+        ),
+        verifiedCo2eAvoidedGramsMax: Math.max(
+          resolvedUser.verifiedCo2eAvoidedGramsMax || 0,
+          res.user.verifiedCo2eAvoidedGramsMax || 0
+        ),
+      };
+      if (isTopAdmin) mergedUser.role = 'TOP_ADMIN';
+      return { user: mergedUser, token: res.token };
+    }
+  } catch (apiErr) {
+    console.warn('[Auth] Backend API session unreachable, using Firestore session:', apiErr);
+  }
+
+  return { user: resolvedUser, token: idToken };
 }
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -275,23 +345,35 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     if (!user || !db) return;
     const isOwner = isDesignatedTopAdmin(user.email, user.id || (user as any).firebaseUid);
-
-    const unsubs: (() => void)[] = [];
     const userId = user.id || (user as any).firebaseUid;
-    const cleanEmail = (user.email || '').toLowerCase().trim();
+    if (!userId) return;
 
-    // 1. Live subscription to user profile in Firestore
-    if (userId) {
-      try {
-        const uRef = doc(db, 'users', userId);
-        const unsubUser = onSnapshot(uRef, (snap) => {
+    let unsubUser: (() => void) | null = null;
+    try {
+      const uRef = doc(db, 'users', userId);
+      unsubUser = onSnapshot(
+        uRef,
+        (snap) => {
           if (snap.exists()) {
             const data = snap.data();
             setUser((prev) => {
               if (!prev) return null;
               const nextRole = isOwner ? 'TOP_ADMIN' : (data.role || prev.role);
+              const nextFullName =
+                data.fullName && !isGenericDisplayName(data.fullName, prev.email)
+                  ? data.fullName
+                  : prev.fullName;
+              const nextProfileImage =
+                data.profileImageUrl !== undefined ? data.profileImageUrl : prev.profileImageUrl;
+              const nextAvatar = data.avatarUrl !== undefined ? data.avatarUrl : prev.avatarUrl;
+              const nextBio = data.bio !== undefined ? data.bio : prev.bio;
+
               if (
                 prev.role !== nextRole ||
+                prev.fullName !== nextFullName ||
+                prev.profileImageUrl !== nextProfileImage ||
+                prev.avatarUrl !== nextAvatar ||
+                prev.bio !== nextBio ||
                 prev.adminStatus !== data.adminStatus ||
                 prev.accountStatus !== data.accountStatus ||
                 prev.membershipCategory !== data.membershipCategory ||
@@ -305,74 +387,53 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 return {
                   ...prev,
                   role: nextRole,
+                  fullName: nextFullName,
+                  profileImageUrl: nextProfileImage,
+                  avatarUrl: nextAvatar,
+                  bio: nextBio,
                   adminStatus: data.adminStatus ?? prev.adminStatus,
                   accountStatus: data.accountStatus || prev.accountStatus,
                   membershipCategory: data.membershipCategory ?? prev.membershipCategory,
                   termsAccepted: data.termsAccepted ?? prev.termsAccepted,
                   termsVersion: data.termsVersion ?? prev.termsVersion,
                   termsAcceptedAt: data.termsAcceptedAt ?? prev.termsAcceptedAt,
-                  verifiedPoints: data.verifiedPoints ?? prev.verifiedPoints,
-                  verifiedActionsCount: data.verifiedActionsCount ?? prev.verifiedActionsCount,
-                  verifiedBagsAvoided: data.verifiedBagsAvoided ?? prev.verifiedBagsAvoided,
-                  verifiedReusableBagUses: data.verifiedReusableBagUses ?? prev.verifiedReusableBagUses,
-                  verifiedCo2eAvoidedGramsMin: data.verifiedCo2eAvoidedGramsMin ?? prev.verifiedCo2eAvoidedGramsMin,
-                  verifiedCo2eAvoidedGramsMax: data.verifiedCo2eAvoidedGramsMax ?? prev.verifiedCo2eAvoidedGramsMax,
+                  verifiedPoints: Math.max(Number(prev.verifiedPoints) || 0, Number(data.verifiedPoints) || 0),
+                  verifiedActionsCount: Math.max(
+                    Number(prev.verifiedActionsCount) || 0,
+                    Number(data.verifiedActionsCount) || 0
+                  ),
+                  verifiedBagsAvoided: Math.max(
+                    Number(prev.verifiedBagsAvoided) || 0,
+                    Number(data.verifiedBagsAvoided) || 0
+                  ),
+                  verifiedReusableBagUses: Math.max(
+                    Number(prev.verifiedReusableBagUses) || 0,
+                    Number(data.verifiedReusableBagUses) || 0
+                  ),
+                  verifiedCo2eAvoidedGramsMin: Math.max(
+                    Number(prev.verifiedCo2eAvoidedGramsMin) || 0,
+                    Number(data.verifiedCo2eAvoidedGramsMin) || 0
+                  ),
+                  verifiedCo2eAvoidedGramsMax: Math.max(
+                    Number(prev.verifiedCo2eAvoidedGramsMax) || 0,
+                    Number(data.verifiedCo2eAvoidedGramsMax) || 0
+                  ),
                 };
               }
               return prev;
             });
           }
-        });
-        unsubs.push(unsubUser);
-      } catch (err) {
-        console.warn('[AuthContext] Note subscribing to user doc:', err);
-      }
-    }
-
-    if (isOwner) {
-      return () => {
-        unsubs.forEach((fn) => fn());
-      };
-    }
-
-    // 2. Live subscription to admin record document by user ID
-    if (userId) {
-      try {
-        const admRef = doc(db, 'admins', userId);
-        const unsubAdm = onSnapshot(admRef, (snap) => {
-          if (snap.exists()) {
-            const adm = snap.data();
-            if (adm.status === 'INACTIVE') {
-              setUser((prev) => (prev ? { ...prev, role: 'REGISTERED_USER', adminStatus: 'INACTIVE' } : null));
-            } else if (adm.status === 'ACTIVE' && adm.role === 'ADMIN') {
-              setUser((prev) => (prev ? { ...prev, role: 'ADMIN', adminStatus: 'ACTIVE' } : null));
-            }
-          }
-        });
-        unsubs.push(unsubAdm);
-      } catch {}
-    }
-
-    // 3. Live subscription to admin record document by email
-    if (cleanEmail && cleanEmail !== userId) {
-      try {
-        const admEmailRef = doc(db, 'admins', cleanEmail);
-        const unsubAdmEmail = onSnapshot(admEmailRef, (snap) => {
-          if (snap.exists()) {
-            const adm = snap.data();
-            if (adm.status === 'INACTIVE') {
-              setUser((prev) => (prev ? { ...prev, role: 'REGISTERED_USER', adminStatus: 'INACTIVE' } : null));
-            } else if (adm.status === 'ACTIVE' && adm.role === 'ADMIN') {
-              setUser((prev) => (prev ? { ...prev, role: 'ADMIN', adminStatus: 'ACTIVE' } : null));
-            }
-          }
-        });
-        unsubs.push(unsubAdmEmail);
-      } catch {}
+        },
+        (err) => {
+          console.warn('[AuthContext] User doc snapshot listener error:', err);
+        }
+      );
+    } catch (err) {
+      console.warn('[AuthContext] Note subscribing to user doc:', err);
     }
 
     return () => {
-      unsubs.forEach((fn) => fn());
+      if (unsubUser) unsubUser();
     };
   }, [user?.id, user?.email]);
 
@@ -593,18 +654,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       let existingUser: User | null = null;
       try {
         existingUser = await getUserFromFirestore(data.uid);
+        if (!existingUser && cleanEmail) {
+          existingUser = await getUserByEmailFromFirestore(cleanEmail);
+        }
       } catch (fsErr) {
         console.warn('[Firestore] Note reading user document on handoff:', fsErr);
       }
 
       if (existingUser) {
+        let resolvedUser: User = { ...existingUser, id: data.uid, firebaseUid: data.uid };
         if (isTop) {
-          existingUser.role = 'TOP_ADMIN';
-          ensureAdminRecordInFirestore(data.uid, cleanEmail, data.fullName || existingUser.fullName, 'TOP_ADMIN').catch(() => {});
+          resolvedUser.role = 'TOP_ADMIN';
+          resolvedUser.adminStatus = 'ACTIVE';
+          ensureAdminRecordInFirestore(data.uid, cleanEmail, data.fullName || resolvedUser.fullName, 'TOP_ADMIN').catch(() => {});
         }
+        resolvedUser = await reconcileUserStatsFromFirestore(
+          resolvedUser,
+          isTop || resolvedUser.role === 'ADMIN'
+        );
         setStoredToken(data.token);
         setToken(data.token);
-        setUser(existingUser);
+        setUser(resolvedUser);
         return;
       }
 
@@ -613,7 +683,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         ensureAdminRecordInFirestore(data.uid, cleanEmail, data.fullName, initialRole).catch(() => {});
       }
 
-      const newUser: User = {
+      let newUser: User = {
         id: data.uid,
         firebaseUid: data.uid,
         email: cleanEmail,
@@ -629,6 +699,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         verifiedCo2eAvoidedGramsMax: 0,
       };
 
+      newUser = await reconcileUserStatsFromFirestore(newUser, initialRole === 'TOP_ADMIN');
       await saveUserToFirestore(newUser).catch(() => {});
       setStoredToken(data.token);
       setToken(data.token);
@@ -767,27 +838,38 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (auth?.currentUser && payload.fullName) {
       await updateFirebaseProfile(auth.currentUser, { displayName: payload.fullName }).catch(() => {});
     }
-    try {
-      const res = await api.updateProfile(payload);
-      setUser(res.user);
-      saveUserToFirestore(res.user).catch(() => {});
-    } catch {
-      // If backend API update is unavailable, update local user and Firestore
-      if (user) {
-        const updated: User = {
-          ...user,
-          ...(payload.fullName !== undefined ? { fullName: payload.fullName } : {}),
-          ...(payload.profileImageUrl !== undefined ? { profileImageUrl: payload.profileImageUrl } : {}),
-          ...(payload.bio !== undefined ? { bio: payload.bio } : {}),
-          ...(payload.membershipCategory !== undefined ? { membershipCategory: payload.membershipCategory } : {}),
-          ...(payload.termsAccepted !== undefined ? { termsAccepted: payload.termsAccepted } : {}),
-          ...(payload.termsVersion !== undefined ? { termsVersion: payload.termsVersion } : {}),
-          ...(payload.termsAcceptedAt !== undefined ? { termsAcceptedAt: payload.termsAcceptedAt } : {}),
-        };
-        setUser(updated);
-        await saveUserToFirestore(updated).catch(() => {});
+
+    const targetId = user?.id || auth?.currentUser?.uid;
+    if (targetId) {
+      try {
+        // Persist directly to Firestore with allowlisted profile keys (never wipes verifiedPoints)
+        await updateUserProfileFieldsInFirestore(targetId, payload, user || undefined);
+      } catch (fsErr: any) {
+        if (fsErr?.code === 'resource-exhausted' || String(fsErr?.message || '').toLowerCase().includes('quota')) {
+          console.warn('[AuthContext] Firestore profile update skipped due to quota:', fsErr);
+        } else {
+          throw fsErr;
+        }
       }
     }
+
+    if (user) {
+      const mergedLocal: User = {
+        ...user,
+        ...(payload.fullName !== undefined ? { fullName: payload.fullName } : {}),
+        ...(payload.profileImageUrl !== undefined ? { profileImageUrl: payload.profileImageUrl } : {}),
+        ...(payload.avatarUrl !== undefined ? { avatarUrl: payload.avatarUrl } : {}),
+        ...(payload.bio !== undefined ? { bio: payload.bio } : {}),
+        ...(payload.membershipCategory !== undefined ? { membershipCategory: payload.membershipCategory } : {}),
+        ...(payload.termsAccepted !== undefined ? { termsAccepted: payload.termsAccepted } : {}),
+        ...(payload.termsVersion !== undefined ? { termsVersion: payload.termsVersion } : {}),
+        ...(payload.termsAcceptedAt !== undefined ? { termsAcceptedAt: payload.termsAcceptedAt } : {}),
+      };
+      setUser(mergedLocal);
+    }
+
+    // Best-effort sync to backend API without letting stale db.json overwrite Firestore metrics
+    await api.updateProfile(payload).catch(() => null);
   };
 
   const isTopAdmin =

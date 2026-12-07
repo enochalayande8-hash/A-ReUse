@@ -128,7 +128,22 @@ service cloud.firestore {
            'verifiedPoints', 'verifiedActionsCount', 'verifiedReusableBagUses',
            'verifiedBagsAvoided', 'verifiedCo2eAvoidedGramsMin', 'verifiedCo2eAvoidedGramsMax'
          ]) &&
-         incoming().verifiedPoints >= 0)
+         incoming().verifiedPoints >= 0) ||
+        // Atomic self-unlock when completing 5th peer review releases own PENDING_OBLIGATION submission
+        (request.auth.uid == userId &&
+         incoming().role == existing().role &&
+         incoming().diff(existing()).affectedKeys().hasOnly([
+           'verifiedPoints', 'verifiedActionsCount', 'verifiedReusableBagUses',
+           'verifiedBagsAvoided', 'verifiedCo2eAvoidedGramsMin', 'verifiedCo2eAvoidedGramsMax',
+           'lastReleasedSubmissionId'
+         ]) &&
+         incoming().lastReleasedSubmissionId is string &&
+         isValidId(incoming().lastReleasedSubmissionId) &&
+         exists(/databases/$(database)/documents/submissions/$(incoming().lastReleasedSubmissionId)) &&
+         get(/databases/$(database)/documents/submissions/$(incoming().lastReleasedSubmissionId)).data.userId == request.auth.uid &&
+         get(/databases/$(database)/documents/submissions/$(incoming().lastReleasedSubmissionId)).data.pointsEntitlementStatus == 'PENDING_OBLIGATION' &&
+         getAfter(/databases/$(database)/documents/submissions/$(incoming().lastReleasedSubmissionId)).data.pointsEntitlementStatus in ['CREDITED', 'NONE'] &&
+         incoming().verifiedPoints >= existing().verifiedPoints)
       );
       allow delete: if isTopAdmin();
     }
@@ -161,6 +176,23 @@ service cloud.firestore {
            'calculatedPeerPoints', 'peerReviewStatus',
            'pointsEntitlementStatus', 'creditedPoints',
            'currentPointsEntitlement', 'pointsAwarded',
+           'bagsAvoided', 'co2eGramsMin', 'co2eGramsMax',
+           'actionCredited', 'bagsCountCredited', 'reusableUsesCredited',
+           'co2eMinCredited', 'co2eMaxCredited'
+         ])) ||
+        // Atomic self-release of own PENDING_OBLIGATION submission when completing 5th peer review
+        (existing().userId == request.auth.uid &&
+         existing().peerReviewEnabled == true &&
+         existing().peerReviewStatus == 'AWAITING_OBLIGATION' &&
+         existing().pointsEntitlementStatus == 'PENDING_OBLIGATION' &&
+         existing().peerReviewCompletedCount >= 4 &&
+         existing().peerReviewStatus != 'OVERRIDDEN' &&
+         incoming().peerReviewStatus in ['INITIAL_CALCULATED', 'FINALIZED'] &&
+         incoming().pointsEntitlementStatus in ['CREDITED', 'NONE'] &&
+         incoming().creditedPoints == existing().calculatedPeerPoints &&
+         incoming().diff(existing()).affectedKeys().hasOnly([
+           'status', 'peerReviewStatus', 'pointsEntitlementStatus',
+           'creditedPoints', 'currentPointsEntitlement', 'pointsAwarded',
            'bagsAvoided', 'co2eGramsMin', 'co2eGramsMax',
            'actionCredited', 'bagsCountCredited', 'reusableUsesCredited',
            'co2eMinCredited', 'co2eMaxCredited'

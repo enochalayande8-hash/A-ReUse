@@ -1,7 +1,7 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { useAuth } from '../services/auth/AuthContext';
+import { useBackgroundTasks } from '../services/background/BackgroundTasksContext';
 import { EmptyState } from '../components/EmptyState';
-import { api } from '../services/api';
 import { getUserBadges, MovementBadge } from '../utils/badgeUtils';
 import { MembershipBadgeIcon } from '../components/MembershipBadgeIcon';
 import {
@@ -38,16 +38,29 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   onNavigateToAuth,
 }) => {
   const { user, isAuthenticated, isTopAdmin, isAdmin, logout, updateProfile } = useAuth();
+  const { tasks: bgTasks, startProfilePhotoUpload } = useBackgroundTasks();
+  const isUploadingPhoto = bgTasks.some(
+    (t) =>
+      t.kind === 'profile_photo' &&
+      (t.stage === 'compressing' || t.stage === 'uploading' || t.stage === 'publishing')
+  );
 
   const [isEditing, setIsEditing] = useState(false);
   const [fullName, setFullName] = useState(user?.fullName || '');
   const [bio, setBio] = useState(user?.bio || '');
   const [profileImageUrl, setProfileImageUrl] = useState<string>(user?.profileImageUrl || user?.avatarUrl || '');
-  const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (user && !isEditing) {
+      setFullName(user.fullName || '');
+      setBio(user.bio || '');
+      setProfileImageUrl(user.profileImageUrl || user.avatarUrl || '');
+    }
+  }, [user?.fullName, user?.bio, user?.profileImageUrl, user?.avatarUrl, isEditing]);
 
   if (!isAuthenticated || !user) {
     return (
@@ -63,44 +76,6 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     );
   }
 
-  // Compress image file to lightweight DataURL
-  const compressImage = (file: File): Promise<string> => {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        const src = e.target?.result as string;
-        const img = new Image();
-        img.onload = () => {
-          let { width, height } = img;
-          const maxDim = 600;
-          if (width > maxDim || height > maxDim) {
-            if (width > height) {
-              height = Math.round((height * maxDim) / width);
-              width = maxDim;
-            } else {
-              width = Math.round((width * maxDim) / height);
-              height = maxDim;
-            }
-          }
-          const canvas = document.createElement('canvas');
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            ctx.drawImage(img, 0, 0, width, height);
-            resolve(canvas.toDataURL('image/jpeg', 0.85));
-          } else {
-            resolve(src);
-          }
-        };
-        img.onerror = reject;
-        img.src = src;
-      };
-      reader.onerror = reject;
-      reader.readAsDataURL(file);
-    });
-  };
-
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -115,36 +90,19 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
       return;
     }
 
-    setIsUploadingPhoto(true);
     setError(null);
-
-    try {
-      const compressedDataUrl = await compressImage(file);
-
-      // Attempt upload to Cloudinary via server API
-      let finalPhotoUrl = compressedDataUrl;
-      try {
-        const uploadRes = await api.uploadProofImage(compressedDataUrl);
-        if (uploadRes && uploadRes.proofImageUrl) {
-          finalPhotoUrl = uploadRes.proofImageUrl;
-        }
-      } catch (uploadErr) {
-        console.warn('[ProfilePage] Cloudinary upload endpoint unavailable, using local image data:', uploadErr);
-      }
-
-      setProfileImageUrl(finalPhotoUrl);
-
-      // If not actively editing the text form, save the new photo immediately
-      if (!isEditing) {
-        await updateProfile(user.fullName, finalPhotoUrl, user.bio);
-        setMsg('Profile picture updated successfully!');
+    startProfilePhotoUpload({
+      file,
+      user,
+      applyImmediateSave: !isEditing,
+      updateProfile,
+      onUrlReady: (url) => setProfileImageUrl(url),
+      onSuccessMessage: (m) => {
+        setMsg(m);
         setTimeout(() => setMsg(null), 3000);
-      }
-    } catch (err: any) {
-      setError(err.message || 'Failed to process image file.');
-    } finally {
-      setIsUploadingPhoto(false);
-    }
+      },
+      onErrorMessage: (errText) => setError(errText),
+    });
   };
 
   const handleRemovePhoto = async () => {

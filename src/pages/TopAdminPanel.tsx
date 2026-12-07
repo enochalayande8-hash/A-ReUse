@@ -15,6 +15,7 @@ import {
 } from '../types';
 import { useAuth } from '../services/auth/AuthContext';
 import { api } from '../services/api';
+import { dataUrlToBlob } from '../utils/mediaCompression';
 import { EmptyState } from '../components/EmptyState';
 import { ImageModal } from '../components/ImageModal';
 import { FormattedDescription } from '../components/FormattedDescription';
@@ -60,6 +61,7 @@ import {
   Calendar,
   ToggleLeft,
   ToggleRight,
+  ArrowRight,
 } from 'lucide-react';
 import {
   saveOrgProfileToFirestore,
@@ -85,12 +87,16 @@ import {
 interface TopAdminPanelProps {
   challenges: Challenge[];
   prizes: Prize[];
+  pendingPeerReviewsCount?: number;
+  onNavigateToPeerReview?: () => void;
   onRefreshData: () => void;
 }
 
 export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   challenges,
   prizes,
+  pendingPeerReviewsCount = 0,
+  onNavigateToPeerReview,
   onRefreshData,
 }) => {
   const { user, isTopAdmin } = useAuth();
@@ -118,7 +124,9 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
 
   // Submissions State for Top Admin Management
   const [submissions, setSubmissions] = useState<ProofSubmission[]>([]);
-  const [submissionFilter, setSubmissionFilter] = useState<'ALL' | 'PENDING' | 'APPROVED' | 'REJECTED'>('ALL');
+  const [submissionFilter, setSubmissionFilter] = useState<
+    'ALL' | 'PENDING' | 'PEER_REVIEW' | 'APPROVED' | 'REJECTED'
+  >('ALL');
   const [selectedModalSubmission, setSelectedModalSubmission] = useState<ProofSubmission | null>(null);
   const [reviewingSubId, setReviewingSubId] = useState<string | null>(null);
   const [quickReviewStatus, setQuickReviewStatus] = useState<'APPROVED' | 'REJECTED'>('APPROVED');
@@ -197,10 +205,12 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       }
       setAdmins(resolvedAdmins);
 
-      let resolvedUsers = usersRes.users || [];
-      if (resolvedUsers.length === 0) {
-        resolvedUsers = await fetchRegisteredUsersFromFirestore().catch(() => []);
-      }
+      // Prefer Firestore user roster (with reconciled stats), merging API users if present
+      const fsUsers = await fetchRegisteredUsersFromFirestore().catch(() => []);
+      const userMap = new Map<string, User>();
+      (usersRes.users || []).forEach((u) => u?.id && userMap.set(u.id, u));
+      fsUsers.forEach((u) => u?.id && userMap.set(u.id, u));
+      const resolvedUsers = Array.from(userMap.values());
       setRegisteredUsers(resolvedUsers);
 
       if (auditRes.auditLogs) setAuditLogs(auditRes.auditLogs);
@@ -676,19 +686,30 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       let finalLogoUrl = orgProfile.logoUrl || '/InShot_20260917_104142121.png';
       let finalLogoPublicId = orgProfile.logoPublicId || '';
 
-      // If user selected a new logo preview (base64 image), try remote upload or use optimized asset
+      // Upload newly selected logo strictly to Cloudinary (never store inline base64 in Firestore)
       if (logoPreview && logoPreview.startsWith('data:image/')) {
         setIsUploadingLogo(true);
         try {
-          const uploadRes = await api.uploadOrgLogo(logoPreview);
-          if (uploadRes && uploadRes.logoUrl) {
+          try {
+            const fastRes = await api.uploadMediaFast(dataUrlToBlob(logoPreview), {
+              resourceType: 'image',
+              folderType: 'brand',
+            });
+            finalLogoUrl = fastRes.url;
+            finalLogoPublicId = fastRes.cloudinaryPublicId || '';
+          } catch {
+            const uploadRes = await api.uploadOrgLogo(logoPreview);
+            if (!uploadRes?.logoUrl) {
+              throw new Error('Cloudinary logo upload did not return a URL.');
+            }
             finalLogoUrl = uploadRes.logoUrl;
             finalLogoPublicId = uploadRes.cloudinaryPublicId || '';
           }
         } catch (uploadErr: any) {
-          console.warn('[LOGO UPLOAD NOTE]: Using optimized client asset directly:', uploadErr);
-          // If offline or static hosting, use the optimized logo preview directly
-          finalLogoUrl = logoPreview;
+          setLogoUploadError(uploadErr?.message || 'Failed to upload logo to Cloudinary. Please try again.');
+          setIsUploadingLogo(false);
+          setIsLoading(false);
+          return;
         } finally {
           setIsUploadingLogo(false);
         }
@@ -944,6 +965,85 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       {/* Tab 1: System Overview & Stats */}
       {activeTab === 'stats' && (
         <div className="space-y-6">
+          {/* Peer Review Reminder Card (Top Admin Dashboard) */}
+          {(() => {
+            const peerNeedVotesCount = submissions.filter(
+              (s) =>
+                s.peerReviewEnabled &&
+                (s.peerReviewCompletedCount || 0) < 5 &&
+                s.peerReviewStatus !== 'OVERRIDDEN'
+            ).length;
+            const peerHeldCount = submissions.filter(
+              (s) => s.pointsEntitlementStatus === 'PENDING_OBLIGATION'
+            ).length;
+
+            if (
+              peerNeedVotesCount === 0 &&
+              peerHeldCount === 0 &&
+              pendingPeerReviewsCount === 0
+            ) {
+              return null;
+            }
+
+            return (
+              <div className="p-4 rounded-2xl bg-[#FDFBF7] border border-[#D4AF37] shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start sm:items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-xl bg-[#D4AF37]/20 text-[#8b6508] flex items-center justify-center shrink-0">
+                    <Scale className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-xs sm:text-sm font-extrabold text-[#2C1810]">
+                        Peer Review Reminders
+                      </h3>
+                      {pendingPeerReviewsCount > 0 && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-[#D4AF37] text-[#2C1810]">
+                          {pendingPeerReviewsCount} waiting in queue
+                        </span>
+                      )}
+                      {peerNeedVotesCount > 0 && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-200">
+                          {peerNeedVotesCount} need peer votes (&lt;5)
+                        </span>
+                      )}
+                      {peerHeldCount > 0 && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-50 text-sky-800 border border-sky-200">
+                          {peerHeldCount} held for 5-review obligation
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-[#795548] mt-0.5">
+                      Peer-review submissions are awaiting participant votes or Top Admin inspection &amp; override.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('submissions');
+                      setSubmissionFilter('PEER_REVIEW');
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-white border border-[#2C1810]/15 hover:border-[#D4AF37] text-xs font-bold text-[#2C1810] cursor-pointer transition-colors"
+                  >
+                    Inspect Peer Submissions
+                  </button>
+                  {onNavigateToPeerReview && (
+                    <button
+                      type="button"
+                      onClick={onNavigateToPeerReview}
+                      className="px-3.5 py-1.5 rounded-xl bg-[#2C1810] text-[#D4AF37] hover:bg-[#3E2723] text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <span>Open Peer Queue</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
           {/* Header Action Bar */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-4 rounded-2xl border border-[#2C1810]/10 shadow-2xs">
             <div>
@@ -1237,7 +1337,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
           </div>
 
           {/* Status Metrics Bar */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
             <button
               type="button"
               onClick={() => setSubmissionFilter('ALL')}
@@ -1263,6 +1363,21 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
               <span className="text-[11px] font-bold block uppercase tracking-wider">Pending Review</span>
               <span className="text-2xl font-black mt-0.5 block">
                 {submissions.filter((s) => s.status === 'PENDING').length}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSubmissionFilter('PEER_REVIEW')}
+              className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
+                submissionFilter === 'PEER_REVIEW'
+                  ? 'bg-sky-800 text-sky-100 border-sky-500'
+                  : 'bg-sky-50/70 text-sky-900 border-sky-200 hover:border-sky-400'
+              }`}
+            >
+              <span className="text-[11px] font-bold block uppercase tracking-wider">Peer Review</span>
+              <span className="text-2xl font-black mt-0.5 block">
+                {submissions.filter((s) => Boolean(s.peerReviewEnabled)).length}
               </span>
             </button>
 
@@ -1297,11 +1412,46 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
             </button>
           </div>
 
+          {/* Peer Review Reminder inside Submissions Tab */}
+          {(() => {
+            const peerNeedVotesCount = submissions.filter(
+              (s) =>
+                s.peerReviewEnabled &&
+                (s.peerReviewCompletedCount || 0) < 5 &&
+                s.peerReviewStatus !== 'OVERRIDDEN'
+            ).length;
+            if (peerNeedVotesCount === 0 && pendingPeerReviewsCount === 0) return null;
+            return (
+              <div className="p-3.5 rounded-2xl bg-[#FDFBF7] border border-[#D4AF37]/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2.5 text-xs text-[#2C1810]">
+                  <Scale className="w-4 h-4 text-[#D4AF37] shrink-0" />
+                  <span>
+                    <strong>Peer Review Reminder:</strong>{' '}
+                    {peerNeedVotesCount} submission(s) currently need peer votes (&lt;5 reviews)
+                    {pendingPeerReviewsCount > 0 ? ` • ${pendingPeerReviewsCount} ready in your peer review queue` : ''}.
+                  </span>
+                </div>
+                {onNavigateToPeerReview && (
+                  <button
+                    type="button"
+                    onClick={onNavigateToPeerReview}
+                    className="px-3 py-1.5 rounded-xl bg-[#2C1810] text-[#D4AF37] text-xs font-bold flex items-center gap-1 self-start sm:self-auto cursor-pointer hover:bg-[#3E2723]"
+                  >
+                    <span>Review Peer Queue</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            );
+          })()}
+
           {/* Submissions List */}
           {(() => {
             const filtered =
               submissionFilter === 'ALL'
                 ? submissions
+                : submissionFilter === 'PEER_REVIEW'
+                ? submissions.filter((s) => Boolean(s.peerReviewEnabled))
                 : submissions.filter((s) => s.status === submissionFilter);
 
             if (filtered.length === 0) {

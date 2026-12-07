@@ -35,24 +35,31 @@ import {
   RotateCcw,
   PlusCircle,
   RefreshCw,
+  ArrowRight,
 } from 'lucide-react';
 
 interface AdminReviewPageProps {
   challenges?: Challenge[];
+  pendingPeerReviewsCount?: number;
+  onNavigateToPeerReview?: () => void;
   onReviewCompleted: () => void;
   onChallengesUpdated?: () => void;
 }
 
 export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
   challenges: propChallenges = [],
+  pendingPeerReviewsCount = 0,
+  onNavigateToPeerReview,
   onReviewCompleted,
   onChallengesUpdated,
 }) => {
   const { user, isAdmin } = useAuth();
   const [adminTab, setAdminTab] = useState<'reviews' | 'challenges'>('reviews');
   const [submissions, setSubmissions] = useState<ProofSubmission[]>([]);
+  const [peerPendingSubmissionsCount, setPeerPendingSubmissionsCount] = useState<number>(0);
+  const [peerHeldObligationCount, setPeerHeldObligationCount] = useState<number>(0);
   const [challengesList, setChallengesList] = useState<Challenge[]>(propChallenges);
-  const [filter, setFilter] = useState<'ALL' | 'PENDING' | 'APPROVED' | 'REJECTED'>('PENDING');
+  const [filter, setFilter] = useState<'ALL' | 'PENDING' | 'PEER_REVIEW' | 'APPROVED' | 'REJECTED'>('PENDING');
   const [isLoading, setIsLoading] = useState(true);
   const [defaultPersonalPoints, setDefaultPersonalPoints] = useState<number>(10);
 
@@ -92,7 +99,7 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
 
   const fetchSubmissions = async () => {
     setIsLoading(true);
-    const filterArg = filter === 'ALL' ? undefined : filter;
+    const filterArg = filter === 'ALL' || filter === 'PEER_REVIEW' ? undefined : filter;
     try {
       const mergedMap = new Map<string, ProofSubmission>();
 
@@ -112,17 +119,16 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
         }
       }
 
-      // 1. Fetch live submissions from Firestore (primary persistent source)
+      // Fetch all submissions from Firestore & API so peer-review reminders stay accurate across filters
       try {
-        const fsSubmissions = await fetchAdminSubmissionsFromFirestore(filterArg);
-        (fsSubmissions || []).forEach((s) => mergedMap.set(s.id, s));
+        const fsAll = await fetchAdminSubmissionsFromFirestore();
+        (fsAll || []).forEach((s) => mergedMap.set(s.id, s));
       } catch (fsErr) {
         console.warn('Direct Firestore fetch note:', fsErr);
       }
 
-      // 2. Fetch backend API submissions and merge
       try {
-        const res = await api.getAdminSubmissions(filterArg);
+        const res = await api.getAdminSubmissions();
         if (res && res.submissions) {
           res.submissions.forEach((s) => {
             if (!mergedMap.has(s.id)) {
@@ -138,9 +144,22 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
         (a, b) => new Date(b.submittedAt || 0).getTime() - new Date(a.submittedAt || 0).getTime()
       );
 
-      const finalFiltered = filterArg
-        ? combined.filter((s) => s.status === filterArg)
-        : combined;
+      const peerAwaiting = combined.filter(
+        (s) =>
+          s.peerReviewEnabled &&
+          (s.peerReviewCompletedCount || 0) < 5 &&
+          s.peerReviewStatus !== 'OVERRIDDEN'
+      );
+      const peerHeld = combined.filter((s) => s.pointsEntitlementStatus === 'PENDING_OBLIGATION');
+      setPeerPendingSubmissionsCount(peerAwaiting.length);
+      setPeerHeldObligationCount(peerHeld.length);
+
+      const finalFiltered =
+        filter === 'PEER_REVIEW'
+          ? combined.filter((s) => Boolean(s.peerReviewEnabled))
+          : filterArg
+          ? combined.filter((s) => s.status === filterArg)
+          : combined;
 
       setSubmissions(finalFiltered);
     } catch (err) {
@@ -484,12 +503,71 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
         </div>
       )}
 
+      {/* Peer Review Reminder Card on Admin Dashboard */}
+      {(peerPendingSubmissionsCount > 0 || peerHeldObligationCount > 0 || pendingPeerReviewsCount > 0) && (
+        <div className="p-4 rounded-2xl bg-[#FDFBF7] border border-[#D4AF37]/60 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-[#D4AF37]/20 text-[#8b6508] flex items-center justify-center shrink-0">
+              <Scale className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-xs sm:text-sm font-extrabold text-[#2C1810]">
+                  Peer Review Reminder
+                </h2>
+                {pendingPeerReviewsCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-[#D4AF37] text-[#2C1810]">
+                    {pendingPeerReviewsCount} waiting in queue
+                  </span>
+                )}
+                {peerPendingSubmissionsCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-200">
+                    {peerPendingSubmissionsCount} need peer votes (&lt;5)
+                  </span>
+                )}
+                {peerHeldObligationCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-50 text-sky-800 border border-sky-200">
+                    {peerHeldObligationCount} awaiting 5-review obligation
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-[#795548] mt-0.5">
+                Peer-review challenge submissions need fellow participant reviews or administrative inspection/override to finalize points.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setAdminTab('reviews');
+                setFilter('PEER_REVIEW');
+              }}
+              className="px-3 py-1.5 rounded-xl bg-white border border-[#2C1810]/15 hover:border-[#D4AF37] text-xs font-bold text-[#2C1810] cursor-pointer transition-colors"
+            >
+              Inspect Peer Submissions
+            </button>
+            {onNavigateToPeerReview && (
+              <button
+                type="button"
+                onClick={onNavigateToPeerReview}
+                className="px-3.5 py-1.5 rounded-xl bg-[#2C1810] text-[#D4AF37] hover:bg-[#3E2723] text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <span>Open Peer Queue</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {adminTab === 'reviews' ? (
         <div className="space-y-5">
           {/* Status Filter Controls */}
           <div className="flex items-center justify-between flex-wrap gap-2">
-            <div className="flex items-center gap-1.5 p-1 rounded-xl bg-white border border-[#2C1810]/15">
-              {(['PENDING', 'APPROVED', 'REJECTED', 'ALL'] as const).map((status) => (
+            <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-white border border-[#2C1810]/15">
+              {(['PENDING', 'PEER_REVIEW', 'APPROVED', 'REJECTED', 'ALL'] as const).map((status) => (
                 <button
                   key={status}
                   onClick={() => setFilter(status)}
@@ -499,7 +577,7 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
                       : 'text-[#795548] hover:text-[#2C1810]'
                   }`}
                 >
-                  {status}
+                  {status === 'PEER_REVIEW' ? 'PEER REVIEW' : status}
                 </button>
               ))}
             </div>

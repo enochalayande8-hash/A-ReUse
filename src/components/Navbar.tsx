@@ -31,6 +31,7 @@ interface NavbarProps {
   onNavigateToPeerReview?: () => void;
   unreadNotificationsCount?: number;
   pendingReviewsCount?: number;
+  pendingPeerReviewsCount?: number;
   orgProfile?: OrganizationProfile;
 }
 
@@ -43,8 +44,11 @@ export const Navbar: React.FC<NavbarProps> = ({
   onNavigateToPeerReview,
   unreadNotificationsCount = 0,
   pendingReviewsCount = 0,
+  pendingPeerReviewsCount,
   orgProfile,
 }) => {
+  const peerBadgeCount =
+    typeof pendingPeerReviewsCount === 'number' ? pendingPeerReviewsCount : pendingReviewsCount;
   const { user, isAuthenticated, isTopAdmin, isAdmin, logout } = useAuth();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -114,32 +118,30 @@ export const Navbar: React.FC<NavbarProps> = ({
                 );
               })}
 
-              {/* Member Peer Review Link (All non-admin users) */}
-              {!isAdmin && (
-                <button
-                  onClick={() => {
-                    setMobileMenuOpen(false);
-                    if (onNavigateToPeerReview) {
-                      onNavigateToPeerReview();
-                    } else {
-                      handleNavClick('challenge');
-                    }
-                  }}
-                  className={`px-3.5 py-2 rounded-2xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer relative ${
-                    currentTab === 'challenge'
-                      ? 'bg-[#fbf7ed] text-[#40281d] border border-[#e2a72e]/50'
-                      : 'text-[#5c463b] hover:text-[#40281d] hover:bg-[#40281d]/5'
-                  }`}
-                >
-                  <Scale className="w-3.5 h-3.5 text-[#e2a72e]" />
-                  <span>Review</span>
-                  {pendingReviewsCount > 0 && (
-                    <span className="ml-0.5 px-1.5 py-0.2 rounded-full text-[10px] font-extrabold bg-[#e2a72e] text-[#40281d]">
-                      {pendingReviewsCount}
-                    </span>
-                  )}
-                </button>
-              )}
+              {/* Peer Review Link (Members, Admins & Top Admin) */}
+              <button
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  if (onNavigateToPeerReview) {
+                    onNavigateToPeerReview();
+                  } else {
+                    handleNavClick('challenge');
+                  }
+                }}
+                className={`px-3.5 py-2 rounded-2xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer relative ${
+                  currentTab === 'challenge'
+                    ? 'bg-[#fbf7ed] text-[#40281d] border border-[#e2a72e]/50'
+                    : 'text-[#5c463b] hover:text-[#40281d] hover:bg-[#40281d]/5'
+                }`}
+              >
+                <Scale className="w-3.5 h-3.5 text-[#e2a72e]" />
+                <span>Review</span>
+                {peerBadgeCount > 0 && (
+                  <span className="ml-0.5 px-1.5 py-0.2 rounded-full text-[10px] font-extrabold bg-[#e2a72e] text-[#40281d]">
+                    {peerBadgeCount}
+                  </span>
+                )}
+              </button>
 
               {/* Admin Review Link (Admins & Top Admin) */}
               {isAdmin && (
@@ -260,30 +262,28 @@ export const Navbar: React.FC<NavbarProps> = ({
                 )}
               </div>
 
-              {/* Mobile Header Controls: Peer Review (non-admins), Notifications, Profile Picture, and Menu Toggle */}
+              {/* Mobile Header Controls: Peer Review, Notifications, Profile Picture, and Menu Toggle */}
               <div className="lg:hidden flex items-center gap-1.5 shrink-0">
-                {!isAdmin && (
-                  <button
-                    onClick={() => {
-                      setMobileMenuOpen(false);
-                      if (onNavigateToPeerReview) {
-                        onNavigateToPeerReview();
-                      } else {
-                        handleNavClick('challenge');
-                      }
-                    }}
-                    title="Peer Review"
-                    className="px-2.5 py-1.5 rounded-xl bg-[#fbf7ed] border border-[#e8ce82] text-[#40281d] text-[11px] font-bold flex items-center gap-1 hover:bg-[#f4df9e]/50 transition-colors cursor-pointer relative"
-                  >
-                    <Scale className="w-3.5 h-3.5 text-[#8b6508]" />
-                    <span>Review</span>
-                    {pendingReviewsCount > 0 && (
-                      <span className="px-1.5 py-0.2 rounded-full text-[9px] font-extrabold bg-[#e2a72e] text-[#40281d]">
-                        {pendingReviewsCount}
-                      </span>
-                    )}
-                  </button>
-                )}
+                <button
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    if (onNavigateToPeerReview) {
+                      onNavigateToPeerReview();
+                    } else {
+                      handleNavClick('challenge');
+                    }
+                  }}
+                  title="Peer Review"
+                  className="px-2.5 py-1.5 rounded-xl bg-[#fbf7ed] border border-[#e8ce82] text-[#40281d] text-[11px] font-bold flex items-center gap-1 hover:bg-[#f4df9e]/50 transition-colors cursor-pointer relative"
+                >
+                  <Scale className="w-3.5 h-3.5 text-[#8b6508]" />
+                  <span>Review</span>
+                  {peerBadgeCount > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-full text-[9px] font-extrabold bg-[#e2a72e] text-[#40281d]">
+                      {peerBadgeCount}
+                    </span>
+                  )}
+                </button>
 
                 {isAuthenticated && (
                   <button
@@ -365,30 +365,28 @@ export const Navbar: React.FC<NavbarProps> = ({
               </button>
             </div>
 
-            {/* Member Peer Review Link Mobile */}
-            {!isAdmin && (
-              <button
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  if (onNavigateToPeerReview) {
-                    onNavigateToPeerReview();
-                  } else {
-                    handleNavClick('challenge');
-                  }
-                }}
-                className="w-full px-4 py-3 rounded-2xl text-xs font-bold flex items-center justify-between border bg-[#fbf7ed] text-[#40281d] border-[#e8ce82]"
-              >
-                <div className="flex items-center gap-2">
-                  <Scale className="w-4 h-4 text-[#8b6508]" />
-                  <span>Peer Review Queue</span>
-                </div>
-                {pendingReviewsCount > 0 && (
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#e2a72e] text-[#40281d]">
-                    {pendingReviewsCount} Ready
-                  </span>
-                )}
-              </button>
-            )}
+            {/* Peer Review Link Mobile */}
+            <button
+              onClick={() => {
+                setMobileMenuOpen(false);
+                if (onNavigateToPeerReview) {
+                  onNavigateToPeerReview();
+                } else {
+                  handleNavClick('challenge');
+                }
+              }}
+              className="w-full px-4 py-3 rounded-2xl text-xs font-bold flex items-center justify-between border bg-[#fbf7ed] text-[#40281d] border-[#e8ce82]"
+            >
+              <div className="flex items-center gap-2">
+                <Scale className="w-4 h-4 text-[#8b6508]" />
+                <span>Peer Review Queue</span>
+              </div>
+              {peerBadgeCount > 0 && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#e2a72e] text-[#40281d]">
+                  {peerBadgeCount} Ready
+                </span>
+              )}
+            </button>
 
             {/* Admin Links Mobile */}
             {isAdmin && (

@@ -1,12 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Challenge, ProofSubmission, SubmissionCategory } from '../types';
 import { useAuth } from '../services/auth/AuthContext';
-import { api } from '../services/api';
-import {
-  createSubmissionInFirestore,
-  createNotificationInFirestore,
-  fetchAdminsFromFirestore,
-} from '../services/firebase/firestoreService';
+import { useBackgroundTasks } from '../services/background/BackgroundTasksContext';
+import { compressImageFile } from '../utils/mediaCompression';
 import { EmptyState } from '../components/EmptyState';
 import { ImageModal } from '../components/ImageModal';
 import {
@@ -50,6 +46,12 @@ export const ProofPage: React.FC<ProofPageProps> = ({
   onNavigateToAuth,
 }) => {
   const { user, isAuthenticated } = useAuth();
+  const { tasks: bgTasks, startProofSubmission } = useBackgroundTasks();
+  const activeProofTasks = bgTasks.filter(
+    (t) =>
+      t.kind === 'proof_submit' &&
+      (t.stage === 'compressing' || t.stage === 'uploading' || t.stage === 'publishing')
+  );
   const safeSubmissions = Array.isArray(userSubmissions) ? userSubmissions : [];
   const activeChallenges = (Array.isArray(challenges) ? challenges : []).filter((c) =>
     isChallengeActive(c)
@@ -67,13 +69,25 @@ export const ProofPage: React.FC<ProofPageProps> = ({
   const [evidenceType, setEvidenceType] = useState<'image' | 'video'>('image');
   const [evidenceUrl, setEvidenceUrl] = useState('');
   const [filePreview, setFilePreview] = useState<string | null>(null);
+  const [imageBlob, setImageBlob] = useState<Blob | null>(null);
   const [videoPreview, setVideoPreview] = useState<string | null>(null);
+  const [videoFile, setVideoFile] = useState<File | null>(null);
   const [videoSizeMb, setVideoSizeMb] = useState<number | null>(null);
+  const videoObjectUrlRef = useRef<string | null>(null);
 
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [previewModalSubmission, setPreviewModalSubmission] = useState<ProofSubmission | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (videoObjectUrlRef.current) {
+        URL.revokeObjectURL(videoObjectUrlRef.current);
+        videoObjectUrlRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (preselectedChallengeId) {
@@ -94,44 +108,6 @@ export const ProofPage: React.FC<ProofPageProps> = ({
     !isAuthenticated ||
     isUserEligibleForChallenge(user, selectedChallenge);
 
-  // Compress image file to lightweight canvas JPEG to ensure rapid uploads and fit comfortably in Firestore
-  const compressImageFile = (file: File): Promise<string> => {
-    return new Promise((resolve) => {
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        const src = e.target?.result as string;
-        const img = new Image();
-        img.onload = () => {
-          const maxDim = 1000;
-          let { width, height } = img;
-          if (width > maxDim || height > maxDim) {
-            if (width > height) {
-              height = Math.round((height * maxDim) / width);
-              width = maxDim;
-            } else {
-              width = Math.round((width * maxDim) / height);
-              height = maxDim;
-            }
-          }
-          const canvas = document.createElement('canvas');
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            ctx.drawImage(img, 0, 0, width, height);
-            resolve(canvas.toDataURL('image/jpeg', 0.8));
-          } else {
-            resolve(src);
-          }
-        };
-        img.onerror = () => resolve(src);
-        img.src = src;
-      };
-      reader.onerror = () => resolve('');
-      reader.readAsDataURL(file);
-    });
-  };
-
   // Image File upload handler
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -148,16 +124,17 @@ export const ProofPage: React.FC<ProofPageProps> = ({
     }
 
     try {
-      const compressedDataUrl = await compressImageFile(file);
-      setFilePreview(compressedDataUrl);
-      setEvidenceUrl(compressedDataUrl);
+      const compressed = await compressImageFile(file, 1000, 0.8);
+      setFilePreview(compressed.dataUrl);
+      setImageBlob(compressed.blob);
+      setEvidenceUrl(compressed.dataUrl);
       setError(null);
     } catch {
       setError('Failed to process image file.');
     }
   };
 
-  // Video File upload handler
+  // Video File upload handler (instant object URL preview; compressed & uploaded in background on submit)
   const handleVideoFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -173,18 +150,18 @@ export const ProofPage: React.FC<ProofPageProps> = ({
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const base64 = event.target?.result as string;
-      setVideoPreview(base64);
-      setEvidenceUrl(base64);
-      setVideoSizeMb(Math.round(sizeMb * 10) / 10);
-      setError(null);
-    };
-    reader.onerror = () => {
-      setError('Failed to process video file.');
-    };
-    reader.readAsDataURL(file);
+    if (videoObjectUrlRef.current) {
+      URL.revokeObjectURL(videoObjectUrlRef.current);
+      videoObjectUrlRef.current = null;
+    }
+    const objectUrl = URL.createObjectURL(file);
+    videoObjectUrlRef.current = objectUrl;
+
+    setVideoFile(file);
+    setVideoPreview(objectUrl);
+    setEvidenceUrl('');
+    setVideoSizeMb(Math.round(sizeMb * 10) / 10);
+    setError(null);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -215,7 +192,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
       return;
     }
 
-    if (evidenceType === 'video' && !evidenceUrl.trim() && !videoPreview) {
+    if (evidenceType === 'video' && !evidenceUrl.trim() && !videoFile) {
       setError('Please upload a video clip or provide an evidence video URL.');
       return;
     }
@@ -224,196 +201,41 @@ export const ProofPage: React.FC<ProofPageProps> = ({
     setError(null);
     setSuccessMsg(null);
 
-    try {
-      let finalEvidenceUrl = evidenceUrl.trim();
-      let finalVideoUrl: string | undefined = undefined;
-      let uploadedProofImageUrl: string | undefined = undefined;
-      let uploadedCloudinaryPublicId: string | undefined = undefined;
+    const attachedVideoFile = evidenceType === 'video' ? videoFile : null;
+    startProofSubmission({
+      actionType,
+      description: description.trim(),
+      submissionCategory,
+      challenge: submissionCategory === 'CHALLENGE' ? selectedChallenge : null,
+      evidenceType,
+      evidenceUrl: evidenceUrl.trim(),
+      imageBlob: evidenceType === 'image' ? imageBlob : null,
+      imageDataUrl: evidenceType === 'image' ? filePreview : null,
+      videoFile: attachedVideoFile,
+      user,
+      onCompletedRefresh: () => {
+        onSubmissionSuccess();
+      },
+    });
 
-      if (evidenceType === 'video') {
-        if (videoPreview && videoPreview.startsWith('data:video/')) {
-          try {
-            const upRes = await api.uploadVideo(videoPreview);
-            if (upRes && upRes.videoUrl) {
-              finalVideoUrl = upRes.videoUrl;
-              finalEvidenceUrl = upRes.videoUrl;
-              uploadedCloudinaryPublicId = upRes.cloudinaryPublicId;
-            } else {
-              finalVideoUrl = videoPreview;
-              finalEvidenceUrl = videoPreview;
-            }
-          } catch (uploadErr) {
-            console.warn('[ProofPage] Video upload endpoint fallback to data URI:', uploadErr);
-            finalVideoUrl = videoPreview;
-            finalEvidenceUrl = videoPreview;
-          }
-        } else {
-          finalVideoUrl = finalEvidenceUrl;
-        }
-      } else {
-        // If user selected an image file (base64 data URL), try uploading securely to Cloudinary via server API
-        if (filePreview && filePreview.startsWith('data:image/')) {
-          try {
-            const uploadRes = await api.uploadProofImage(filePreview);
-            if (uploadRes && uploadRes.proofImageUrl) {
-              finalEvidenceUrl = uploadRes.proofImageUrl;
-              uploadedProofImageUrl = uploadRes.proofImageUrl;
-              uploadedCloudinaryPublicId = uploadRes.cloudinaryPublicId;
-            }
-          } catch (uploadErr) {
-            console.warn('[ProofPage] Cloudinary upload endpoint unavailable, storing optimized image directly:', uploadErr);
-            finalEvidenceUrl = filePreview;
-            uploadedProofImageUrl = filePreview;
-          }
-        }
-      }
-
-      const isChallengeSubmission = submissionCategory === 'CHALLENGE' && Boolean(selectedChallenge);
-      let submissionRecord: ProofSubmission | null = null;
-      let successMessage = isChallengeSubmission && selectedChallenge?.peerReviewEnabled
-        ? 'Challenge proof submitted! It has entered Peer Review.'
-        : 'Proof submitted successfully! It is now pending admin review.';
-
-      // Try server API first
-      try {
-        const res = await api.submitProof({
-          actionType,
-          description: description.trim(),
-          evidenceUrl: finalEvidenceUrl,
-          proofImageUrl: uploadedProofImageUrl,
-          videoUrl: finalVideoUrl,
-          mediaType: evidenceType,
-          cloudinaryPublicId: uploadedCloudinaryPublicId,
-          submissionCategory: isChallengeSubmission ? 'CHALLENGE' : 'PERSONAL',
-          ...(isChallengeSubmission && selectedChallenge
-            ? {
-                challengeId: selectedChallenge.id,
-                challengeTitle: selectedChallenge.title,
-              }
-            : {}),
-        });
-
-        if (res && res.submission) {
-          submissionRecord = res.submission;
-          if (res.message) successMessage = res.message;
-          await createSubmissionInFirestore(res.submission).catch(() => {});
-        }
-      } catch (apiErr: any) {
-        const msg = String(apiErr?.message || '');
-        // Respect server-side eligibility or validation rejections immediately without bypassing via Firestore
-        if (
-          msg === INELIGIBLE_CHALLENGE_MESSAGE ||
-          msg.includes('eligible') ||
-          msg.includes('expired')
-        ) {
-          throw apiErr;
-        }
-        console.warn('[ProofPage] Backend submit proof endpoint unavailable, saving directly to Firestore:', apiErr);
-      }
-
-      // If backend API was unavailable (e.g. static deployment), save directly to Firestore
-      if (!submissionRecord) {
-        const newPostId = 'sub_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-        const newSubmission: ProofSubmission = {
-          id: newPostId,
-          userId: user.id,
-          userName: user.fullName || user.email.split('@')[0],
-          userEmail: user.email,
-          actionType: actionType as any,
-          submissionCategory: isChallengeSubmission ? 'CHALLENGE' : 'PERSONAL',
-          ...(isChallengeSubmission && selectedChallenge
-            ? {
-                challengeId: selectedChallenge.id,
-                challengeTitle: selectedChallenge.title,
-                originalChallengePoints: selectedChallenge.pointsReward,
-                peerReviewEnabled: Boolean(selectedChallenge.peerReviewEnabled),
-                peerReviewStatus: selectedChallenge.peerReviewEnabled
-                  ? 'PENDING_REVIEWS'
-                  : 'NOT_APPLICABLE',
-                peerReviewVotes: [],
-                peerReviewCompletedCount: 0,
-                peerReviewApprovalCount: 0,
-                peerReviewRejectionCount: 0,
-              }
-            : {
-                peerReviewEnabled: false,
-                peerReviewStatus: 'NOT_APPLICABLE',
-              }),
-          description: description.trim(),
-          evidenceUrl: finalEvidenceUrl,
-          proofImageUrl: uploadedProofImageUrl,
-          videoUrl: finalVideoUrl,
-          mediaType: evidenceType,
-          cloudinaryPublicId: uploadedCloudinaryPublicId,
-          submittedAt: new Date().toISOString(),
-          status: 'PENDING',
-          pointsAwarded: 0,
-          bagsAvoided: 0,
-          co2eGramsMin: 0,
-          co2eGramsMax: 0,
-          pointsEntitlementStatus: 'NONE',
-          creditedPoints: 0,
-          deductedPoints: 0,
-          currentPointsEntitlement: 0,
-        };
-
-        await createSubmissionInFirestore(newSubmission);
-        // Notify submitter directly in Firestore
-        await createNotificationInFirestore({
-          id: `notif_${newSubmission.userId}_sub_${newSubmission.id}`,
-          userId: newSubmission.userId,
-          title: newSubmission.peerReviewEnabled ? 'Challenge Proof Entered Peer Review ⚖️' : 'Proof Submitted for Review 📸',
-          message: newSubmission.peerReviewEnabled
-            ? `Your submission for "${newSubmission.challengeTitle || 'challenge'}" is live! Remember to review at least 5 peers' submissions to unlock your points.`
-            : `Your ${newSubmission.actionType.replace(/_/g, ' ').toLowerCase()} evidence is queued for administrator review.`,
-          type: newSubmission.peerReviewEnabled ? 'PEER_REVIEW_OBLIGATION' : 'ACTION_SUBMITTED',
-          read: false,
-          createdAt: new Date().toISOString(),
-          linkTab: newSubmission.peerReviewEnabled ? 'challenges' : 'proof',
-          actionLabel: newSubmission.peerReviewEnabled ? 'Review Peers' : 'View Submissions',
-          eventKey: `sub_self_${newSubmission.id}`,
-          metadata: { submissionId: newSubmission.id },
-        });
-        // Notify active admins for non-peer-review submissions
-        if (!newSubmission.peerReviewEnabled) {
-          const activeAdmins = await fetchAdminsFromFirestore().catch(() => []);
-          const notifiedIds = new Set<string>();
-          for (const adm of activeAdmins) {
-            if (adm.status === 'ACTIVE' && adm.userId && adm.userId !== newSubmission.userId && !notifiedIds.has(adm.userId)) {
-              notifiedIds.add(adm.userId);
-              await createNotificationInFirestore({
-                id: `notif_${adm.userId}_sub_${newSubmission.id}`,
-                userId: adm.userId,
-                title: 'New Proof Submission to Review 📋',
-                message: `${newSubmission.userName} submitted ${newSubmission.actionType.replace(/_/g, ' ').toLowerCase()} proof.`,
-                type: 'ACTION_SUBMITTED',
-                read: false,
-                createdAt: new Date().toISOString(),
-                linkTab: 'admin-reviews',
-                actionLabel: 'Review Proof',
-                eventKey: `sub_admin_${adm.userId}_${newSubmission.id}`,
-                metadata: { submissionId: newSubmission.id },
-              });
-            }
-          }
-        }
-        submissionRecord = newSubmission;
-      }
-
-      setSuccessMsg(successMessage);
-      setDescription('');
-      setEvidenceUrl('');
-      setFilePreview(null);
-      setVideoPreview(null);
-      setVideoSizeMb(null);
-      onClearPreselectedChallenge?.();
-      onSubmissionSuccess();
-    } catch (err: any) {
-      console.error('[ProofPage] Submission error:', err);
-      setError(err.message || 'Failed to submit proof.');
-    } finally {
-      setIsLoading(false);
+    if (videoObjectUrlRef.current) {
+      URL.revokeObjectURL(videoObjectUrlRef.current);
+      videoObjectUrlRef.current = null;
     }
+    setDescription('');
+    setEvidenceUrl('');
+    setFilePreview(null);
+    setImageBlob(null);
+    setVideoPreview(null);
+    setVideoFile(null);
+    setVideoSizeMb(null);
+    setIsLoading(false);
+    onClearPreselectedChallenge?.();
+    setSuccessMsg(
+      attachedVideoFile
+        ? 'Your proof video is compressing and submitting in the background — you can switch tabs freely.'
+        : 'Submitting your proof in the background...'
+    );
   };
 
   const getStatusBadge = (status: string) => {
@@ -483,6 +305,30 @@ export const ProofPage: React.FC<ProofPageProps> = ({
             </div>
           ) : (
             <form onSubmit={handleSubmit} className="space-y-4">
+              {activeProofTasks.length > 0 && (
+                <div className="space-y-2">
+                  {activeProofTasks.map((task) => (
+                    <div
+                      key={task.id}
+                      className="p-3 rounded-xl bg-[#fef9ec] border border-[#e8ce82] text-xs text-[#40281d] space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold truncate">{task.title}</span>
+                        <span className="text-[11px] font-semibold text-[#8b6508] shrink-0">
+                          {task.detail}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-[#eadfce] overflow-hidden">
+                        <div
+                          className="h-full bg-[#e2a72e] transition-all duration-200 rounded-full"
+                          style={{ width: `${Math.max(5, Math.min(100, task.progress))}%` }}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {error && (
                 <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs flex items-start gap-2">
                   <AlertCircle className="w-4 h-4 text-red-600 flex-shrink-0 mt-0.5" />
@@ -656,7 +502,12 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                     type="button"
                     onClick={() => {
                       setEvidenceType('image');
+                      if (videoObjectUrlRef.current) {
+                        URL.revokeObjectURL(videoObjectUrlRef.current);
+                        videoObjectUrlRef.current = null;
+                      }
                       setVideoPreview(null);
+                      setVideoFile(null);
                       setVideoSizeMb(null);
                     }}
                     className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-2 border transition-all cursor-pointer ${
@@ -674,6 +525,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                     onClick={() => {
                       setEvidenceType('video');
                       setFilePreview(null);
+                      setImageBlob(null);
                     }}
                     className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-2 border transition-all cursor-pointer ${
                       evidenceType === 'video'
@@ -792,7 +644,12 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                           <button
                             type="button"
                             onClick={() => {
+                              if (videoObjectUrlRef.current) {
+                                URL.revokeObjectURL(videoObjectUrlRef.current);
+                                videoObjectUrlRef.current = null;
+                              }
                               setVideoPreview(null);
+                              setVideoFile(null);
                               setVideoSizeMb(null);
                               setEvidenceUrl('');
                             }}

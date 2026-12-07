@@ -111,16 +111,19 @@ export function listenForHandoffCompletion(
     }
   };
 
-  window.addEventListener('focus', handleAppResume);
-  document.addEventListener('visibilitychange', () => {
+  const handleVisibilityChange = () => {
     if (document.visibilityState === 'visible') {
       handleAppResume();
     }
-  });
+  };
 
-  // 3. Fallback active polling every 1.5s (handles Android WebView throttling background web sockets)
+  window.addEventListener('focus', handleAppResume);
+  document.addEventListener('visibilitychange', handleVisibilityChange);
+
+  // 3. Fallback polling every 3s (capped at 5 minutes) for WebViews that throttle sockets
+  const startedAt = Date.now();
   pollInterval = setInterval(async () => {
-    if (isHandled) {
+    if (isHandled || Date.now() - startedAt > 5 * 60 * 1000) {
       clearInterval(pollInterval);
       return;
     }
@@ -130,11 +133,12 @@ export function listenForHandoffCompletion(
         checkData(snap.data());
       }
     } catch {}
-  }, 1500);
+  }, 3000);
 
   return () => {
     if (pollInterval) clearInterval(pollInterval);
     unsubscribeSnapshot();
     window.removeEventListener('focus', handleAppResume);
+    document.removeEventListener('visibilitychange', handleVisibilityChange);
   };
 }

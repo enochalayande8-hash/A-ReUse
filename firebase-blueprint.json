@@ -25,7 +25,8 @@
         "verifiedCo2eAvoidedGramsMax": { "type": "number" },
         "profileImageUrl": { "type": "string", "maxLength": 5000000 },
         "avatarUrl": { "type": "string", "maxLength": 5000000 },
-        "bio": { "type": "string", "maxLength": 1000 }
+        "bio": { "type": "string", "maxLength": 1000 },
+        "lastReleasedSubmissionId": { "type": "string", "maxLength": 128 }
       },
       "required": ["fullName", "email", "role", "accountStatus", "createdAt"]
     },
@@ -222,6 +223,9 @@
         "createdAt": { "type": "string", "maxLength": 64 },
         "likesCount": { "type": "number" },
         "imageUrl": { "type": "string", "maxLength": 5000000 },
+        "videoUrl": { "type": "string", "maxLength": 5000000 },
+        "mediaType": { "type": "string", "enum": ["image", "video"] },
+        "cloudinaryPublicId": { "type": "string", "maxLength": 256 },
         "isPinned": { "type": "boolean" },
         "pinnedAt": { "type": "string", "maxLength": 64 },
         "pinnedBy": { "type": "string", "maxLength": 120 }

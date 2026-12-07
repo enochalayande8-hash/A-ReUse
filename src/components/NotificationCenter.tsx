@@ -191,7 +191,26 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
     };
   }, [isOpen, refreshDiagnostics, refreshFullPushStatus]);
 
-  // Fetch notifications from Firestore & API
+  // Fetch notifications from Express API (Firestore live updates come via onSnapshot)
+  const loadApiNotifications = useCallback(async () => {
+    if (!isAuthenticated || (!user?.id && !user?.firebaseUid)) {
+      fsListRef.current = [];
+      apiListRef.current = [];
+      setNotifications([]);
+      onUnreadCountChange?.(0);
+      return;
+    }
+
+    try {
+      const apiRes = await api.getNotifications().catch(() => ({ notifications: [] }));
+      apiListRef.current = apiRes?.notifications || [];
+      mergeAndEmitNotifications(true);
+    } catch (err) {
+      console.warn('[NotificationCenter] Error loading API notifications:', err);
+    }
+  }, [isAuthenticated, user?.id, user?.firebaseUid, mergeAndEmitNotifications, onUnreadCountChange]);
+
+  // Manual refresh (used only on explicit user refresh or fallback)
   const loadNotifications = useCallback(async () => {
     if (!isAuthenticated || (!user?.id && !user?.firebaseUid)) {
       fsListRef.current = [];
@@ -227,7 +246,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
       return;
     }
 
-    loadNotifications();
+    loadApiNotifications();
 
     const userIds = [user?.id, user?.firebaseUid].filter((v): v is string => Boolean(v && v.trim()));
     const unsubscribeFirestore = subscribeToUserNotificationsInFirestore(userIds, (fsNotifs) => {
@@ -254,24 +273,19 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
         .catch(() => {});
     }
 
-    const timer = setInterval(() => {
-      loadNotifications();
-    }, 30000);
-
-    // Subscribe to foreground FCM push messages to refresh notifications and surface alert
+    // Subscribe to foreground FCM push messages to surface alert and refresh API list
     const unsubscribePush = subscribeForegroundPushMessages((payload) => {
-      loadNotifications();
+      loadApiNotifications();
       if (getPushPermissionStatus() === 'granted') {
         showLocalDeviceNotification(payload.title, payload.body, payload.linkTab || 'home');
       }
     });
 
     return () => {
-      clearInterval(timer);
       unsubscribeFirestore();
       unsubscribePush();
     };
-  }, [user?.id, user?.firebaseUid, isAuthenticated, loadNotifications, mergeAndEmitNotifications, onUnreadCountChange, refreshDiagnostics]);
+  }, [user?.id, user?.firebaseUid, isAuthenticated, loadApiNotifications, mergeAndEmitNotifications, onUnreadCountChange, refreshDiagnostics]);
 
   // Request browser / phone notifications permission and register FCM push token
   const handleRequestPhonePermission = async () => {

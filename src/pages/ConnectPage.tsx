@@ -1,16 +1,15 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { CommunityPost, User } from '../types';
 import { useAuth } from '../services/auth/AuthContext';
+import { useBackgroundTasks } from '../services/background/BackgroundTasksContext';
 import { api } from '../services/api';
 import {
-  addCommunityPostToFirestore,
   toggleReactionInFirestore,
   togglePinInFirestore,
   deleteCommunityPostFromFirestore,
-  compressImageToDataUrl,
   fetchRegisteredUsersFromFirestore,
-  createNotificationInFirestore,
 } from '../services/firebase/firestoreService';
+import { compressImageFile } from '../utils/mediaCompression';
 import { getUserBadges } from '../utils/badgeUtils';
 import { EmptyState } from '../components/EmptyState';
 import { ImageModal } from '../components/ImageModal';
@@ -53,6 +52,12 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
   onNavigateToAuth,
 }) => {
   const { user, isAuthenticated, isAdmin, isTopAdmin } = useAuth();
+  const { tasks: bgTasks, startConnectPostPublish } = useBackgroundTasks();
+  const activeConnectTasks = bgTasks.filter(
+    (t) =>
+      t.kind === 'connect_post' &&
+      (t.stage === 'compressing' || t.stage === 'uploading' || t.stage === 'publishing')
+  );
 
   // Local sorted posts state for instant optimistic updates
   const [localPosts, setLocalPosts] = useState<CommunityPost[]>([]);
@@ -64,11 +69,14 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
   const [category, setCategory] = useState<'CAMPAIGN' | 'DISCUSSION' | 'ACHIEVEMENT' | 'INITIATIVE'>('DISCUSSION');
   const [mediaAttachmentType, setMediaAttachmentType] = useState<'none' | 'photo' | 'video'>('none');
   const [imagePreview, setImagePreview] = useState<string | null>(null);
+  const [imageBlob, setImageBlob] = useState<Blob | null>(null);
   const [isCompressing, setIsCompressing] = useState(false);
   const [imageSizeKb, setImageSizeKb] = useState<number | null>(null);
   const [videoPreview, setVideoPreview] = useState<string | null>(null);
+  const [videoFile, setVideoFile] = useState<File | null>(null);
   const [videoSizeMb, setVideoSizeMb] = useState<number | null>(null);
   const [isVideoUploading, setIsVideoUploading] = useState(false);
+  const videoObjectUrlRef = useRef<string | null>(null);
 
   // Gamechangers Directory State
   const [showGamechangersModal, setShowGamechangersModal] = useState(false);
@@ -102,6 +110,15 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
       setLocalPosts(sortPosts(posts));
     }
   }, [posts]);
+
+  useEffect(() => {
+    return () => {
+      if (videoObjectUrlRef.current) {
+        URL.revokeObjectURL(videoObjectUrlRef.current);
+        videoObjectUrlRef.current = null;
+      }
+    };
+  }, []);
 
   // Load registered gamechangers list
   const loadGamechangers = async () => {
@@ -145,13 +162,17 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
     setIsCompressing(true);
 
     try {
-      const compressedDataUrl = await compressImageToDataUrl(file, 1000, 0.72);
-      setImagePreview(compressedDataUrl);
+      const compressed = await compressImageFile(file, 1000, 0.76);
+      if (videoObjectUrlRef.current) {
+        URL.revokeObjectURL(videoObjectUrlRef.current);
+        videoObjectUrlRef.current = null;
+      }
+      setImagePreview(compressed.dataUrl);
+      setImageBlob(compressed.blob);
       setVideoPreview(null);
+      setVideoFile(null);
       setVideoSizeMb(null);
-
-      const approxBytes = Math.round((compressedDataUrl.length * 3) / 4);
-      setImageSizeKb(Math.round(approxBytes / 1024));
+      setImageSizeKb(compressed.sizeKb);
     } catch (cErr: any) {
       console.warn('[ConnectPage] Image compression warning:', cErr);
       setError('Unable to compress image. Please choose another image file.');
@@ -162,11 +183,12 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
 
   const handleRemovePhoto = () => {
     setImagePreview(null);
+    setImageBlob(null);
     setImageSizeKb(null);
     if (!videoPreview) setMediaAttachmentType('none');
   };
 
-  // Handle Video selection (MP4, WebM, MOV up to 35MB)
+  // Handle Video selection (MP4, WebM, MOV up to 35MB) with instant zero-copy preview
   const handleVideoSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -184,147 +206,93 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
       return;
     }
 
-    setVideoSizeMb(Number(sizeMb.toFixed(1)));
-    setIsVideoUploading(true);
+    if (videoObjectUrlRef.current) {
+      URL.revokeObjectURL(videoObjectUrlRef.current);
+      videoObjectUrlRef.current = null;
+    }
+    const objectUrl = URL.createObjectURL(file);
+    videoObjectUrlRef.current = objectUrl;
 
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const videoData = event.target?.result as string;
-      setVideoPreview(videoData);
-      setImagePreview(null);
-      setImageSizeKb(null);
-      setIsVideoUploading(false);
-    };
-    reader.onerror = () => {
-      setError('Failed to read video file.');
-      setIsVideoUploading(false);
-    };
-    reader.readAsDataURL(file);
+    setVideoSizeMb(Number(sizeMb.toFixed(1)));
+    setVideoFile(file);
+    setVideoPreview(objectUrl);
+    setImagePreview(null);
+    setImageBlob(null);
+    setImageSizeKb(null);
+    setIsVideoUploading(false);
   };
 
   const handleRemoveVideo = () => {
+    if (videoObjectUrlRef.current) {
+      URL.revokeObjectURL(videoObjectUrlRef.current);
+      videoObjectUrlRef.current = null;
+    }
     setVideoPreview(null);
+    setVideoFile(null);
     setVideoSizeMb(null);
     if (!imagePreview) setMediaAttachmentType('none');
   };
 
-  // Create new post
+  // Create new post in global background queue so tab switching never aborts compression/upload/publish
   const handleCreatePost = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!user) {
+      onNavigateToAuth();
+      return;
+    }
     if (!title.trim() || !content.trim()) {
       setError('Please provide both a title and discussion message.');
       return;
     }
 
-    setIsLoading(true);
     setError(null);
 
-    try {
-      let createdPost: CommunityPost | null = null;
-      let successMessage = 'Post shared with the movement!';
+    const postTitle = title.trim();
+    const postContent = content.trim();
+    const postCategory = category;
+    const attachedImageBlob = imageBlob;
+    const attachedImageDataUrl = imagePreview;
+    const attachedVideoFile = videoFile;
 
-      const userAvatar = user?.profileImageUrl || user?.avatarUrl;
+    startConnectPostPublish({
+      title: postTitle,
+      content: postContent,
+      category: postCategory,
+      imageBlob: attachedImageBlob,
+      imageDataUrl: attachedImageDataUrl,
+      videoFile: attachedVideoFile,
+      user,
+      onPostCreatedOptimistic: (createdPost) => {
+        setLocalPosts((prev) =>
+          sortPosts([createdPost, ...prev.filter((p) => p.id !== createdPost.id)])
+        );
+      },
+      onCompletedRefresh: () => {
+        onPostCreated();
+      },
+    });
 
-      // 1. Try uploading video if attached
-      let attachedVideoUrl: string | undefined = undefined;
-      if (videoPreview) {
-        try {
-          const videoRes = await api.uploadVideo(videoPreview);
-          if (videoRes && videoRes.videoUrl) {
-            attachedVideoUrl = videoRes.videoUrl;
-          }
-        } catch (vErr) {
-          console.warn('[ConnectPage] Video upload note, storing directly:', vErr);
-          attachedVideoUrl = videoPreview;
-        }
-      }
-
-      const mediaType: 'image' | 'video' | undefined = videoPreview ? 'video' : imagePreview ? 'image' : undefined;
-
-      // 2. Try backend endpoint
-      try {
-        const res = await api.createCommunityPost({
-          title: title.trim(),
-          content: content.trim(),
-          category,
-          imageUrl: imagePreview || undefined,
-          videoUrl: attachedVideoUrl || undefined,
-          mediaType,
-          userMembershipCategory: user?.membershipCategory,
-        });
-
-        if (res && res.post) {
-          createdPost = res.post;
-          if (res.message) successMessage = res.message;
-          await addCommunityPostToFirestore(res.post).catch(() => {});
-        }
-      } catch (apiErr) {
-        console.warn('[ConnectPage] Backend endpoint note, saving to Firestore:', apiErr);
-      }
-
-      // 3. Client-side Firestore persistence (ensures instant availability across environments)
-      if (!createdPost && user) {
-        const newPostId = 'post_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-        const newPost: CommunityPost = {
-          id: newPostId,
-          userId: user.id,
-          userName: user.fullName || user.email.split('@')[0],
-          userRole: user.role,
-          userMembershipCategory: user.membershipCategory,
-          userProfileImageUrl: userAvatar,
-          title: title.trim(),
-          content: content.trim(),
-          category,
-          createdAt: new Date().toISOString(),
-          likesCount: 0,
-          isPinned: false,
-          reactions: {},
-          ...(imagePreview ? { imageUrl: imagePreview } : {}),
-          ...(attachedVideoUrl ? { videoUrl: attachedVideoUrl } : {}),
-          ...(mediaType ? { mediaType } : {}),
-        };
-
-        await addCommunityPostToFirestore(newPost);
-        await createNotificationInFirestore({
-          id: `notif_ALL_post_${newPost.id}`,
-          userId: 'ALL',
-          title: `${newPost.userName} shared a community update 💬`,
-          message: `"${newPost.title}"`,
-          type: 'COMMUNITY_POST',
-          read: false,
-          createdAt: new Date().toISOString(),
-          linkTab: 'connect',
-          actionLabel: 'View Discussion',
-          eventKey: `post_${newPost.id}`,
-          metadata: { postId: newPost.id },
-        });
-        createdPost = newPost;
-      }
-
-      if (createdPost) {
-        setLocalPosts((prev) => sortPosts([createdPost as CommunityPost, ...prev]));
-      }
-
-      setSuccessMsg(successMessage);
-      setTitle('');
-      setContent('');
-      setImagePreview(null);
-      setImageSizeKb(null);
-      setVideoPreview(null);
-      setVideoSizeMb(null);
-      setMediaAttachmentType('none');
-      onPostCreated();
-
-      setTimeout(() => {
-        setShowCreateModal(false);
-        setSuccessMsg(null);
-      }, 1000);
-    } catch (err: any) {
-      console.error('[ConnectPage] Publish post error:', err);
-      setError(err.message || 'Failed to publish post.');
-    } finally {
-      setIsLoading(false);
+    // Clear composer & close modal immediately while background compression/upload runs
+    if (videoObjectUrlRef.current) {
+      URL.revokeObjectURL(videoObjectUrlRef.current);
+      videoObjectUrlRef.current = null;
     }
+    setTitle('');
+    setContent('');
+    setImagePreview(null);
+    setImageBlob(null);
+    setImageSizeKb(null);
+    setVideoPreview(null);
+    setVideoFile(null);
+    setVideoSizeMb(null);
+    setMediaAttachmentType('none');
+    setShowCreateModal(false);
+    setSuccessMsg(
+      attachedVideoFile
+        ? 'Your post and video are compressing and uploading in the background — feel free to browse other tabs!'
+        : 'Publishing your post in the background...'
+    );
+    setTimeout(() => setSuccessMsg(null), 5000);
   };
 
   // Toggle reaction (Members, Admins, and Top Admin can react)
@@ -497,6 +465,30 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
       </div>
 
       {/* Global alert feedback */}
+      {activeConnectTasks.length > 0 && (
+        <div className="space-y-2 animate-fadeIn">
+          {activeConnectTasks.map((task) => (
+            <div
+              key={task.id}
+              className="p-3 rounded-xl bg-[#fef9ec] border border-[#e8ce82] text-xs text-[#40281d] space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold truncate">{task.title}</span>
+                <span className="text-[11px] font-semibold text-[#8b6508] shrink-0">
+                  {task.detail}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-[#eadfce] overflow-hidden">
+                <div
+                  className="h-full bg-[#e2a72e] transition-all duration-200 rounded-full"
+                  style={{ width: `${Math.max(5, Math.min(100, task.progress))}%` }}
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
       {successMsg && (
         <div className="p-3 rounded-xl bg-[#dce8d8] border border-[#c4d9bf] text-xs text-[#365646] flex items-center gap-2 animate-fadeIn">
           <CheckCircle2 className="w-4 h-4 flex-shrink-0" />

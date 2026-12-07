@@ -1196,17 +1196,32 @@ async function startServer() {
         uid,
         email,
         fullName,
+        profileImageUrl,
+        bio,
         membershipCategory,
         termsAccepted,
         termsVersion,
         termsAcceptedAt,
+        verifiedActionsCount,
+        verifiedPoints,
+        verifiedReusableBagUses,
+        verifiedBagsAvoided,
+        verifiedCo2eAvoidedGramsMin,
+        verifiedCo2eAvoidedGramsMax,
       } = req.body;
       if (!uid || !email) {
         return res.status(400).json({ error: 'Firebase UID and email are required.' });
       }
 
       const cleanEmail = String(email).trim().toLowerCase();
-      const trimmedName = fullName ? String(fullName).trim() : cleanEmail.split('@')[0];
+      const emailPrefix = cleanEmail.split('@')[0] || 'Movement Member';
+      const rawName = fullName ? String(fullName).trim() : '';
+      const isGenericName = (n?: string | null) => {
+        if (!n) return true;
+        const lower = n.trim().toLowerCase();
+        return !lower || lower === 'user' || lower === 'member' || lower === 'movement member' || lower === emailPrefix.toLowerCase();
+      };
+      const trimmedName = rawName || emailPrefix;
 
       // Find existing user by firebaseUid, email, or id
       let user = db.users.find(u => u.firebaseUid === uid || u.email.toLowerCase() === cleanEmail || u.id === uid);
@@ -1215,8 +1230,14 @@ async function startServer() {
         if (!user.firebaseUid) {
           user.firebaseUid = uid;
         }
-        if (fullName && (!user.fullName || user.fullName === user.email.split('@')[0])) {
-          user.fullName = trimmedName;
+        if (rawName && !isGenericName(rawName) && isGenericName(user.fullName)) {
+          user.fullName = rawName;
+        }
+        if (profileImageUrl && !user.profileImageUrl) {
+          user.profileImageUrl = String(profileImageUrl);
+        }
+        if (bio !== undefined && !user.bio && String(bio).trim()) {
+          user.bio = String(bio).slice(0, 500).trim();
         }
         if (
           membershipCategory &&
@@ -1225,10 +1246,28 @@ async function startServer() {
         ) {
           user.membershipCategory = membershipCategory;
         }
-        if (termsAccepted && !user.termsAccepted) {
+        if (termsAccepted && (!user.termsAccepted || (termsVersion && user.termsVersion !== termsVersion))) {
           user.termsAccepted = true;
           user.termsVersion = termsVersion || CURRENT_TERMS_VERSION;
-          user.termsAcceptedAt = termsAcceptedAt || new Date().toISOString();
+          user.termsAcceptedAt = termsAcceptedAt || user.termsAcceptedAt || new Date().toISOString();
+        }
+        if (typeof verifiedActionsCount === 'number') {
+          user.verifiedActionsCount = Math.max(user.verifiedActionsCount || 0, verifiedActionsCount);
+        }
+        if (typeof verifiedPoints === 'number') {
+          user.verifiedPoints = Math.max(user.verifiedPoints || 0, verifiedPoints);
+        }
+        if (typeof verifiedReusableBagUses === 'number') {
+          user.verifiedReusableBagUses = Math.max(user.verifiedReusableBagUses || 0, verifiedReusableBagUses);
+        }
+        if (typeof verifiedBagsAvoided === 'number') {
+          user.verifiedBagsAvoided = Math.max(user.verifiedBagsAvoided || 0, verifiedBagsAvoided);
+        }
+        if (typeof verifiedCo2eAvoidedGramsMin === 'number') {
+          user.verifiedCo2eAvoidedGramsMin = Math.max(user.verifiedCo2eAvoidedGramsMin || 0, verifiedCo2eAvoidedGramsMin);
+        }
+        if (typeof verifiedCo2eAvoidedGramsMax === 'number') {
+          user.verifiedCo2eAvoidedGramsMax = Math.max(user.verifiedCo2eAvoidedGramsMax || 0, verifiedCo2eAvoidedGramsMax);
         }
         if (user.accountStatus !== 'ACTIVE') {
           return res.status(403).json({ error: 'Your account is inactive or suspended. Please contact support.' });
@@ -1247,6 +1286,8 @@ async function startServer() {
           firebaseUid: uid,
           role: isTop ? 'TOP_ADMIN' : 'REGISTERED_USER',
           accountStatus: 'ACTIVE',
+          ...(profileImageUrl ? { profileImageUrl: String(profileImageUrl) } : {}),
+          ...(bio ? { bio: String(bio).slice(0, 500).trim() } : {}),
           ...(membershipCategory && VALID_MEMBERSHIP_CATEGORIES.includes(membershipCategory)
             ? { membershipCategory }
             : {}),
@@ -1258,12 +1299,12 @@ async function startServer() {
               }
             : {}),
           createdAt: new Date().toISOString(),
-          verifiedActionsCount: 0,
-          verifiedPoints: 0,
-          verifiedReusableBagUses: 0,
-          verifiedBagsAvoided: 0,
-          verifiedCo2eAvoidedGramsMin: 0,
-          verifiedCo2eAvoidedGramsMax: 0,
+          verifiedActionsCount: typeof verifiedActionsCount === 'number' ? verifiedActionsCount : 0,
+          verifiedPoints: typeof verifiedPoints === 'number' ? verifiedPoints : 0,
+          verifiedReusableBagUses: typeof verifiedReusableBagUses === 'number' ? verifiedReusableBagUses : 0,
+          verifiedBagsAvoided: typeof verifiedBagsAvoided === 'number' ? verifiedBagsAvoided : 0,
+          verifiedCo2eAvoidedGramsMin: typeof verifiedCo2eAvoidedGramsMin === 'number' ? verifiedCo2eAvoidedGramsMin : 0,
+          verifiedCo2eAvoidedGramsMax: typeof verifiedCo2eAvoidedGramsMax === 'number' ? verifiedCo2eAvoidedGramsMax : 0,
         };
         db.users.push(user);
       }
@@ -1595,6 +1636,176 @@ async function startServer() {
       configured: isCloudinaryConfigured,
     });
   });
+
+  // Signed Direct-to-Cloudinary Upload Signature (Authenticated Users Only; secret stays server-side)
+  app.post('/api/upload/cloudinary-signature', requireAuth, (req, res) => {
+    try {
+      if (!isCloudinaryConfigured) {
+        return res.status(503).json({ error: 'Cloudinary storage service is not configured on the server.' });
+      }
+      const { resourceType, folderType } = (req.body || {}) as {
+        resourceType?: 'image' | 'video';
+        folderType?: 'proof' | 'community' | 'profile' | 'brand';
+      };
+      const resolvedResourceType = resourceType === 'video' ? 'video' : 'image';
+      const folder =
+        resolvedResourceType === 'video'
+          ? 'awareness_movement/videos'
+          : folderType === 'community'
+          ? 'awareness_movement/community'
+          : folderType === 'profile'
+          ? 'awareness_movement/profiles'
+          : folderType === 'brand'
+          ? 'awareness_movement/brand'
+          : 'awareness_movement/proofs';
+
+      const timestamp = Math.round(Date.now() / 1000);
+      const paramsToSign: Record<string, string | number> = {
+        folder,
+        timestamp,
+      };
+      const signature = cloudinary.utils.api_sign_request(paramsToSign, CLOUDINARY_API_SECRET);
+
+      return res.json({
+        configured: true,
+        cloudName: CLOUDINARY_CLOUD_NAME,
+        apiKey: CLOUDINARY_API_KEY,
+        timestamp,
+        signature,
+        folder,
+        resourceType: resolvedResourceType,
+      });
+    } catch (err: any) {
+      console.error('[CLOUDINARY SIGNATURE ERROR]:', err);
+      return res.status(500).json({ error: 'Failed to generate upload signature.' });
+    }
+  });
+
+  // Fast Raw Binary Video Upload Endpoint (Streams binary buffer directly to Cloudinary without JSON/base64 overhead)
+  app.post(
+    '/api/upload/video-binary',
+    requireAuth,
+    express.raw({ type: ['video/*', 'application/octet-stream'], limit: '45mb' }),
+    async (req, res) => {
+      try {
+        const user = (req as any).user as DbSchema['users'][0];
+        const buffer = req.body;
+        if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+          return res.status(400).json({ error: 'Binary video payload is required.' });
+        }
+        const MAX_SIZE = 35 * 1024 * 1024;
+        if (buffer.length > MAX_SIZE) {
+          return res.status(413).json({ error: 'Video file size exceeds maximum limit of 35MB.' });
+        }
+        if (!isCloudinaryConfigured) {
+          return res.status(503).json({ error: 'Cloudinary storage service is not configured on the server.' });
+        }
+
+        const uploadResult = await new Promise<{ videoUrl: string; cloudinaryPublicId: string }>((resolve, reject) => {
+          const uploadStream = cloudinary.uploader.upload_stream(
+            {
+              folder: 'awareness_movement/videos',
+              resource_type: 'video',
+              context: {
+                uploadedBy: user.id,
+                system: 'awareness_global_movement_video',
+              },
+            },
+            (err, result) => {
+              if (err || !result) {
+                reject(err || new Error('Cloudinary video stream failed.'));
+              } else {
+                resolve({
+                  videoUrl: result.secure_url,
+                  cloudinaryPublicId: result.public_id,
+                });
+              }
+            }
+          );
+          uploadStream.end(buffer);
+        });
+
+        return res.status(200).json({
+          success: true,
+          videoUrl: uploadResult.videoUrl,
+          cloudinaryPublicId: uploadResult.cloudinaryPublicId,
+          message: 'Video uploaded successfully.',
+        });
+      } catch (err: any) {
+        console.error('[BINARY VIDEO UPLOAD ERROR]:', err);
+        return res.status(500).json({ error: err?.message || 'Failed to upload binary video.' });
+      }
+    }
+  );
+
+  // Fast Raw Binary Image Upload Endpoint
+  app.post(
+    '/api/upload/image-binary',
+    requireAuth,
+    express.raw({ type: ['image/*', 'application/octet-stream'], limit: '15mb' }),
+    async (req, res) => {
+      try {
+        const user = (req as any).user as DbSchema['users'][0];
+        const buffer = req.body;
+        if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+          return res.status(400).json({ error: 'Binary image payload is required.' });
+        }
+        const MAX_SIZE = 10 * 1024 * 1024;
+        if (buffer.length > MAX_SIZE) {
+          return res.status(413).json({ error: 'Image file size exceeds maximum limit of 10MB.' });
+        }
+        if (!isCloudinaryConfigured) {
+          return res.status(503).json({ error: 'Cloudinary storage service is not configured on the server.' });
+        }
+
+        const folderType = String(req.query.folderType || '');
+        const folder =
+          folderType === 'community'
+            ? 'awareness_movement/community'
+            : folderType === 'profile'
+            ? 'awareness_movement/profiles'
+            : folderType === 'brand'
+            ? 'awareness_movement/brand'
+            : 'awareness_movement/proofs';
+
+        const uploadResult = await new Promise<{ imageUrl: string; cloudinaryPublicId: string }>((resolve, reject) => {
+          const uploadStream = cloudinary.uploader.upload_stream(
+            {
+              folder,
+              resource_type: 'image',
+              transformation: [{ quality: 'auto', fetch_format: 'auto' }],
+              context: {
+                uploadedBy: user.id,
+                system: 'awareness_global_movement',
+              },
+            },
+            (err, result) => {
+              if (err || !result) {
+                reject(err || new Error('Cloudinary image stream failed.'));
+              } else {
+                resolve({
+                  imageUrl: result.secure_url,
+                  cloudinaryPublicId: result.public_id,
+                });
+              }
+            }
+          );
+          uploadStream.end(buffer);
+        });
+
+        return res.status(200).json({
+          success: true,
+          imageUrl: uploadResult.imageUrl,
+          proofImageUrl: uploadResult.imageUrl,
+          cloudinaryPublicId: uploadResult.cloudinaryPublicId,
+          message: 'Image uploaded successfully.',
+        });
+      } catch (err: any) {
+        console.error('[BINARY IMAGE UPLOAD ERROR]:', err);
+        return res.status(500).json({ error: err?.message || 'Failed to upload binary image.' });
+      }
+    }
+  );
 
   // Dedicated Cloudinary Proof Image Upload Endpoint (Authenticated Users Only)
   app.post('/api/proof/upload-image', requireAuth, async (req, res) => {

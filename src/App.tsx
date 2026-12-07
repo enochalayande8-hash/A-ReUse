@@ -1,5 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { AuthProvider, useAuth } from './services/auth/AuthContext';
+import {
+  BackgroundTasksProvider,
+  BackgroundTaskToaster,
+} from './services/background/BackgroundTasksContext';
 import { Navbar } from './components/Navbar';
 import { Footer } from './components/Footer';
 import { Modal } from './components/Modal';
@@ -33,6 +37,7 @@ import {
   fetchAdminSubmissionsFromFirestore,
   fetchPeerReviewQueueFromFirestore,
   fetchLeaderboardFromFirestore,
+  invalidateFirestoreCache,
 } from './services/firebase/firestoreService';
 import {
   Challenge,
@@ -89,46 +94,109 @@ const MainContent: React.FC = () => {
     setCurrentTab('proof');
   };
 
-  // Fetch Public Data
+  // Fetch Public Data (Merge API + Cloud Firestore so local db.json never masks cloud records)
   const fetchPublicData = async () => {
     try {
-      const [chRes, przRes, rankRes, postRes, orgRes] = await Promise.all([
+      let fsChallengesOk = false;
+      let fsPrizesOk = false;
+      let fsPostsOk = false;
+      let fsRankOk = false;
+      let fsOrgOk = false;
+
+      const [
+        chRes,
+        przRes,
+        rankRes,
+        postRes,
+        orgRes,
+        fsChallenges,
+        fsPrizes,
+        fsPosts,
+        fsRank,
+        fsOrg,
+      ] = await Promise.all([
         api.getChallenges().catch(() => ({ challenges: [] })),
         api.getPrizes().catch(() => ({ prizes: [] })),
         api.getLeaderboard().catch(() => ({ leaderboard: [] })),
         api.getCommunityPosts().catch(() => ({ posts: [] })),
         api.getOrgProfile().catch(() => ({ profile: undefined })),
+        fetchChallengesFromFirestore(true)
+          .then((res) => {
+            fsChallengesOk = true;
+            return res;
+          })
+          .catch(() => [] as Challenge[]),
+        fetchPrizesFromFirestore(true)
+          .then((res) => {
+            fsPrizesOk = true;
+            return res;
+          })
+          .catch(() => [] as Prize[]),
+        fetchCommunityPostsFromFirestore(true)
+          .then((res) => {
+            fsPostsOk = true;
+            return res;
+          })
+          .catch(() => [] as CommunityPost[]),
+        fetchLeaderboardFromFirestore(true)
+          .then((res) => {
+            fsRankOk = true;
+            return res;
+          })
+          .catch(() => [] as LeaderboardEntry[]),
+        fetchOrgProfileFromFirestore(true)
+          .then((res) => {
+            fsOrgOk = true;
+            return res;
+          })
+          .catch(() => null),
       ]);
 
-      let safeChallenges = chRes.challenges || [];
-      let safePrizes = przRes.prizes || [];
-      let safePosts = postRes.posts || [];
-      let safeOrgProfile = orgRes.profile;
+      const challengeMap = new Map<string, Challenge>();
+      (chRes.challenges || []).forEach((c) => c?.id && challengeMap.set(c.id, c));
+      (fsChallenges || []).forEach((c) => c?.id && challengeMap.set(c.id, c));
+      const safeChallenges = Array.from(challengeMap.values()).sort(
+        (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+      );
 
-      // Firestore cloud fallbacks for static hosting platforms like Vercel
-      if (safeChallenges.length === 0) {
-        safeChallenges = await fetchChallengesFromFirestore().catch(() => []);
-      }
-      if (safePrizes.length === 0) {
-        safePrizes = await fetchPrizesFromFirestore().catch(() => []);
-      }
-      if (safePosts.length === 0) {
-        safePosts = await fetchCommunityPostsFromFirestore().catch(() => []);
-      }
-      if (!safeOrgProfile) {
-        safeOrgProfile = (await fetchOrgProfileFromFirestore().catch(() => null)) || DEFAULT_ORGANIZATION_PROFILE;
-      }
+      const prizeMap = new Map<string, Prize>();
+      (przRes.prizes || []).forEach((p) => p?.id && prizeMap.set(p.id, p));
+      (fsPrizes || []).forEach((p) => p?.id && prizeMap.set(p.id, p));
+      const safePrizes = Array.from(prizeMap.values()).sort(
+        (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+      );
 
-      let safeRank = rankRes.leaderboard || [];
-      if (safeRank.length === 0) {
-        safeRank = await fetchLeaderboardFromFirestore().catch(() => []);
-      }
+      const postMap = new Map<string, CommunityPost>();
+      (postRes.posts || []).forEach((p) => p?.id && postMap.set(p.id, p));
+      (fsPosts || []).forEach((p) => p?.id && postMap.set(p.id, p));
+      const safePosts = Array.from(postMap.values()).sort((a, b) => {
+        if (a.isPinned && !b.isPinned) return -1;
+        if (!a.isPinned && b.isPinned) return 1;
+        return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
+      });
 
-      setChallenges(safeChallenges);
-      setPrizes(safePrizes);
-      setLeaderboard(safeRank);
-      setCommunityPosts(safePosts);
-      setOrgProfile(safeOrgProfile || DEFAULT_ORGANIZATION_PROFILE);
+      const rankMap = new Map<string, LeaderboardEntry>();
+      (rankRes.leaderboard || []).forEach((r) => r?.userId && rankMap.set(r.userId, r));
+      (fsRank || []).forEach((r) => {
+        if (!r?.userId) return;
+        const prev = rankMap.get(r.userId);
+        if (!prev || (r.verifiedPoints || 0) >= (prev.verifiedPoints || 0)) {
+          rankMap.set(r.userId, r);
+        }
+      });
+      const safeRank = Array.from(rankMap.values())
+        .sort((a, b) => (b.verifiedPoints || 0) - (a.verifiedPoints || 0))
+        .map((entry, index) => ({ ...entry, position: index + 1 }));
+
+      const safeOrgProfile = fsOrg || orgRes.profile || DEFAULT_ORGANIZATION_PROFILE;
+
+      setChallenges((prev) => (fsChallengesOk || safeChallenges.length > 0 ? safeChallenges : prev));
+      setPrizes((prev) => (fsPrizesOk || safePrizes.length > 0 ? safePrizes : prev));
+      setLeaderboard((prev) => (fsRankOk || safeRank.length > 0 ? safeRank : prev));
+      setCommunityPosts((prev) => (fsPostsOk || safePosts.length > 0 ? safePosts : prev));
+      if (fsOrgOk || orgRes.profile) {
+        setOrgProfile(safeOrgProfile);
+      }
     } catch (err) {
       console.error('Failed to fetch public data:', err);
     }
@@ -144,39 +212,60 @@ const MainContent: React.FC = () => {
     }
 
     try {
-      const subRes = await api.getMySubmissions().catch(() => ({ submissions: [] }));
-      let subs = subRes.submissions || [];
-      if (subs.length === 0 && user?.id) {
-        subs = await fetchUserSubmissionsFromFirestore(user.id).catch(() => []);
+      let fsSubsOk = false;
+      const [subRes, fsSubs] = await Promise.all([
+        api.getMySubmissions().catch(() => ({ submissions: [] })),
+        user?.id
+          ? fetchUserSubmissionsFromFirestore(user.id, true)
+              .then((res) => {
+                fsSubsOk = true;
+                return res;
+              })
+              .catch(() => [] as ProofSubmission[])
+          : Promise.resolve([]),
+      ]);
+      const subMap = new Map<string, ProofSubmission>();
+      (subRes.submissions || []).forEach((s) => s?.id && subMap.set(s.id, s));
+      (fsSubs || []).forEach((s) => s?.id && subMap.set(s.id, s));
+      const subs = Array.from(subMap.values()).sort(
+        (a, b) => new Date(b.submittedAt || 0).getTime() - new Date(a.submittedAt || 0).getTime()
+      );
+      setUserSubmissions((prev) => (fsSubsOk || subs.length > 0 ? subs : prev));
+
+      if (user?.id) {
+        const [apiPeer, fsPeer] = await Promise.all([
+          api.getPeerReviewQueue().catch(() => null),
+          fetchPeerReviewQueueFromFirestore(user.id).catch(() => null),
+        ]);
+        const uniqueSubIds = new Set<string>();
+        apiPeer?.assignments?.forEach((a) => {
+          if (a?.submission?.id) uniqueSubIds.add(a.submission.id);
+        });
+        fsPeer?.assignments?.forEach((a) => {
+          if (a?.submission?.id) uniqueSubIds.add(a.submission.id);
+        });
+        setPendingPeerReviewsCount(uniqueSubIds.size);
+      } else {
+        setPendingPeerReviewsCount(0);
       }
-      setUserSubmissions(subs);
 
       if (isAdmin) {
-        let count = 0;
-        try {
-          const adminSubRes = await api.getAdminSubmissions('PENDING');
-          count = adminSubRes.submissions?.length || 0;
-        } catch {
-          // Check directly in Firestore
-          const pendingSubs = await fetchAdminSubmissionsFromFirestore('PENDING').catch(() => []);
-          count = pendingSubs.length;
-        }
-        setPendingReviewsCount(count);
-        setPendingPeerReviewsCount(0);
-      } else if (user?.id) {
-        let peerCount = 0;
-        try {
-          const peerRes = await api.getPeerReviewQueue();
-          peerCount = peerRes.assignments?.length || 0;
-        } catch {
-          const fsPeer = await fetchPeerReviewQueueFromFirestore(user.id).catch(() => ({
-            assignments: [],
-            obligations: {},
-          }));
-          peerCount = fsPeer.assignments.length;
-        }
+        let fsPendingOk = false;
+        const [apiAdminRes, fsPendingSubs] = await Promise.all([
+          api.getAdminSubmissions('PENDING').catch(() => ({ submissions: [] })),
+          fetchAdminSubmissionsFromFirestore('PENDING', true)
+            .then((res) => {
+              fsPendingOk = true;
+              return res;
+            })
+            .catch(() => [] as ProofSubmission[]),
+        ]);
+        const pendingMap = new Map<string, ProofSubmission>();
+        (apiAdminRes.submissions || []).forEach((s) => s?.id && pendingMap.set(s.id, s));
+        (fsPendingSubs || []).forEach((s) => s?.id && pendingMap.set(s.id, s));
+        setPendingReviewsCount((prev) => (fsPendingOk || pendingMap.size > 0 ? pendingMap.size : prev));
+      } else {
         setPendingReviewsCount(0);
-        setPendingPeerReviewsCount(peerCount);
       }
     } catch (err) {
       console.error('Failed to fetch user submissions:', err);
@@ -270,11 +359,13 @@ const MainContent: React.FC = () => {
   };
 
   const handleProofSubmitted = () => {
+    invalidateFirestoreCache();
     fetchUserData();
     refreshUser();
   };
 
   const handleAdminReviewDone = () => {
+    invalidateFirestoreCache();
     fetchUserData();
     fetchPublicData();
     refreshUser();
@@ -301,6 +392,7 @@ const MainContent: React.FC = () => {
         onNavigateToPeerReview={handleNavigateToPeerReview}
         unreadNotificationsCount={unreadNotificationsCount}
         pendingReviewsCount={isAdmin ? pendingReviewsCount : pendingPeerReviewsCount}
+        pendingPeerReviewsCount={pendingPeerReviewsCount}
         orgProfile={orgProfile}
       />
 
@@ -318,13 +410,14 @@ const MainContent: React.FC = () => {
             onNavigate={handleNavigateTab}
             onSelectChallengeForProof={handleSelectChallengeForProof}
             onNavigateToPeerReview={handleNavigateToPeerReview}
-            pendingSubmissionsCount={isAdmin ? pendingReviewsCount : pendingPeerReviewsCount}
+            pendingSubmissionsCount={pendingPeerReviewsCount}
           />
         )}
 
-        {currentTab === 'challenge' && (
+        <div className={currentTab === 'challenge' ? 'block' : 'hidden'}>
           <ChallengePage
             challenges={challenges}
+            isActive={currentTab === 'challenge'}
             onNavigateToProof={() => setCurrentTab('proof')}
             onSelectChallengeForProof={handleSelectChallengeForProof}
             onNavigateToTopAdmin={isTopAdmin ? () => setCurrentTab('top-admin') : undefined}
@@ -335,9 +428,9 @@ const MainContent: React.FC = () => {
               fetchPublicData();
             }}
           />
-        )}
+        </div>
 
-        {currentTab === 'proof' && (
+        <div className={currentTab === 'proof' ? 'block' : 'hidden'}>
           <ProofPage
             userSubmissions={userSubmissions}
             challenges={challenges}
@@ -346,7 +439,7 @@ const MainContent: React.FC = () => {
             onSubmissionSuccess={handleProofSubmitted}
             onNavigateToAuth={() => handleOpenAuth('login')}
           />
-        )}
+        </div>
 
         {currentTab === 'win' && (
           <WinPage
@@ -363,27 +456,35 @@ const MainContent: React.FC = () => {
           />
         )}
 
-        {currentTab === 'connect' && (
+        <div className={currentTab === 'connect' ? 'block' : 'hidden'}>
           <ConnectPage
             posts={communityPosts}
-            onPostCreated={fetchPublicData}
+            onPostCreated={() => {
+              invalidateFirestoreCache('communityPosts');
+              fetchPublicData();
+            }}
             onNavigateToAuth={() => handleOpenAuth('login')}
           />
-        )}
+        </div>
 
-        {currentTab === 'profile' && (
+        <div className={currentTab === 'profile' ? 'block' : 'hidden'}>
           <ProfilePage
             onNavigateToProof={() => setCurrentTab('proof')}
             onNavigateToTopAdmin={isTopAdmin ? () => setCurrentTab('top-admin') : undefined}
             onNavigateToAuth={() => handleOpenAuth('login')}
           />
-        )}
+        </div>
 
         {currentTab === 'admin-reviews' && (
           <AdminReviewPage
             challenges={challenges}
+            pendingPeerReviewsCount={pendingPeerReviewsCount}
+            onNavigateToPeerReview={handleNavigateToPeerReview}
             onReviewCompleted={handleAdminReviewDone}
-            onChallengesUpdated={fetchPublicData}
+            onChallengesUpdated={() => {
+              invalidateFirestoreCache('challenges');
+              fetchPublicData();
+            }}
           />
         )}
 
@@ -391,13 +492,19 @@ const MainContent: React.FC = () => {
           <TopAdminPanel
             challenges={challenges}
             prizes={prizes}
+            pendingPeerReviewsCount={pendingPeerReviewsCount}
+            onNavigateToPeerReview={handleNavigateToPeerReview}
             onRefreshData={() => {
+              invalidateFirestoreCache();
               fetchPublicData();
               fetchUserData();
             }}
           />
         )}
       </main>
+
+      {/* Global Background Upload & Publish Progress Indicator */}
+      <BackgroundTaskToaster onNavigateTab={handleNavigateTab} />
 
       {/* Footer */}
       <Footer orgProfile={orgProfile} />
@@ -462,7 +569,9 @@ export function App() {
 
   return (
     <AuthProvider>
-      <MainContent />
+      <BackgroundTasksProvider>
+        <MainContent />
+      </BackgroundTasksProvider>
     </AuthProvider>
   );
 }
