@@ -4,6 +4,7 @@ import { useAuth } from '../services/auth/AuthContext';
 import { EmptyState } from '../components/EmptyState';
 import { UserProfileModal } from '../components/UserProfileModal';
 import { MembershipBadgeIcon } from '../components/MembershipBadgeIcon';
+import { UserAvatar } from '../components/UserAvatar';
 import { TrendingUp, Sparkles } from 'lucide-react';
 
 interface RankPageProps {
@@ -22,7 +23,7 @@ export const RankPage: React.FC<RankPageProps> = ({ leaderboard = [], onNavigate
       user: {
         id: entry.userId,
         fullName: entry.userName,
-        profileImageUrl: entry.profileImageUrl,
+        profileImageUrl: entry.profileImageUrl || (entry as any).avatarUrl,
         bio: entry.bio,
         membershipCategory: entry.membershipCategory,
         verifiedPoints: entry.verifiedPoints,
@@ -99,17 +100,14 @@ export const RankPage: React.FC<RankPageProps> = ({ leaderboard = [], onNavigate
                       className="relative flex-shrink-0 cursor-pointer group focus:outline-none"
                       title={`View ${entry.userName}'s profile`}
                     >
-                      {entry.profileImageUrl ? (
-                        <img
-                          src={entry.profileImageUrl}
-                          alt={entry.userName}
-                          className="w-10 h-10 rounded-xl object-cover border border-[#eadfce] group-hover:border-[#e2a72e] transition-colors"
-                        />
-                      ) : (
-                        <div className="w-10 h-10 rounded-xl bg-[#f4df9e]/70 border border-[#e8ce82] flex items-center justify-center text-xs font-bold text-[#8b6508] font-serif-heading group-hover:border-[#e2a72e] transition-colors">
-                          {entry.userName ? entry.userName.charAt(0).toUpperCase() : 'M'}
-                        </div>
-                      )}
+                      <UserAvatar
+                        src={entry.profileImageUrl || (entry as any).avatarUrl}
+                        alt={entry.userName || 'Movement Member'}
+                        fallbackText={entry.userName}
+                        defaultInitial="M"
+                        imgClassName="w-10 h-10 rounded-xl object-cover border border-[#eadfce] group-hover:border-[#e2a72e] transition-colors"
+                        fallbackClassName="w-10 h-10 rounded-xl bg-[#f4df9e]/70 border border-[#e8ce82] flex items-center justify-center text-xs font-bold text-[#8b6508] font-serif-heading group-hover:border-[#e2a72e] transition-colors"
+                      />
                     </button>
 
                     {/* Member Name and Stats (Tappable) */}

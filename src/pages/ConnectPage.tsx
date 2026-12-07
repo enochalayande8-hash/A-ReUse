@@ -15,6 +15,7 @@ import { EmptyState } from '../components/EmptyState';
 import { ImageModal } from '../components/ImageModal';
 import { UserProfileModal } from '../components/UserProfileModal';
 import { MembershipBadgeIcon } from '../components/MembershipBadgeIcon';
+import { UserAvatar } from '../components/UserAvatar';
 import {
   MessageSquare,
   Send,
@@ -195,7 +196,10 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
 
     setError(null);
 
-    if (!file.type.startsWith('video/')) {
+    const isVideoFile =
+      file.type.startsWith('video/') ||
+      /\.(mp4|webm|mov|m4v|3gp|ogg|mkv)$/i.test(file.name);
+    if (!isVideoFile) {
       setError('Please select a valid video file (MP4, WebM, or MOV).');
       return;
     }
@@ -669,7 +673,7 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
 
                   <input
                     type="file"
-                    accept="video/mp4,video/webm,video/quicktime,video/ogg,video/x-m4v"
+                    accept="video/mp4,video/webm,video/quicktime,video/ogg,video/x-m4v,video/*"
                     onChange={handleVideoSelect}
                     className="block w-full text-xs text-[#78675e] file:mr-3 file:py-1.5 file:px-3 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-[#46705b] file:text-[#fffdf8] hover:file:bg-[#365646] file:cursor-pointer"
                   />
@@ -810,17 +814,14 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
                     title={`View ${post.userName}'s profile, badges, and stats`}
                   >
                     {/* User Avatar with Image Support */}
-                    {post.userProfileImageUrl || post.userAvatarUrl ? (
-                      <img
-                        src={post.userProfileImageUrl || post.userAvatarUrl}
-                        alt={post.userName}
-                        className="w-9 h-9 rounded-full object-cover border border-[#eadfce] group-hover:border-[#e2a72e] transition-colors"
-                      />
-                    ) : (
-                      <div className="w-9 h-9 rounded-full bg-[#f4df9e]/70 border border-[#e8ce82] flex items-center justify-center text-xs font-bold text-[#8b6508] font-serif-heading group-hover:border-[#e2a72e] transition-colors">
-                        {(post.userName || 'M').charAt(0).toUpperCase()}
-                      </div>
-                    )}
+                    <UserAvatar
+                      src={post.userProfileImageUrl || post.userAvatarUrl}
+                      alt={post.userName || 'Movement Member'}
+                      fallbackText={post.userName}
+                      defaultInitial="M"
+                      imgClassName="w-9 h-9 rounded-full object-cover border border-[#eadfce] group-hover:border-[#e2a72e] transition-colors"
+                      fallbackClassName="w-9 h-9 rounded-full bg-[#f4df9e]/70 border border-[#e8ce82] flex items-center justify-center text-xs font-bold text-[#8b6508] font-serif-heading group-hover:border-[#e2a72e] transition-colors"
+                    />
 
                     <div>
                       <div className="flex items-center gap-1.5 flex-wrap">
@@ -1164,17 +1165,14 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
                       >
                         <div className="flex items-center gap-3 min-w-0">
                           {/* Member Avatar */}
-                          {member.profileImageUrl || member.avatarUrl ? (
-                            <img
-                              src={member.profileImageUrl || member.avatarUrl}
-                              alt={member.fullName || 'Member'}
-                              className="w-11 h-11 rounded-full object-cover border-2 border-[#e2a72e]/50 shrink-0 group-hover:scale-105 transition-transform"
-                            />
-                          ) : (
-                            <div className="w-11 h-11 rounded-full bg-[#40281d] text-[#e2a72e] font-bold text-sm flex items-center justify-center border-2 border-[#e2a72e]/30 shrink-0 group-hover:scale-105 transition-transform">
-                              {(member.fullName || 'M').charAt(0).toUpperCase()}
-                            </div>
-                          )}
+                          <UserAvatar
+                            src={member.profileImageUrl || member.avatarUrl || (member as any).photoURL}
+                            alt={member.fullName || 'Member'}
+                            fallbackText={member.fullName}
+                            defaultInitial="M"
+                            imgClassName="w-11 h-11 rounded-full object-cover border-2 border-[#e2a72e]/50 shrink-0 group-hover:scale-105 transition-transform"
+                            fallbackClassName="w-11 h-11 rounded-full bg-[#40281d] text-[#e2a72e] font-bold text-sm flex items-center justify-center border-2 border-[#e2a72e]/30 shrink-0 group-hover:scale-105 transition-transform"
+                          />
 
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center gap-1.5">

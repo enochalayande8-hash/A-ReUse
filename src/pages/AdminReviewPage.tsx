@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Challenge, MembershipCategory, ProofSubmission } from '../types';
 import { useAuth } from '../services/auth/AuthContext';
+import { auth } from '../services/firebase/firebaseConfig';
 import { api } from '../services/api';
 import {
   fetchAdminSubmissionsFromFirestore,
@@ -140,23 +141,37 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
         // Backend unavailable or running standalone client
       }
 
+      const challengeMap = new Map<string, Challenge>();
+      (challengesList.length > 0 ? challengesList : propChallenges).forEach((c) => {
+        if (c?.id) challengeMap.set(c.id, c);
+      });
+
+      const isActivePeerChallengeSub = (s: ProofSubmission): boolean => {
+        const isChallengeSub = s.submissionCategory === 'CHALLENGE' || Boolean(s.challengeId);
+        if (!isChallengeSub) return false;
+        const parentCh = s.challengeId ? challengeMap.get(s.challengeId) : undefined;
+        return parentCh ? parentCh.peerReviewEnabled === true : s.peerReviewEnabled === true;
+      };
+
       const combined = Array.from(mergedMap.values()).sort(
         (a, b) => new Date(b.submittedAt || 0).getTime() - new Date(a.submittedAt || 0).getTime()
       );
 
       const peerAwaiting = combined.filter(
         (s) =>
-          s.peerReviewEnabled &&
+          isActivePeerChallengeSub(s) &&
           (s.peerReviewCompletedCount || 0) < 5 &&
           s.peerReviewStatus !== 'OVERRIDDEN'
       );
-      const peerHeld = combined.filter((s) => s.pointsEntitlementStatus === 'PENDING_OBLIGATION');
+      const peerHeld = combined.filter(
+        (s) => isActivePeerChallengeSub(s) && s.pointsEntitlementStatus === 'PENDING_OBLIGATION'
+      );
       setPeerPendingSubmissionsCount(peerAwaiting.length);
       setPeerHeldObligationCount(peerHeld.length);
 
       const finalFiltered =
         filter === 'PEER_REVIEW'
-          ? combined.filter((s) => Boolean(s.peerReviewEnabled))
+          ? combined.filter((s) => isActivePeerChallengeSub(s))
           : filterArg
           ? combined.filter((s) => s.status === filterArg)
           : combined;
@@ -200,15 +215,46 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
     return defaultPersonalPoints || 10;
   };
 
+  const isOwnSubmission = (sub: ProofSubmission): boolean => {
+    const actorIds = new Set(
+      [user?.id, user?.firebaseUid, auth?.currentUser?.uid].filter(
+        (v): v is string => Boolean(v && v.trim())
+      )
+    );
+    const actorEmail = (user?.email || auth?.currentUser?.email || '').toLowerCase().trim();
+    const subEmail = (sub.userEmail || '').toLowerCase().trim();
+    return (
+      actorIds.has(sub.userId) ||
+      Boolean(actorEmail && subEmail && actorEmail === subEmail)
+    );
+  };
+
+  const isChallengePeerReviewActive = (sub: ProofSubmission): boolean => {
+    const isChallengeSub = sub.submissionCategory === 'CHALLENGE' || Boolean(sub.challengeId);
+    if (!isChallengeSub) return false;
+    const parentCh = sub.challengeId
+      ? challengesList.find((c) => c.id === sub.challengeId)
+      : undefined;
+    return parentCh ? parentCh.peerReviewEnabled === true : sub.peerReviewEnabled === true;
+  };
+
   const handleOpenReview = (
     sub: ProofSubmission,
     action: 'APPROVED' | 'REJECTED',
     overrideMode = false
   ) => {
+    if (isOwnSubmission(sub)) {
+      setFeedback({
+        type: 'error',
+        text: 'Admins and Top Admins cannot review their own submissions. Another Admin or peer must review it.',
+      });
+      return;
+    }
+    const peerChallengeActive = isChallengePeerReviewActive(sub);
     setSelectedSubmission(sub);
     setImageLoadError(false);
     setReviewStatus(action);
-    setIsOverrideMode(overrideMode || Boolean(sub.peerReviewEnabled));
+    setIsOverrideMode(overrideMode || peerChallengeActive);
     setReviewNote(
       overrideMode
         ? action === 'APPROVED'
@@ -231,6 +277,13 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
       });
       return;
     }
+    if (isOwnSubmission(selectedSubmission)) {
+      setFeedback({
+        type: 'error',
+        text: 'Admins and Top Admins cannot review or override their own submissions.',
+      });
+      return;
+    }
 
     if (reviewStatus === 'REJECTED' && !reviewNote.trim()) {
       setFeedback({ type: 'error', text: 'Please provide a review note explaining the rejection reason.' });
@@ -243,7 +296,8 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
     try {
       let reviewResultMsg = 'Review recorded successfully!';
       const fixedPts = getFixedSubmissionPoints(selectedSubmission);
-      const useOverrideEndpoint = isOverrideMode || Boolean(selectedSubmission.peerReviewEnabled);
+      const useOverrideEndpoint =
+        isOverrideMode || isChallengePeerReviewActive(selectedSubmission);
 
       try {
         if (useOverrideEndpoint) {
@@ -350,9 +404,22 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
         status: new Date(startIso).getTime() > Date.now() ? 'UPCOMING' : 'ACTIVE',
       };
 
+      let createdChallenge: Challenge | null = null;
       try {
-        await api.createChallenge(payload);
+        const res = await api.createChallenge(payload);
+        if (res && res.challenge) {
+          createdChallenge = res.challenge;
+        }
       } catch {
+        // Fallback directly to Firestore
+      }
+
+      if (createdChallenge) {
+        await saveChallengeToFirestore({
+          ...createdChallenge,
+          peerReviewEnabled: false,
+        });
+      } else {
         const newChallenge: Challenge = {
           id: 'ch_' + Date.now(),
           title: payload.title || '',
@@ -405,9 +472,18 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
     setRenewingChallengeId(challenge.id);
     setFeedback(null);
     try {
+      let renewed: Challenge | null = null;
       try {
-        await api.renewChallenge(challenge.id);
+        const res = await api.renewChallenge(challenge.id);
+        if (res && res.challenge) {
+          renewed = res.challenge;
+        }
       } catch {
+        // Fallback directly to Firestore
+      }
+      if (renewed) {
+        await saveChallengeToFirestore(renewed);
+      } else {
         await renewChallengeInFirestore(challenge.id, user);
       }
       setFeedback({
@@ -503,8 +579,11 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
         </div>
       )}
 
-      {/* Peer Review Reminder Card on Admin Dashboard */}
-      {(peerPendingSubmissionsCount > 0 || peerHeldObligationCount > 0 || pendingPeerReviewsCount > 0) && (
+      {/* Peer Review Reminder Card on Admin Dashboard (Strictly only when a challenge is in Peer Review mode) */}
+      {challengesList.some((c) => c.peerReviewEnabled === true) &&
+        (peerPendingSubmissionsCount > 0 ||
+          peerHeldObligationCount > 0 ||
+          pendingPeerReviewsCount > 0) && (
         <div className="p-4 rounded-2xl bg-[#FDFBF7] border border-[#D4AF37]/60 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start sm:items-center gap-3 min-w-0">
             <div className="w-10 h-10 rounded-xl bg-[#D4AF37]/20 text-[#8b6508] flex items-center justify-center shrink-0">
@@ -915,7 +994,7 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
                             Personal • {fixedPts} pts
                           </span>
                         )}
-                        {sub.peerReviewEnabled && (
+                        {isChallengePeerReviewActive(sub) ? (
                           <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-50 text-sky-800 border border-sky-200">
                             <Scale className="w-2.5 h-2.5" />
                             <span>
@@ -923,7 +1002,12 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
                               {sub.peerReviewStatus === 'OVERRIDDEN' ? ' • Overridden' : ''})
                             </span>
                           </span>
-                        )}
+                        ) : !isChallengeSub && (sub.peerReviewCompletedCount || 0) > 0 ? (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-50 text-sky-800 border border-sky-200">
+                            <Scale className="w-2.5 h-2.5" />
+                            <span>Peer Reviewed ({sub.peerReviewCompletedCount || 0}/1)</span>
+                          </span>
+                        ) : null}
                         {sub.status === 'REJECTED' && (sub.deductedPoints || 0) > 0 && (
                           <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200">
                             <RotateCcw className="w-2.5 h-2.5" />
@@ -974,7 +1058,11 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
 
                     {/* Action Buttons */}
                     <div className="flex items-center gap-2 flex-shrink-0 flex-wrap">
-                      {sub.peerReviewEnabled ? (
+                      {isOwnSubmission(sub) ? (
+                        <span className="px-3 py-1.5 rounded-xl bg-stone-100 border border-stone-200 text-[11px] font-bold text-[#795548]">
+                          Your Submission — Requires another Admin or Peer Review
+                        </span>
+                      ) : isChallengePeerReviewActive(sub) ? (
                         <button
                           onClick={() =>
                             handleOpenReview(

@@ -61,6 +61,7 @@ export interface PeerReviewVote {
   challengeId: string;
   reviewerId: string;
   reviewerName?: string;
+  reviewerProfileImageUrl?: string;
   decision: PeerReviewDecision;
   comment?: string;
   createdAt: string;
@@ -109,6 +110,7 @@ export interface ProofSubmission {
   userId: string;
   userName: string;
   userEmail: string;
+  userProfileImageUrl?: string;
   actionType: ActionType;
   submissionCategory?: SubmissionCategory;
   challengeId?: string;

@@ -13,6 +13,7 @@ import {
   createNotificationInFirestore,
   createSubmissionInFirestore,
   fetchAdminsFromFirestore,
+  invalidateFirestoreCache,
 } from '../firebase/firestoreService';
 import { INELIGIBLE_CHALLENGE_MESSAGE } from '../../utils/challengeUtils';
 import {
@@ -254,12 +255,18 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
               imageUrl: attachedImageUrl,
               videoUrl: attachedVideoUrl,
               mediaType,
+              ...(userAvatar ? { userProfileImageUrl: userAvatar } : {}),
               userMembershipCategory: user.membershipCategory,
             });
             if (res && res.post) {
+              const resolvedPostAvatar =
+                res.post.userProfileImageUrl || res.post.userAvatarUrl || userAvatar;
               createdPost = {
                 ...res.post,
                 userId: activeUserId,
+                ...(resolvedPostAvatar
+                  ? { userProfileImageUrl: resolvedPostAvatar, userAvatarUrl: resolvedPostAvatar }
+                  : {}),
                 ...(uploadedCloudinaryPublicId ? { cloudinaryPublicId: uploadedCloudinaryPublicId } : {}),
               } as CommunityPost;
               await addCommunityPostToFirestore(createdPost).catch(() => {});
@@ -416,7 +423,7 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
 
           let submissionRecord: ProofSubmission | null = null;
           let successDetail =
-            isChallengeSubmission && challenge?.peerReviewEnabled
+            isChallengeSubmission && challenge?.peerReviewEnabled === true
               ? 'Submitted! Entered Peer Review.'
               : 'Proof submitted for review!';
 
@@ -458,6 +465,9 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
               userId: activeUserId,
               userName: user.fullName || user.email.split('@')[0],
               userEmail: user.email,
+              ...(user.profileImageUrl || user.avatarUrl
+                ? { userProfileImageUrl: user.profileImageUrl || user.avatarUrl }
+                : {}),
               actionType: actionType as any,
               submissionCategory: isChallengeSubmission ? 'CHALLENGE' : 'PERSONAL',
               ...(isChallengeSubmission && challenge
@@ -465,8 +475,8 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
                     challengeId: challenge.id,
                     challengeTitle: challenge.title,
                     originalChallengePoints: challenge.pointsReward,
-                    peerReviewEnabled: Boolean(challenge.peerReviewEnabled),
-                    peerReviewStatus: challenge.peerReviewEnabled
+                    peerReviewEnabled: challenge.peerReviewEnabled === true,
+                    peerReviewStatus: challenge.peerReviewEnabled === true
                       ? 'PENDING_REVIEWS'
                       : 'NOT_APPLICABLE',
                     peerReviewVotes: [],
@@ -475,8 +485,12 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
                     peerReviewRejectionCount: 0,
                   }
                 : {
-                    peerReviewEnabled: false,
-                    peerReviewStatus: 'NOT_APPLICABLE',
+                    peerReviewEnabled: true,
+                    peerReviewStatus: 'PENDING_REVIEWS',
+                    peerReviewVotes: [],
+                    peerReviewCompletedCount: 0,
+                    peerReviewApprovalCount: 0,
+                    peerReviewRejectionCount: 0,
                   }),
               description: description.trim(),
               evidenceUrl: finalEvidenceUrl,
@@ -496,26 +510,31 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
               currentPointsEntitlement: 0,
             };
 
+            const isPeerReviewChallenge =
+              isChallengeSubmission && newSubmission.peerReviewEnabled === true;
+
             await createSubmissionInFirestore(newSubmission);
             await createNotificationInFirestore({
               id: `notif_${newSubmission.userId}_sub_${newSubmission.id}`,
               userId: newSubmission.userId,
-              title: newSubmission.peerReviewEnabled
+              title: isPeerReviewChallenge
                 ? 'Challenge Proof Entered Peer Review ⚖️'
                 : 'Proof Submitted for Review 📸',
-              message: newSubmission.peerReviewEnabled
+              message: isPeerReviewChallenge
                 ? `Your submission for "${newSubmission.challengeTitle || 'challenge'}" is live! Remember to review at least 5 peers' submissions to unlock your points.`
+                : newSubmission.submissionCategory === 'PERSONAL'
+                ? `Your ${newSubmission.actionType.replace(/_/g, ' ').toLowerCase()} evidence is queued for peer or administrator review.`
                 : `Your ${newSubmission.actionType.replace(/_/g, ' ').toLowerCase()} evidence is queued for administrator review.`,
-              type: newSubmission.peerReviewEnabled ? 'PEER_REVIEW_OBLIGATION' : 'ACTION_SUBMITTED',
+              type: isPeerReviewChallenge ? 'PEER_REVIEW_OBLIGATION' : 'ACTION_SUBMITTED',
               read: false,
               createdAt: new Date().toISOString(),
-              linkTab: newSubmission.peerReviewEnabled ? 'challenges' : 'proof',
-              actionLabel: newSubmission.peerReviewEnabled ? 'Review Peers' : 'View Submissions',
+              linkTab: isPeerReviewChallenge ? 'challenges' : 'proof',
+              actionLabel: isPeerReviewChallenge ? 'Review Peers' : 'View Submissions',
               eventKey: `sub_self_${newSubmission.id}`,
               metadata: { submissionId: newSubmission.id },
             });
 
-            if (!newSubmission.peerReviewEnabled) {
+            if (!isPeerReviewChallenge) {
               const activeAdmins = await fetchAdminsFromFirestore().catch(() => []);
               const notifiedIds = new Set<string>();
               for (const adm of activeAdmins) {
@@ -608,6 +627,9 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
               detail: 'Saving profile picture...',
             });
             await input.updateProfile(input.user.fullName, finalPhotoUrl, input.user.bio);
+            invalidateFirestoreCache('registeredUsers');
+            invalidateFirestoreCache('leaderboard');
+            invalidateFirestoreCache('communityPosts');
             input.onSuccessMessage?.('Profile picture updated successfully!');
           }
 

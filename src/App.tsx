@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { AuthProvider, useAuth } from './services/auth/AuthContext';
 import {
   BackgroundTasksProvider,
@@ -22,6 +22,7 @@ import { ChromeAuthReceiver } from './components/ChromeAuthReceiver';
 import { NotificationCenter } from './components/NotificationCenter';
 import { MembershipAndTermsModal } from './components/MembershipAndTermsModal';
 import { CURRENT_TERMS_VERSION } from './utils/communityPolicy';
+import { isChallengeActive } from './utils/challengeUtils';
 import {
   setServerPushStatus,
   subscribeForegroundPushMessages,
@@ -45,6 +46,7 @@ import {
   LeaderboardEntry,
   CommunityPost,
   ProofSubmission,
+  PeerReviewQueueItem,
   OrganizationProfile,
   DEFAULT_ORGANIZATION_PROFILE,
 } from './types';
@@ -69,7 +71,7 @@ const MainContent: React.FC = () => {
   const [communityPosts, setCommunityPosts] = useState<CommunityPost[]>([]);
   const [userSubmissions, setUserSubmissions] = useState<ProofSubmission[]>([]);
   const [pendingReviewsCount, setPendingReviewsCount] = useState<number>(0);
-  const [pendingPeerReviewsCount, setPendingPeerReviewsCount] = useState<number>(0);
+  const [peerQueueItems, setPeerQueueItems] = useState<PeerReviewQueueItem[]>([]);
   const [focusPeerReview, setFocusPeerReview] = useState<boolean>(false);
   const [orgProfile, setOrgProfile] = useState<OrganizationProfile>(DEFAULT_ORGANIZATION_PROFILE);
   const [preselectedChallengeId, setPreselectedChallengeId] = useState<string | null>(null);
@@ -168,7 +170,24 @@ const MainContent: React.FC = () => {
 
       const postMap = new Map<string, CommunityPost>();
       (postRes.posts || []).forEach((p) => p?.id && postMap.set(p.id, p));
-      (fsPosts || []).forEach((p) => p?.id && postMap.set(p.id, p));
+      (fsPosts || []).forEach((p) => {
+        if (!p?.id) return;
+        const prev = postMap.get(p.id);
+        if (!prev) {
+          postMap.set(p.id, p);
+        } else {
+          const resolvedAvatar =
+            p.userProfileImageUrl || p.userAvatarUrl || prev.userProfileImageUrl || prev.userAvatarUrl;
+          postMap.set(p.id, {
+            ...prev,
+            ...p,
+            ...(resolvedAvatar
+              ? { userProfileImageUrl: resolvedAvatar, userAvatarUrl: resolvedAvatar }
+              : {}),
+            userMembershipCategory: p.userMembershipCategory || prev.userMembershipCategory,
+          });
+        }
+      });
       const safePosts = Array.from(postMap.values()).sort((a, b) => {
         if (a.isPinned && !b.isPinned) return -1;
         if (!a.isPinned && b.isPinned) return 1;
@@ -180,8 +199,23 @@ const MainContent: React.FC = () => {
       (fsRank || []).forEach((r) => {
         if (!r?.userId) return;
         const prev = rankMap.get(r.userId);
-        if (!prev || (r.verifiedPoints || 0) >= (prev.verifiedPoints || 0)) {
+        if (!prev) {
           rankMap.set(r.userId, r);
+        } else {
+          const useR = (r.verifiedPoints || 0) >= (prev.verifiedPoints || 0);
+          const primary = useR ? r : prev;
+          const secondary = useR ? prev : r;
+          rankMap.set(r.userId, {
+            ...secondary,
+            ...primary,
+            profileImageUrl:
+              primary.profileImageUrl ||
+              (primary as any).avatarUrl ||
+              secondary.profileImageUrl ||
+              (secondary as any).avatarUrl,
+            bio: primary.bio || secondary.bio,
+            membershipCategory: primary.membershipCategory || secondary.membershipCategory,
+          });
         }
       });
       const safeRank = Array.from(rankMap.values())
@@ -207,7 +241,7 @@ const MainContent: React.FC = () => {
     if (!isAuthenticated) {
       setUserSubmissions([]);
       setPendingReviewsCount(0);
-      setPendingPeerReviewsCount(0);
+      setPeerQueueItems([]);
       return;
     }
 
@@ -235,18 +269,18 @@ const MainContent: React.FC = () => {
       if (user?.id) {
         const [apiPeer, fsPeer] = await Promise.all([
           api.getPeerReviewQueue().catch(() => null),
-          fetchPeerReviewQueueFromFirestore(user.id).catch(() => null),
+          fetchPeerReviewQueueFromFirestore(user.id, undefined, user.email).catch(() => null),
         ]);
-        const uniqueSubIds = new Set<string>();
+        const peerMap = new Map<string, PeerReviewQueueItem>();
         apiPeer?.assignments?.forEach((a) => {
-          if (a?.submission?.id) uniqueSubIds.add(a.submission.id);
+          if (a?.submission?.id) peerMap.set(a.submission.id, a);
         });
         fsPeer?.assignments?.forEach((a) => {
-          if (a?.submission?.id) uniqueSubIds.add(a.submission.id);
+          if (a?.submission?.id) peerMap.set(a.submission.id, a);
         });
-        setPendingPeerReviewsCount(uniqueSubIds.size);
+        setPeerQueueItems(Array.from(peerMap.values()));
       } else {
-        setPendingPeerReviewsCount(0);
+        setPeerQueueItems([]);
       }
 
       if (isAdmin) {
@@ -380,6 +414,44 @@ const MainContent: React.FC = () => {
         user.termsVersion !== CURRENT_TERMS_VERSION)
   );
 
+  const hasActivePeerReviewChallenge = useMemo(
+    () => challenges.some((c) => isChallengeActive(c) && c.peerReviewEnabled === true),
+    [challenges]
+  );
+
+  const { pendingPeerReviewsCount, pendingPeerChallengeReviewsCount } = useMemo(() => {
+    const challengeById = new Map<string, Challenge>();
+    challenges.forEach((c) => c?.id && challengeById.set(c.id, c));
+
+    let totalEligible = 0;
+    let challengePeerOnly = 0;
+
+    for (const item of peerQueueItems) {
+      const sub = item?.submission;
+      if (!sub?.id) continue;
+      const isPersonal =
+        sub.submissionCategory === 'PERSONAL' ||
+        (!sub.challengeId && sub.submissionCategory !== 'CHALLENGE');
+      if (isPersonal) {
+        if (sub.status === 'PENDING') {
+          totalEligible += 1;
+        }
+        continue;
+      }
+      const ch = sub.challengeId ? challengeById.get(sub.challengeId) : undefined;
+      const isPeerChallenge = ch ? ch.peerReviewEnabled === true : sub.peerReviewEnabled === true;
+      if (isPeerChallenge) {
+        totalEligible += 1;
+        challengePeerOnly += 1;
+      }
+    }
+
+    return {
+      pendingPeerReviewsCount: totalEligible,
+      pendingPeerChallengeReviewsCount: challengePeerOnly,
+    };
+  }, [peerQueueItems, challenges]);
+
   return (
     <div className="min-h-screen flex flex-col bg-[#fbf7ed] text-[#40281d] selection:bg-[#e2a72e]/30 selection:text-[#40281d] w-full max-w-full overflow-x-hidden">
       {/* Top Navigation */}
@@ -410,7 +482,8 @@ const MainContent: React.FC = () => {
             onNavigate={handleNavigateTab}
             onSelectChallengeForProof={handleSelectChallengeForProof}
             onNavigateToPeerReview={handleNavigateToPeerReview}
-            pendingSubmissionsCount={pendingPeerReviewsCount}
+            pendingSubmissionsCount={pendingPeerChallengeReviewsCount}
+            hasActivePeerReviewChallenge={hasActivePeerReviewChallenge}
           />
         )}
 
@@ -472,13 +545,17 @@ const MainContent: React.FC = () => {
             onNavigateToProof={() => setCurrentTab('proof')}
             onNavigateToTopAdmin={isTopAdmin ? () => setCurrentTab('top-admin') : undefined}
             onNavigateToAuth={() => handleOpenAuth('login')}
+            onProfileUpdated={() => {
+              invalidateFirestoreCache();
+              fetchPublicData();
+            }}
           />
         </div>
 
         {currentTab === 'admin-reviews' && (
           <AdminReviewPage
             challenges={challenges}
-            pendingPeerReviewsCount={pendingPeerReviewsCount}
+            pendingPeerReviewsCount={pendingPeerChallengeReviewsCount}
             onNavigateToPeerReview={handleNavigateToPeerReview}
             onReviewCompleted={handleAdminReviewDone}
             onChallengesUpdated={() => {
@@ -492,7 +569,7 @@ const MainContent: React.FC = () => {
           <TopAdminPanel
             challenges={challenges}
             prizes={prizes}
-            pendingPeerReviewsCount={pendingPeerReviewsCount}
+            pendingPeerReviewsCount={pendingPeerChallengeReviewsCount}
             onNavigateToPeerReview={handleNavigateToPeerReview}
             onRefreshData={() => {
               invalidateFirestoreCache();

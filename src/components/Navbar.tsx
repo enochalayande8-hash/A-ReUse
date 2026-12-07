@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { BrandLogo } from './BrandLogo';
+import { UserAvatar } from './UserAvatar';
 import { useAuth, isDesignatedTopAdmin } from '../services/auth/AuthContext';
 import {
   Home,
@@ -219,17 +220,14 @@ export const Navbar: React.FC<NavbarProps> = ({
                           : 'border-[#eadfce] hover:border-[#e2a72e]/50 bg-white/80'
                       }`}
                     >
-                      {user.profileImageUrl || user.avatarUrl ? (
-                        <img
-                          src={user.profileImageUrl || user.avatarUrl}
-                          alt={user.fullName || 'User'}
-                          className="w-7 h-7 rounded-full object-cover border-2 border-[#e2a72e] shadow-2xs"
-                        />
-                      ) : (
-                        <div className="w-7 h-7 rounded-full bg-[#40281d] text-[#e2a72e] font-bold text-xs flex items-center justify-center border border-[#e2a72e]/30">
-                          {user.fullName ? user.fullName.charAt(0).toUpperCase() : 'U'}
-                        </div>
-                      )}
+                      <UserAvatar
+                        src={user.profileImageUrl || user.avatarUrl || (user as any).photoURL}
+                        alt={user.fullName || 'User'}
+                        fallbackText={user.fullName}
+                        defaultInitial="U"
+                        imgClassName="w-7 h-7 rounded-full object-cover border-2 border-[#e2a72e] shadow-2xs"
+                        fallbackClassName="w-7 h-7 rounded-full bg-[#40281d] text-[#e2a72e] font-bold text-xs flex items-center justify-center border border-[#e2a72e]/30"
+                      />
                       <div className="text-left text-xs leading-tight">
                         <p className="font-bold text-[#40281d] truncate max-w-[110px]">{user.fullName}</p>
                         <span className="text-[10px] font-semibold text-[#78675e] uppercase">{user.role}</span>
@@ -305,17 +303,14 @@ export const Navbar: React.FC<NavbarProps> = ({
                     className="w-8 h-8 rounded-full overflow-hidden border-2 border-[#e2a72e] cursor-pointer flex items-center justify-center shrink-0 shadow-2xs"
                     title={`Profile (${user.fullName})`}
                   >
-                    {user.profileImageUrl || user.avatarUrl ? (
-                      <img
-                        src={user.profileImageUrl || user.avatarUrl}
-                        alt={user.fullName || 'User'}
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <div className="w-full h-full bg-[#40281d] text-[#e2a72e] font-bold text-xs flex items-center justify-center">
-                        {user.fullName ? user.fullName.charAt(0).toUpperCase() : 'U'}
-                      </div>
-                    )}
+                    <UserAvatar
+                      src={user.profileImageUrl || user.avatarUrl || (user as any).photoURL}
+                      alt={user.fullName || 'User'}
+                      fallbackText={user.fullName}
+                      defaultInitial="U"
+                      imgClassName="w-full h-full object-cover"
+                      fallbackClassName="w-full h-full bg-[#40281d] text-[#e2a72e] font-bold text-xs flex items-center justify-center"
+                    />
                   </button>
                 )}
 
@@ -447,17 +442,14 @@ export const Navbar: React.FC<NavbarProps> = ({
                     onClick={() => handleNavClick('profile')}
                     className="flex-1 py-2 px-3 rounded-2xl bg-white border border-[#eadfce] text-xs font-bold text-[#40281d] flex items-center gap-2.5 overflow-hidden"
                   >
-                    {user.profileImageUrl || user.avatarUrl ? (
-                      <img
-                        src={user.profileImageUrl || user.avatarUrl}
-                        alt={user.fullName || 'User'}
-                        className="w-6 h-6 rounded-full object-cover border border-[#e2a72e]/50 shrink-0"
-                      />
-                    ) : (
-                      <div className="w-6 h-6 rounded-full bg-[#40281d] text-[#e2a72e] text-[10px] font-bold flex items-center justify-center shrink-0">
-                        {user.fullName ? user.fullName.charAt(0).toUpperCase() : 'U'}
-                      </div>
-                    )}
+                    <UserAvatar
+                      src={user.profileImageUrl || user.avatarUrl || (user as any).photoURL}
+                      alt={user.fullName || 'User'}
+                      fallbackText={user.fullName}
+                      defaultInitial="U"
+                      imgClassName="w-6 h-6 rounded-full object-cover border border-[#e2a72e]/50 shrink-0"
+                      fallbackClassName="w-6 h-6 rounded-full bg-[#40281d] text-[#e2a72e] text-[10px] font-bold flex items-center justify-center shrink-0"
+                    />
                     <span className="truncate">Profile ({user.fullName})</span>
                   </button>
                   <button

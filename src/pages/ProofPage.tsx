@@ -113,7 +113,10 @@ export const ProofPage: React.FC<ProofPageProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (!file.type.startsWith('image/')) {
+    const isImageFile =
+      file.type.startsWith('image/') ||
+      /\.(jpe?g|png|webp|gif|heic|heif)$/i.test(file.name);
+    if (!isImageFile) {
       setError('Please select an image file (JPEG, PNG, WebP).');
       return;
     }
@@ -139,7 +142,10 @@ export const ProofPage: React.FC<ProofPageProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (!file.type.startsWith('video/')) {
+    const isVideoFile =
+      file.type.startsWith('video/') ||
+      /\.(mp4|webm|mov|m4v|3gp|ogg|mkv)$/i.test(file.name);
+    if (!isVideoFile) {
       setError('Please select a video file (MP4, WebM, MOV).');
       return;
     }
@@ -426,7 +432,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                       >
                         {activeChallenges.map((c) => (
                           <option key={c.id} value={c.id}>
-                            {c.title} (+{c.pointsReward} pts{c.peerReviewEnabled ? ' • Peer Review' : ''})
+                            {c.title} (+{c.pointsReward} pts{c.peerReviewEnabled === true ? ' • Peer Review' : ''})
                           </option>
                         ))}
                       </select>
@@ -700,8 +706,10 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                   <>
                     <UploadCloud className="w-4 h-4 text-[#e2a72e]" />
                     <span>
-                      {submissionCategory === 'CHALLENGE' && selectedChallenge?.peerReviewEnabled
+                      {submissionCategory === 'CHALLENGE' && selectedChallenge?.peerReviewEnabled === true
                         ? 'Submit Challenge Proof for Peer Review'
+                        : submissionCategory === 'PERSONAL'
+                        ? `Submit ${evidenceType === 'video' ? 'Video' : 'Photo'} Proof for Peer or Admin Review`
                         : `Submit ${evidenceType === 'video' ? 'Video' : 'Photo'} Proof for Admin Review`}
                     </span>
                   </>
@@ -799,32 +807,41 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                     )}
 
                     {/* Peer review progress & entitlement notice */}
-                    {sub.peerReviewEnabled && (
-                      <div className="mt-2 p-2.5 rounded-xl bg-[#fbf7ed] border border-[#e8ce82] text-[11px] text-[#5c463b] space-y-1">
-                        <div className="flex items-center justify-between font-bold text-[#40281d]">
-                          <span className="flex items-center gap-1">
-                            <Scale className="w-3.5 h-3.5 text-[#8b6508]" />
-                            <span>Peer Review Status</span>
-                          </span>
-                          <span>
-                            {sub.peerReviewCompletedCount || 0}/5 votes
-                            {sub.calculatedPeerPoints !== undefined
-                              ? ` • Score: ${sub.calculatedPeerPoints} pts`
-                              : ''}
-                          </span>
+                    {(() => {
+                      const isChallengeSub =
+                        sub.submissionCategory === 'CHALLENGE' || Boolean(sub.challengeId);
+                      const maxVotes = isChallengeSub ? 5 : 1;
+                      const showPeerBox =
+                        (isChallengeSub && Boolean(sub.peerReviewEnabled)) ||
+                        (!isChallengeSub && (sub.peerReviewCompletedCount || 0) > 0);
+                      if (!showPeerBox) return null;
+                      return (
+                        <div className="mt-2 p-2.5 rounded-xl bg-[#fbf7ed] border border-[#e8ce82] text-[11px] text-[#5c463b] space-y-1">
+                          <div className="flex items-center justify-between font-bold text-[#40281d]">
+                            <span className="flex items-center gap-1">
+                              <Scale className="w-3.5 h-3.5 text-[#8b6508]" />
+                              <span>Peer Review Status</span>
+                            </span>
+                            <span>
+                              {sub.peerReviewCompletedCount || 0}/{maxVotes} vote{maxVotes === 1 ? '' : 's'}
+                              {sub.calculatedPeerPoints !== undefined
+                                ? ` • Score: ${sub.calculatedPeerPoints} pts`
+                                : ''}
+                            </span>
+                          </div>
+                          {isChallengeSub && sub.pointsEntitlementStatus === 'PENDING_OBLIGATION' && (
+                            <div className="text-[#8b6508] font-semibold">
+                              Points held: Complete 5 peer reviews in the Challenges tab to unlock your points.
+                            </div>
+                          )}
+                          {sub.peerReviewStatus === 'OVERRIDDEN' && (
+                            <div className="text-[#365646] font-semibold">
+                              Finalized by Administrator Override
+                            </div>
+                          )}
                         </div>
-                        {sub.pointsEntitlementStatus === 'PENDING_OBLIGATION' && (
-                          <div className="text-[#8b6508] font-semibold">
-                            Points held: Complete 5 peer reviews in the Challenges tab to unlock your points.
-                          </div>
-                        )}
-                        {sub.peerReviewStatus === 'OVERRIDDEN' && (
-                          <div className="text-[#365646] font-semibold">
-                            Finalized by Administrator Override
-                          </div>
-                        )}
-                      </div>
-                    )}
+                      );
+                    })()}
 
                     {/* Review result note & points if processed */}
                     {sub.status !== 'PENDING' && (

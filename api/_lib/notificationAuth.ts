@@ -577,8 +577,36 @@ export async function verifyPushDispatchAuthorization(
     };
   }
 
-  // 2. Non-Admin Callers: strictly disallow admin-only broadcasts and administrative decisions.
+  // 2. Non-Admin Callers: strictly disallow admin-only broadcasts and administrative decisions
+  // (with an explicit verified exception for a peer reviewer finalizing a PERSONAL submission)
   if (ADMIN_ONLY_NOTIFICATION_TYPES.has(type)) {
+    if (type === 'ACTION_REJECTED') {
+      const submissionId = extractSubmissionId({ id: notifSnap.id, ...data });
+      if (submissionId) {
+        const subSnap = await db.collection('submissions').doc(submissionId).get();
+        if (subSnap.exists) {
+          const sub = subSnap.data() as Record<string, any>;
+          const isPersonalSub =
+            sub.submissionCategory === 'PERSONAL' ||
+            (!sub.challengeId && sub.submissionCategory !== 'CHALLENGE');
+          if (
+            isPersonalSub &&
+            sub.userId === targetUserId &&
+            targetUserId !== caller.uid &&
+            Number(sub.peerReviewCompletedCount || 0) >= 1
+          ) {
+            const voteSnap = await db
+              .collection('peerReviews')
+              .doc(`${submissionId}_${caller.uid}`)
+              .get();
+            if (voteSnap.exists) {
+              return { id: notifSnap.id, userId: targetUserId, title, message, type, linkTab, eventKey, metadata };
+            }
+          }
+        }
+      }
+    }
+
     throw new HttpAuthError(
       403,
       'Forbidden. Only active administrators can dispatch this notification type.'
@@ -711,15 +739,20 @@ export async function verifyPushDispatchAuthorization(
         throw new HttpAuthError(404, 'Referenced submission was not found.');
       }
       const sub = subSnap.data() as Record<string, any>;
-      if (sub.userId !== targetUserId || !sub.peerReviewEnabled) {
+      const isPersonalSub =
+        sub.submissionCategory === 'PERSONAL' ||
+        (!sub.challengeId && sub.submissionCategory !== 'CHALLENGE');
+      const peerActive = isPersonalSub || Boolean(sub.peerReviewEnabled);
+      if (sub.userId !== targetUserId || !peerActive) {
         throw new HttpAuthError(403, 'Submission state does not authorize points notification.');
       }
+      const minRequiredVotes = isPersonalSub ? 1 : 4;
       if (targetUserId !== caller.uid) {
         const voteSnap = await db
           .collection('peerReviews')
           .doc(`${submissionId}_${caller.uid}`)
           .get();
-        if (!voteSnap.exists || Number(sub.peerReviewCompletedCount || 0) < 4) {
+        if (!voteSnap.exists || Number(sub.peerReviewCompletedCount || 0) < minRequiredVotes) {
           throw new HttpAuthError(403, 'Caller is not an eligible peer reviewer for this submission.');
         }
       } else if (Number(sub.creditedPoints || 0) <= 0 && sub.pointsEntitlementStatus !== 'CREDITED') {

@@ -216,12 +216,14 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       if (auditRes.auditLogs) setAuditLogs(auditRes.auditLogs);
       if (impactRes.settings) setImpactSettings(impactRes.settings);
 
-      // Resolve organization profile: ensure default is used if null
-      let resolvedOrg = orgRes.profile;
-      if (!resolvedOrg) {
-        resolvedOrg = await fetchOrgProfileFromFirestore().catch(() => DEFAULT_ORGANIZATION_PROFILE);
-      }
-      setOrgProfile(resolvedOrg || DEFAULT_ORGANIZATION_PROFILE);
+      // Resolve organization profile: prioritize Firestore (consistent with App.tsx) and fall back to API/defaults
+      const fsOrg = await fetchOrgProfileFromFirestore().catch(() => null);
+      const resolvedOrg = fsOrg || orgRes.profile || DEFAULT_ORGANIZATION_PROFILE;
+      setOrgProfile({
+        ...DEFAULT_ORGANIZATION_PROFILE,
+        ...resolvedOrg,
+        logoUrl: (resolvedOrg.logoUrl || '').trim() || DEFAULT_ORGANIZATION_PROFILE.logoUrl,
+      });
 
       if (payRes.settings) setPaymentSettings(payRes.settings);
 
@@ -343,7 +345,22 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
     };
 
     try {
-      await api.createChallenge(payload).catch(async () => {
+      let createdChallenge: Challenge | null = null;
+      try {
+        const apiRes = await api.createChallenge(payload);
+        if (apiRes && apiRes.challenge) {
+          createdChallenge = apiRes.challenge;
+        }
+      } catch {
+        // Express fallback: construct challenge for Firestore
+      }
+
+      if (createdChallenge) {
+        await saveChallengeToFirestore({
+          ...createdChallenge,
+          peerReviewEnabled: payload.peerReviewEnabled === true,
+        });
+      } else {
         const now = new Date();
         const newChallenge: Challenge = {
           id: 'ch_' + Date.now(),
@@ -355,7 +372,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
           pointsReward: payload.pointsReward || 15,
           eligibleCategories: selectedCategories,
           eligibilityRequirements: formatEligibleCategoriesLabel(selectedCategories),
-          peerReviewEnabled: Boolean(challengeForm.peerReviewEnabled),
+          peerReviewEnabled: payload.peerReviewEnabled === true,
           status: isFuture ? 'UPCOMING' : 'ACTIVE',
           rules: challengeForm.rules || ['Must use reusable bags during shopping'],
           requiredActions: challengeForm.requiredActions || ['Use reusable bag for shopping trip'],
@@ -378,7 +395,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
             metadata: { challengeId: newChallenge.id },
           });
         }
-      });
+      }
       showMsg(
         'success',
         `7-day challenge published${payload.peerReviewEnabled ? ' with Peer Review ENABLED' : ''}.`
@@ -405,14 +422,13 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
 
   const handleTogglePeerReview = async (challenge: Challenge) => {
     if (!isTopAdmin) return;
-    const nextVal = !challenge.peerReviewEnabled;
+    const nextVal = !(challenge.peerReviewEnabled === true);
     setTogglingPeerChallengeId(challenge.id);
     try {
       await api
         .updateChallenge(challenge.id, { peerReviewEnabled: nextVal })
-        .catch(async () => {
-          await saveChallengeToFirestore({ ...challenge, peerReviewEnabled: nextVal });
-        });
+        .catch(() => null);
+      await saveChallengeToFirestore({ ...challenge, peerReviewEnabled: nextVal });
       showMsg(
         'success',
         `Peer Review ${nextVal ? 'ENABLED' : 'DISABLED'} for "${challenge.title}".`
@@ -429,9 +445,18 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   const handleRenewChallenge = async (challenge: Challenge) => {
     setRenewingChallengeId(challenge.id);
     try {
-      await api.renewChallenge(challenge.id).catch(async () => {
+      let renewed: Challenge | null = null;
+      try {
+        const res = await api.renewChallenge(challenge.id);
+        if (res && res.challenge) renewed = res.challenge;
+      } catch {
+        // Fallback directly to Firestore
+      }
+      if (renewed) {
+        await saveChallengeToFirestore(renewed);
+      } else {
         await renewChallengeInFirestore(challenge.id, user);
-      });
+      }
       showMsg('success', `"${challenge.title}" renewed for another 7 days.`);
       onRefreshData();
       loadAllAdminData();
@@ -445,9 +470,8 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   const handleDeleteChallenge = async (id: string) => {
     if (!confirm('Are you sure you want to delete this challenge?')) return;
     try {
-      await api.deleteChallenge(id).catch(async () => {
-        await deleteChallengeFromFirestore(id);
-      });
+      await api.deleteChallenge(id).catch(() => null);
+      await deleteChallengeFromFirestore(id);
       showMsg('success', 'Challenge deleted.');
       onRefreshData();
       loadAllAdminData();
@@ -2407,14 +2431,14 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                     Or Enter Hosted Logo / Image URL:
                   </label>
                   <input
-                    type="url"
+                    type="text"
                     value={logoPreview && !logoPreview.startsWith('data:') ? logoPreview : (orgProfile.logoUrl || '')}
                     onChange={(e) => {
                       const url = e.target.value.trim();
                       setLogoPreview(url);
                       setLogoUploadError(null);
                     }}
-                    placeholder="https://example.com/logo.png"
+                    placeholder="https://example.com/logo.png or /InShot_20260917_104142121.png"
                     className="w-full px-3 py-2 rounded-xl bg-white border border-[#2C1810]/15 text-xs text-[#2C1810] focus:outline-hidden focus:ring-1 focus:ring-[#D4AF37]"
                   />
                 </div>

@@ -4,6 +4,7 @@ import { getUserFromFirestore } from '../services/firebase/firestoreService';
 import { api } from '../services/api';
 import { getUserBadges, MovementBadge } from '../utils/badgeUtils';
 import { MembershipBadgeIcon } from './MembershipBadgeIcon';
+import { UserAvatar } from './UserAvatar';
 import {
   X,
   User as UserIcon,
@@ -164,17 +165,14 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
           <div className="flex items-start sm:items-center gap-4">
             {/* Avatar / Profile Picture */}
             <div className="relative flex-shrink-0">
-              {user.profileImageUrl || user.avatarUrl ? (
-                <img
-                  src={user.profileImageUrl || user.avatarUrl}
-                  alt={user.fullName || 'User'}
-                  className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl object-cover border-2 border-[#e2a72e] shadow-xs"
-                />
-              ) : (
-                <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-[#f4df9e] text-[#40281d] font-bold text-2xl flex items-center justify-center border-2 border-[#e8ce82] shadow-xs font-serif-heading">
-                  {user.fullName ? user.fullName.charAt(0).toUpperCase() : 'M'}
-                </div>
-              )}
+              <UserAvatar
+                src={user.profileImageUrl || user.avatarUrl || (user as any).photoURL}
+                alt={user.fullName || 'User'}
+                fallbackText={user.fullName}
+                defaultInitial="M"
+                imgClassName="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl object-cover border-2 border-[#e2a72e] shadow-xs"
+                fallbackClassName="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-[#f4df9e] text-[#40281d] font-bold text-2xl flex items-center justify-center border-2 border-[#e8ce82] shadow-xs font-serif-heading"
+              />
 
               {isTopAdmin ? (
                 <div

@@ -1,7 +1,28 @@
-import React from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import movementLogoAsset from '../assets/images/InShot_20260917_104142121.png';
 
 export const HARDCODED_MOVEMENT_LOGO = movementLogoAsset;
+
+const FALLBACK_LOGO_SOURCES = [
+  movementLogoAsset,
+  '/InShot_20260917_104142121.png',
+  '/awareness-logo.png',
+  '/awareness-logo.svg',
+];
+
+function normalizeLogoSrc(rawSrc?: string | null): string | null {
+  if (!rawSrc || typeof rawSrc !== 'string') return null;
+  const trimmed = rawSrc.trim();
+  if (
+    !trimmed ||
+    trimmed === 'undefined' ||
+    trimmed === 'null' ||
+    trimmed.startsWith('blob:')
+  ) {
+    return null;
+  }
+  return trimmed;
+}
 
 interface AwarenessEmblemProps {
   className?: string;
@@ -18,19 +39,28 @@ export const AwarenessEmblem: React.FC<AwarenessEmblemProps> = ({
   className = 'w-10 h-10',
   src,
 }) => {
-  const imageSource = src || movementLogoAsset;
+  const candidateSources = useMemo(() => {
+    const cleanSrc = normalizeLogoSrc(src);
+    const list = cleanSrc ? [cleanSrc, ...FALLBACK_LOGO_SOURCES] : [...FALLBACK_LOGO_SOURCES];
+    return Array.from(new Set(list));
+  }, [src]);
+
+  const [sourceIndex, setSourceIndex] = useState(0);
+
+  useEffect(() => {
+    setSourceIndex(0);
+  }, [src]);
+
+  const currentSource = candidateSources[sourceIndex] || movementLogoAsset;
 
   return (
     <img
-      src={imageSource}
+      src={currentSource}
       alt="Awareness Global Logo"
       className={`${className} aspect-square object-contain select-none shrink-0`}
       draggable={false}
-      onError={(e) => {
-        const target = e.currentTarget;
-        if (target.src !== movementLogoAsset) {
-          target.src = movementLogoAsset;
-        }
+      onError={() => {
+        setSourceIndex((prev) => (prev + 1 < candidateSources.length ? prev + 1 : prev));
       }}
     />
   );

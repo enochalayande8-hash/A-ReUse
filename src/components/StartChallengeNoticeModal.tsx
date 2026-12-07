@@ -13,7 +13,7 @@ export const StartChallengeNoticeModal: React.FC<StartChallengeNoticeModalProps>
   onConfirm,
   onCancel,
 }) => {
-  if (!challenge) return null;
+  if (!challenge || challenge.peerReviewEnabled !== true) return null;
 
   return (
     <div

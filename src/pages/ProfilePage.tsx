@@ -4,6 +4,7 @@ import { useBackgroundTasks } from '../services/background/BackgroundTasksContex
 import { EmptyState } from '../components/EmptyState';
 import { getUserBadges, MovementBadge } from '../utils/badgeUtils';
 import { MembershipBadgeIcon } from '../components/MembershipBadgeIcon';
+import { UserAvatar } from '../components/UserAvatar';
 import {
   User as UserIcon,
   Mail,
@@ -30,12 +31,14 @@ interface ProfilePageProps {
   onNavigateToProof: () => void;
   onNavigateToTopAdmin?: () => void;
   onNavigateToAuth: () => void;
+  onProfileUpdated?: () => void;
 }
 
 export const ProfilePage: React.FC<ProfilePageProps> = ({
   onNavigateToProof,
   onNavigateToTopAdmin,
   onNavigateToAuth,
+  onProfileUpdated,
 }) => {
   const { user, isAuthenticated, isTopAdmin, isAdmin, logout, updateProfile } = useAuth();
   const { tasks: bgTasks, startProfilePhotoUpload } = useBackgroundTasks();
@@ -80,7 +83,10 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (!file.type.startsWith('image/')) {
+    const isImageFile =
+      file.type.startsWith('image/') ||
+      /\.(jpe?g|png|webp|gif|heic|heif)$/i.test(file.name);
+    if (!isImageFile) {
       setError('Please select an image file (PNG, JPG, WebP).');
       return;
     }
@@ -99,6 +105,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
       onUrlReady: (url) => setProfileImageUrl(url),
       onSuccessMessage: (m) => {
         setMsg(m);
+        onProfileUpdated?.();
         setTimeout(() => setMsg(null), 3000);
       },
       onErrorMessage: (errText) => setError(errText),
@@ -112,6 +119,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
       try {
         await updateProfile(user.fullName, '', user.bio);
         setMsg('Profile picture removed.');
+        onProfileUpdated?.();
         setTimeout(() => setMsg(null), 3000);
       } catch (err: any) {
         setError(err.message || 'Failed to remove picture.');
@@ -131,6 +139,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
       await updateProfile(fullName.trim(), profileImageUrl, bio.trim());
       setMsg('Profile updated successfully.');
       setIsEditing(false);
+      onProfileUpdated?.();
       setTimeout(() => setMsg(null), 3000);
     } catch (err: any) {
       setError(err.message || 'Failed to update profile.');
@@ -182,17 +191,14 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
           <div className="flex items-start sm:items-center gap-4">
             {/* Avatar / Profile Picture with Upload Overlay */}
             <div className="relative group flex-shrink-0">
-              {profileImageUrl ? (
-                <img
-                  src={profileImageUrl}
-                  alt={user.fullName || 'User'}
-                  className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl object-cover border-2 border-[#e2a72e] shadow-xs"
-                />
-              ) : (
-                <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-[#f4df9e] text-[#40281d] font-bold text-2xl flex items-center justify-center border-2 border-[#e8ce82] shadow-2xs font-serif-heading">
-                  {user.fullName ? user.fullName.charAt(0).toUpperCase() : 'U'}
-                </div>
-              )}
+              <UserAvatar
+                src={profileImageUrl}
+                alt={user.fullName || 'User'}
+                fallbackText={user.fullName}
+                defaultInitial="U"
+                imgClassName="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl object-cover border-2 border-[#e2a72e] shadow-xs"
+                fallbackClassName="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-[#f4df9e] text-[#40281d] font-bold text-2xl flex items-center justify-center border-2 border-[#e8ce82] shadow-2xs font-serif-heading"
+              />
 
               {/* Upload trigger button on avatar */}
               <button

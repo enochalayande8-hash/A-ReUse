@@ -20,6 +20,7 @@ import {
   showLocalDeviceNotification,
   PushDiagnostics,
 } from '../services/firebase/messagingService';
+import { UserAvatar } from './UserAvatar';
 import {
   Bell,
   X,
@@ -620,6 +621,23 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
                 }
               })();
 
+              const metaReviewers: Array<{
+                id?: string;
+                name?: string;
+                profileImageUrl?: string;
+                decision?: string;
+              }> = Array.isArray(n.metadata?.reviewers) && n.metadata.reviewers.length > 0
+                ? n.metadata.reviewers
+                : n.metadata?.reviewerName
+                ? [
+                    {
+                      id: n.metadata.reviewerId,
+                      name: n.metadata.reviewerName,
+                      profileImageUrl: n.metadata.reviewerProfileImageUrl,
+                    },
+                  ]
+                : [];
+
               return (
                 <div
                   key={n.id}
@@ -631,9 +649,31 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
                   }`}
                 >
                   <div className="flex items-start gap-3">
-                    <div className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${iconColor}`}>
-                      <Icon className="w-4 h-4" />
-                    </div>
+                    {metaReviewers.length > 0 ? (
+                      <div className="relative shrink-0 flex items-center">
+                        <div className="flex -space-x-2">
+                          {metaReviewers.slice(0, 3).map((rev, idx) => (
+                            <UserAvatar
+                              key={rev.id || `${n.id}_rev_${idx}`}
+                              src={rev.profileImageUrl}
+                              alt={rev.name || 'Reviewer'}
+                              fallbackText={rev.name || 'R'}
+                              imgClassName="w-8 h-8 rounded-full object-cover ring-2 ring-white border border-[#e2a72e]/50"
+                              fallbackClassName="w-8 h-8 rounded-full bg-[#40281d] text-[#e2a72e] text-[11px] font-bold flex items-center justify-center ring-2 ring-white"
+                            />
+                          ))}
+                        </div>
+                        <span
+                          className={`-ml-2 mt-5 w-4 h-4 rounded-full flex items-center justify-center ring-2 ring-white ${iconColor}`}
+                        >
+                          <Icon className="w-2.5 h-2.5" />
+                        </span>
+                      </div>
+                    ) : (
+                      <div className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${iconColor}`}>
+                        <Icon className="w-4 h-4" />
+                      </div>
+                    )}
 
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center justify-between gap-1">
@@ -649,6 +689,17 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
                       <p className="text-[11px] text-[#5c463b] mt-1 leading-relaxed">
                         {n.message}
                       </p>
+
+                      {metaReviewers.length > 0 && (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] font-semibold text-[#78675e]">
+                            Reviewed by{' '}
+                            <strong className="text-[#40281d]">
+                              {metaReviewers.map((r) => r.name || 'Member').join(', ')}
+                            </strong>
+                          </span>
+                        </div>
+                      )}
 
                       {n.linkTab && (
                         <div className="mt-2 flex items-center gap-1 text-[11px] font-bold text-[#46705b] hover:text-[#365646]">

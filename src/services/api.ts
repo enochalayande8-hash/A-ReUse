@@ -237,12 +237,21 @@ export const api = {
     const { resourceType, folderType = 'proof', onProgress } = options;
     onProgress?.(2);
 
+    let directErrMessage: string | null = null;
+    let directIsDefinitiveError = false;
+
+    const fallbackExt = resourceType === 'video' ? 'mp4' : 'jpg';
+    const uploadFilename =
+      fileOrBlob instanceof File && fileOrBlob.name
+        ? fileOrBlob.name
+        : `upload_${Date.now()}.${fallbackExt}`;
+
     // Path A: Direct Signed Binary Upload to Cloudinary (fastest, zero server hop)
     try {
       const sig = await api.getCloudinarySignature({ resourceType, folderType });
       if (sig?.configured && sig.signature && sig.cloudName && sig.apiKey) {
         const formData = new FormData();
-        formData.append('file', fileOrBlob);
+        formData.append('file', fileOrBlob, uploadFilename);
         formData.append('api_key', sig.apiKey);
         formData.append('timestamp', String(sig.timestamp));
         formData.append('signature', sig.signature);
@@ -279,12 +288,17 @@ export const api = {
 
         return { ...directRes, via: 'cloudinary-direct' };
       }
-    } catch (directErr) {
+    } catch (directErr: any) {
+      directErrMessage =
+        directErr instanceof Error ? directErr.message : String(directErr || '');
+      directIsDefinitiveError =
+        /not configured|authentication|unauthorized|expired|forbidden|invalid|must be|resource|size|503|401|403/i.test(
+          directErrMessage
+        );
       console.warn('[Upload] Direct Cloudinary upload fallback to server binary stream:', directErr);
     }
 
-    // Path B: Binary Stream to Express Server -> Cloudinary
-    const token = await resolveAuthToken(false);
+    // Path B: Binary Stream to Server -> Cloudinary (with automatic 401 Firebase token refresh retry)
     const endpoint =
       resourceType === 'video'
         ? '/api/upload/video-binary'
@@ -292,38 +306,104 @@ export const api = {
     const contentType =
       fileOrBlob.type || (resourceType === 'video' ? 'video/mp4' : 'image/jpeg');
 
-    const serverRes = await new Promise<{ url: string; cloudinaryPublicId?: string }>((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', endpoint);
-      if (token) {
-        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-      }
-      xhr.setRequestHeader('Content-Type', contentType);
-      xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable && ev.total > 0) {
-          const pct = Math.min(95, Math.max(5, Math.round((ev.loaded / ev.total) * 95)));
-          onProgress?.(pct);
+    const sendBinaryUpload = (authToken: string | null) =>
+      new Promise<{
+        status: number;
+        ok: boolean;
+        url?: string;
+        cloudinaryPublicId?: string;
+        errorMsg?: string;
+        nonJson?: boolean;
+      }>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', endpoint);
+        if (authToken) {
+          xhr.setRequestHeader('Authorization', `Bearer ${authToken}`);
         }
-      };
-      xhr.onload = () => {
-        try {
-          const parsed = JSON.parse(xhr.responseText || '{}');
-          const url = parsed.videoUrl || parsed.imageUrl || parsed.proofImageUrl;
-          if (xhr.status >= 200 && xhr.status < 300 && url) {
-            onProgress?.(100);
-            resolve({ url, cloudinaryPublicId: parsed.cloudinaryPublicId });
-          } else {
-            reject(new Error(parsed?.error || `Server binary upload failed (${xhr.status}).`));
+        xhr.setRequestHeader('Content-Type', contentType);
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) {
+            const pct = Math.min(95, Math.max(5, Math.round((ev.loaded / ev.total) * 95)));
+            onProgress?.(pct);
           }
-        } catch {
-          reject(new Error('Server binary upload endpoint unavailable.'));
-        }
-      };
-      xhr.onerror = () => reject(new Error('Network error during server binary upload.'));
-      xhr.send(fileOrBlob);
-    });
+        };
+        xhr.onload = () => {
+          const respContentType = (xhr.getResponseHeader('content-type') || '').toLowerCase();
+          const trimmedBody = (xhr.responseText || '').trim();
+          const looksJson =
+            respContentType.includes('application/json') ||
+            trimmedBody.startsWith('{');
+          if (!looksJson) {
+            resolve({
+              status: xhr.status,
+              ok: false,
+              nonJson: true,
+              errorMsg:
+                xhr.status === 413
+                  ? 'Uploaded file exceeds server request limit. Please try a shorter clip.'
+                  : 'Server binary upload endpoint unavailable.',
+            });
+            return;
+          }
+          try {
+            const parsed = JSON.parse(trimmedBody || '{}');
+            const url = parsed.videoUrl || parsed.imageUrl || parsed.proofImageUrl;
+            if (xhr.status >= 200 && xhr.status < 300 && url) {
+              onProgress?.(100);
+              resolve({
+                status: xhr.status,
+                ok: true,
+                url,
+                cloudinaryPublicId: parsed.cloudinaryPublicId,
+              });
+            } else {
+              resolve({
+                status: xhr.status,
+                ok: false,
+                errorMsg: parsed?.error || parsed?.message || `Server binary upload failed (${xhr.status}).`,
+              });
+            }
+          } catch {
+            resolve({
+              status: xhr.status,
+              ok: false,
+              nonJson: true,
+              errorMsg: 'Server binary upload endpoint unavailable.',
+            });
+          }
+        };
+        xhr.onerror = () => reject(new Error('Network error during server binary upload.'));
+        xhr.send(fileOrBlob);
+      });
 
-    return { ...serverRes, via: 'server-binary' };
+    let token = await resolveAuthToken(false);
+    let serverAttempt = await sendBinaryUpload(token);
+
+    if (!serverAttempt.ok && serverAttempt.status === 401 && auth?.currentUser) {
+      const refreshedToken = await resolveAuthToken(true);
+      if (refreshedToken && refreshedToken !== token) {
+        token = refreshedToken;
+        serverAttempt = await sendBinaryUpload(token);
+      }
+    }
+
+    if (serverAttempt.ok && serverAttempt.url) {
+      return {
+        url: serverAttempt.url,
+        cloudinaryPublicId: serverAttempt.cloudinaryPublicId,
+        via: 'server-binary',
+      };
+    }
+
+    if (
+      (serverAttempt.nonJson || directIsDefinitiveError) &&
+      directErrMessage &&
+      !directErrMessage.includes('API route is not configured')
+    ) {
+      throw new Error(directErrMessage);
+    }
+
+    throw new Error(serverAttempt.errorMsg || directErrMessage || 'Media upload failed.');
   },
 
   uploadProofImage: (image: string) =>

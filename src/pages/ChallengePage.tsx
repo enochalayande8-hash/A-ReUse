@@ -10,6 +10,7 @@ import { EmptyState } from '../components/EmptyState';
 import { FormattedDescription } from '../components/FormattedDescription';
 import { ImageModal } from '../components/ImageModal';
 import { StartChallengeNoticeModal } from '../components/StartChallengeNoticeModal';
+import { UserAvatar } from '../components/UserAvatar';
 import {
   INELIGIBLE_CHALLENGE_MESSAGE,
   isChallengeActive,
@@ -93,31 +94,52 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
     try {
       const [apiRes, fsRes] = await Promise.all([
         api.getPeerReviewQueue().catch(() => null),
-        fetchPeerReviewQueueFromFirestore(user.id).catch(() => null),
+        fetchPeerReviewQueueFromFirestore(user.id, undefined, user.email).catch(() => null),
       ]);
+
+      const challengeById = new Map<string, Challenge>();
+      safeChallenges.forEach((c) => c?.id && challengeById.set(c.id, c));
+      const isItemEligibleForPeerQueue = (item: PeerReviewQueueItem) => {
+        const sub = item?.submission;
+        if (!sub?.id) return false;
+        const isPersonal =
+          sub.submissionCategory === 'PERSONAL' ||
+          (!sub.challengeId && sub.submissionCategory !== 'CHALLENGE');
+        if (isPersonal) return sub.status === 'PENDING';
+        const ch = sub.challengeId ? challengeById.get(sub.challengeId) : undefined;
+        return Boolean(ch ? ch.peerReviewEnabled === true : sub.peerReviewEnabled === true);
+      };
 
       const mergedBySubId = new Map<string, PeerReviewQueueItem>();
       if (apiRes && Array.isArray(apiRes.assignments)) {
         for (const item of apiRes.assignments) {
-          if (item?.submission?.id) {
+          if (isItemEligibleForPeerQueue(item)) {
             mergedBySubId.set(item.submission.id, item);
           }
         }
       }
       if (fsRes && Array.isArray(fsRes.assignments)) {
         for (const item of fsRes.assignments) {
-          if (item?.submission?.id) {
+          if (isItemEligibleForPeerQueue(item)) {
             // Firestore holds authoritative persistent vote counts
             mergedBySubId.set(item.submission.id, item);
           }
         }
       }
 
-      const mergedObligations: Record<string, { completed: number; required: number; challengeTitle: string }> = {
-        ...(apiRes?.obligations || {}),
-      };
+      const mergedObligations: Record<string, { completed: number; required: number; challengeTitle: string }> = {};
+      if (apiRes?.obligations) {
+        for (const [cId, ob] of Object.entries(apiRes.obligations)) {
+          const ch = challengeById.get(cId);
+          if (!ch || ch.peerReviewEnabled === true) {
+            mergedObligations[cId] = ob;
+          }
+        }
+      }
       if (fsRes?.obligations) {
         for (const [cId, ob] of Object.entries(fsRes.obligations)) {
+          const ch = challengeById.get(cId);
+          if (ch && ch.peerReviewEnabled !== true) continue;
           const prev = mergedObligations[cId];
           mergedObligations[cId] = prev
             ? {
@@ -146,7 +168,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
     } finally {
       setIsLoadingQueue(false);
     }
-  }, [isAuthenticated, user?.id]);
+  }, [isAuthenticated, user?.id, user?.email, safeChallenges]);
 
   useEffect(() => {
     if (isActive) {
@@ -180,7 +202,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
       setEligibilityError(INELIGIBLE_CHALLENGE_MESSAGE);
       return;
     }
-    if (challenge.peerReviewEnabled) {
+    if (challenge.peerReviewEnabled === true) {
       setPendingNoticeChallenge(challenge);
     } else {
       handleConfirmChallengeNotice(challenge);
@@ -349,7 +371,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                         >
                           {getChallengeRemainingLabel(c)}
                         </span>
-                        {c.peerReviewEnabled && (
+                        {c.peerReviewEnabled === true && (
                           <span
                             className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
                               isSelected
@@ -385,7 +407,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                     <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-[#f4df9e]/70 text-[#5c463b] border border-[#e8ce82]">
                       {getChallengeRemainingLabel(selectedChallenge)} (7-Day Window)
                     </span>
-                    {selectedChallenge.peerReviewEnabled && (
+                    {selectedChallenge.peerReviewEnabled === true && (
                       <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-[#dce8d8] text-[#365646] border border-[#c4d9bf]">
                         <Scale className="w-3 h-3" />
                         <span>Peer Review Enabled</span>
@@ -446,7 +468,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                       </span>
                     </div>
 
-                    {selectedChallenge.peerReviewEnabled && (
+                    {selectedChallenge.peerReviewEnabled === true && (
                       <div className="bg-[#f4df9e]/30 p-2.5 rounded-xl border border-[#e8ce82] text-[11px] text-[#5c463b]">
                         <strong className="text-[#40281d]">Peer Review Participation:</strong> Participants must complete at least <strong>5 peer reviews</strong> of fellow members&apos; submissions in this challenge before receiving their own challenge points.
                       </div>
@@ -617,6 +639,10 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                   Boolean(sub.videoUrl) ||
                   (sub.evidenceUrl && sub.evidenceUrl.startsWith('data:video/'));
                 const isBusy = submittingVoteId === sub.id;
+                const isPersonal =
+                  sub.submissionCategory === 'PERSONAL' ||
+                  (!sub.challengeId && sub.submissionCategory !== 'CHALLENGE');
+                const ownerName = sub.userName || 'Movement Member';
 
                 return (
                   <div
@@ -625,11 +651,30 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                   >
                     <div className="space-y-2">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-[#f4df9e]/70 text-[#694c03] border border-[#e8ce82] truncate">
-                          {challengeTitle}
+                        <span
+                          className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border truncate ${
+                            isPersonal
+                              ? 'bg-[#dce8d8]/80 text-[#365646] border-[#c4d9bf]'
+                              : 'bg-[#f4df9e]/70 text-[#694c03] border-[#e8ce82]'
+                          }`}
+                        >
+                          {isPersonal ? 'Personal Activity (1 Peer Review)' : challengeTitle}
                         </span>
                         <span className="text-[10px] font-bold text-[#78675e] shrink-0">
-                          {completedReviews} / {maxReviews} reviews
+                          {completedReviews} / {maxReviews} review{maxReviews === 1 ? '' : 's'}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-2 py-1 px-2.5 rounded-xl bg-[#fbf7ed] border border-[#eadfce]">
+                        <UserAvatar
+                          src={sub.userProfileImageUrl}
+                          alt={ownerName}
+                          fallbackText={ownerName}
+                          imgClassName="w-6 h-6 rounded-full object-cover border border-[#e2a72e]/50 shrink-0"
+                          fallbackClassName="w-6 h-6 rounded-full bg-[#40281d] text-[#e2a72e] text-[10px] font-bold flex items-center justify-center shrink-0"
+                        />
+                        <span className="text-[11px] font-semibold text-[#5c463b] truncate">
+                          Submitted by <strong className="text-[#40281d]">{ownerName}</strong>
                         </span>
                       </div>
 
@@ -705,7 +750,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
           videoUrl={previewSubmission.videoUrl}
           mediaType={previewSubmission.mediaType}
           title={`Peer Review Evidence - ${previewSubmission.actionType.replace(/_/g, ' ')}`}
-          submitterName="Movement Participant"
+          submitterName={previewSubmission.userName || 'Movement Participant'}
           submittedAt={previewSubmission.submittedAt}
           actionType={previewSubmission.actionType}
           cloudinaryPublicId={previewSubmission.cloudinaryPublicId}

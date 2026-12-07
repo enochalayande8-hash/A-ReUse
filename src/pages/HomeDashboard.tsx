@@ -34,6 +34,7 @@ interface HomeDashboardProps {
   onSelectChallengeForProof?: (challengeId: string) => void;
   onNavigateToPeerReview?: () => void;
   pendingSubmissionsCount?: number;
+  hasActivePeerReviewChallenge?: boolean;
 }
 
 export const HomeDashboard: React.FC<HomeDashboardProps> = ({
@@ -42,6 +43,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   onSelectChallengeForProof,
   onNavigateToPeerReview,
   pendingSubmissionsCount = 0,
+  hasActivePeerReviewChallenge = false,
 }) => {
   const { user, isAuthenticated } = useAuth();
   const [eligibilityError, setEligibilityError] = useState<string | null>(null);
@@ -62,7 +64,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
       setEligibilityError(INELIGIBLE_CHALLENGE_MESSAGE);
       return;
     }
-    if (challenge.peerReviewEnabled) {
+    if (challenge.peerReviewEnabled === true) {
       setPendingNoticeChallenge(challenge);
     } else {
       handleConfirmChallengeNotice(challenge);
@@ -133,35 +135,37 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         </button>
       </section>
 
-      <section>
-        <button
-          onClick={() => (onNavigateToPeerReview ? onNavigateToPeerReview() : onNavigate('challenge'))}
-          className="w-full p-3.5 rounded-2xl bg-[#fffdf8] hover:bg-[#fbf7ed] border border-[#e8ce82] text-[#40281d] shadow-2xs flex items-center justify-between gap-3 transition-all cursor-pointer group"
-        >
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-[#f4df9e]/70 text-[#8b6508] flex items-center justify-center shrink-0">
-              <Scale className="w-4 h-4" />
-            </div>
-            <div className="text-left min-w-0">
-              <div className="text-xs sm:text-sm font-bold text-[#40281d] flex items-center gap-2">
-                <span>Review Fellow Submissions</span>
-                {pendingSubmissionsCount > 0 && (
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-[#e2a72e] text-[#40281d]">
-                    {pendingSubmissionsCount} waiting
-                  </span>
-                )}
+      {(hasActivePeerReviewChallenge || pendingSubmissionsCount > 0) && (
+        <section>
+          <button
+            onClick={() => (onNavigateToPeerReview ? onNavigateToPeerReview() : onNavigate('challenge'))}
+            className="w-full p-3.5 rounded-2xl bg-[#fffdf8] hover:bg-[#fbf7ed] border border-[#e8ce82] text-[#40281d] shadow-2xs flex items-center justify-between gap-3 transition-all cursor-pointer group"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-[#f4df9e]/70 text-[#8b6508] flex items-center justify-center shrink-0">
+                <Scale className="w-4 h-4" />
               </div>
-              <p className="text-[11px] text-[#78675e] truncate">
-                Complete 5 peer reviews after submitting to unlock challenge points
-              </p>
+              <div className="text-left min-w-0">
+                <div className="text-xs sm:text-sm font-bold text-[#40281d] flex items-center gap-2">
+                  <span>Review Fellow Submissions</span>
+                  {pendingSubmissionsCount > 0 && (
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-[#e2a72e] text-[#40281d]">
+                      {pendingSubmissionsCount} waiting
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-[#78675e] truncate">
+                  Complete 5 peer reviews after submitting to unlock challenge points
+                </p>
+              </div>
             </div>
-          </div>
-          <span className="px-3 py-1.5 rounded-xl bg-[#40281d] text-[#fffdf8] text-xs font-bold shrink-0 flex items-center gap-1 group-hover:bg-[#523325]">
-            <span>Review</span>
-            <ArrowRight className="w-3 h-3 text-[#e2a72e]" />
-          </span>
-        </button>
-      </section>
+            <span className="px-3 py-1.5 rounded-xl bg-[#40281d] text-[#fffdf8] text-xs font-bold shrink-0 flex items-center gap-1 group-hover:bg-[#523325]">
+              <span>Review</span>
+              <ArrowRight className="w-3 h-3 text-[#e2a72e]" />
+            </span>
+          </button>
+        </section>
+      )}
 
       {/* 3. Current Challenge (Warm, inviting movement card) */}
       <section className="app-card p-5 sm:p-6 border border-[#eadfce]">
@@ -187,7 +191,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                 <Clock className="w-3 h-3" />
                 <span>{getChallengeRemainingLabel(activeChallenge)}</span>
               </span>
-              {activeChallenge.peerReviewEnabled && (
+              {activeChallenge.peerReviewEnabled === true && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#f4df9e]/70 text-[#5c463b] border border-[#e8ce82]">
                   <Scale className="w-3 h-3 text-[#8b6508]" />
                   <span>Peer Review</span>

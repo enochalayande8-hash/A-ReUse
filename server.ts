@@ -368,6 +368,7 @@ interface DbSchema {
     userId: string;
     userName: string;
     userEmail: string;
+    userProfileImageUrl?: string;
     actionType: 'USED_REUSABLE_BAG' | 'REFUSED_SINGLE_USE_BAG' | 'OTHER_ENVIRONMENTAL_ACTION';
     description: string;
     evidenceUrl: string;
@@ -398,6 +399,7 @@ interface DbSchema {
       challengeId: string;
       reviewerId: string;
       reviewerName: string;
+      reviewerProfileImageUrl?: string;
       decision: 'APPROVE' | 'REJECT';
       comment?: string;
       createdAt: string;
@@ -489,6 +491,7 @@ interface DbSchema {
     userName: string;
     userRole?: string;
     userProfileImageUrl?: string;
+    userAvatarUrl?: string;
     userMembershipCategory?: 'High School Student' | 'College Student' | 'Community Individual';
     title: string;
     content: string;
@@ -523,6 +526,7 @@ interface DbSchema {
     challengeId: string;
     reviewerId: string;
     reviewerName: string;
+    reviewerProfileImageUrl?: string;
     decision: 'APPROVE' | 'REJECT';
     comment?: string;
     createdAt: string;
@@ -581,7 +585,15 @@ function loadDatabase(): DbSchema {
       const data = JSON.parse(fs.readFileSync(DB_FILE, 'utf-8'));
       // Ensure defaults for settings
       if (!data.impactSettings) data.impactSettings = { ...DEFAULT_IMPACT_SETTINGS };
-      if (!data.orgProfile) data.orgProfile = { ...DEFAULT_ORG_PROFILE };
+      if (!data.orgProfile) {
+        data.orgProfile = { ...DEFAULT_ORG_PROFILE };
+      } else {
+        data.orgProfile = {
+          ...DEFAULT_ORG_PROFILE,
+          ...data.orgProfile,
+          logoUrl: (data.orgProfile.logoUrl || '').trim() || DEFAULT_ORG_PROFILE.logoUrl,
+        };
+      }
       if (!data.paymentSettings) data.paymentSettings = { ...DEFAULT_PAYMENT_SETTINGS };
       if (!data.users) data.users = [];
       if (!data.sessions) data.sessions = [];
@@ -1394,6 +1406,9 @@ async function startServer() {
     }
     if (profileImageUrl !== undefined) {
       user.profileImageUrl = profileImageUrl;
+      if (avatarUrl === undefined) {
+        user.avatarUrl = profileImageUrl;
+      }
     }
     if (avatarUrl !== undefined) {
       user.avatarUrl = avatarUrl;
@@ -2064,12 +2079,14 @@ async function startServer() {
         }
       }
 
-      const peerEnabled = Boolean(linkedChallenge?.peerReviewEnabled);
+      const peerEnabled = isChallengeSubmission ? Boolean(linkedChallenge?.peerReviewEnabled) : true;
+      const userAvatar = user.profileImageUrl || user.avatarUrl || '';
       const newSubmission: DbSchema['submissions'][0] = {
         id: 'proof_' + crypto.randomUUID(),
         userId: user.id,
         userName: user.fullName,
         userEmail: user.email,
+        ...(userAvatar ? { userProfileImageUrl: userAvatar } : {}),
         actionType,
         description: String(description).trim(),
         evidenceUrl: finalEvidenceUrl,
@@ -2093,8 +2110,12 @@ async function startServer() {
               peerReviewRejectionCount: 0,
             }
           : {
-              peerReviewEnabled: false,
-              peerReviewStatus: 'NOT_APPLICABLE',
+              peerReviewEnabled: true,
+              peerReviewStatus: 'PENDING_REVIEWS',
+              peerReviewVotes: [],
+              peerReviewCompletedCount: 0,
+              peerReviewApprovalCount: 0,
+              peerReviewRejectionCount: 0,
             }),
         pointsEntitlementStatus: 'NONE',
         creditedPoints: 0,
@@ -2111,19 +2132,20 @@ async function startServer() {
           peerEnabled
             ? `Your submission for "${linkedChallenge.title}" is in peer review. Remember to review 5 fellow participants' submissions to unlock your points!`
             : `Your submission for "${linkedChallenge.title}" (${linkedChallenge.pointsReward} pts) is pending admin review.`,
-          peerEnabled ? 'PEER_REVIEW_ASSIGNED' : 'CHALLENGE_JOINED',
-          'challenges',
-          peerEnabled ? 'Start Peer Reviews' : 'View Challenge',
+          peerEnabled ? 'PEER_REVIEW_ASSIGNED' : 'ACTION_SUBMITTED',
+          peerEnabled ? 'challenges' : 'proof',
+          peerEnabled ? 'Start Peer Reviews' : 'View Submissions',
           { challengeId: linkedChallenge.id, submissionId: newSubmission.id }
         );
       } else {
         dispatchNotification(
           user.id,
           'Action Proof Submitted 📋',
-          `Your verified ${resolvedMediaType === 'video' ? 'video' : 'photo'} proof has been submitted to the review queue.`,
-          'SYSTEM_ANNOUNCEMENT',
+          `Your verified ${resolvedMediaType === 'video' ? 'video' : 'photo'} proof is queued for peer or administrator review.`,
+          'ACTION_SUBMITTED',
           'proof',
-          'View Submissions'
+          'View Submissions',
+          { submissionId: newSubmission.id }
         );
       }
 
@@ -2131,9 +2153,10 @@ async function startServer() {
 
       res.status(201).json({
         submission: newSubmission,
-        message: peerEnabled
-          ? 'Challenge proof submitted! Complete 5 peer reviews in the Challenges tab to unlock your points.'
-          : 'Environmental proof submitted successfully! Pending review.',
+        message:
+          isChallengeSubmission && peerEnabled
+            ? 'Challenge proof submitted! Complete 5 peer reviews in the Challenges tab to unlock your points.'
+            : 'Environmental proof submitted successfully! Pending review.',
       });
     } catch (err: any) {
       console.error('Submit proof error:', err);
@@ -2436,21 +2459,26 @@ async function startServer() {
     }
   });
 
-  // PEER REVIEW: Fair Assignment Queue + Participant Obligation Progress (Features 8 & 9)
+  // PEER REVIEW: Fair Assignment Queue + Participant Obligation Progress (Features 8 & 9 + Personal Activity Peer Review)
   app.get('/api/peer-reviews/queue', requireAuth, (req, res) => {
     const user = (req as any).user as DbSchema['users'][0];
     const challengeIdFilter = typeof req.query.challengeId === 'string' ? req.query.challengeId : undefined;
     const allVotes = db.peerReviews || [];
+    const challengeMap = new Map(db.challenges.map((c) => [c.id, c]));
 
     const obligations: Record<string, { completed: number; required: number; challengeTitle: string }> = {};
     const myChallengeIds = new Set(
       db.submissions
-        .filter((s) => s.userId === user.id && s.peerReviewEnabled && s.challengeId)
+        .filter((s) => {
+          if (!isSamePersonForSubmission(s, user) || !s.challengeId || !s.peerReviewEnabled) return false;
+          const ch = challengeMap.get(s.challengeId);
+          return ch?.peerReviewEnabled === true;
+        })
         .map((s) => s.challengeId!)
     );
 
     myChallengeIds.forEach((cId) => {
-      const ch = db.challenges.find((c) => c.id === cId);
+      const ch = challengeMap.get(cId);
       const completed = allVotes.filter((v) => v.reviewerId === user.id && v.challengeId === cId).length;
       obligations[cId] = {
         completed,
@@ -2461,12 +2489,20 @@ async function startServer() {
 
     const assignments = db.submissions
       .filter((s) => {
-        if (!s.peerReviewEnabled || !s.challengeId) return false;
-        if (challengeIdFilter && s.challengeId !== challengeIdFilter) return false;
-        if (s.userId === user.id) return false;
+        if (isSamePersonForSubmission(s, user)) return false;
         if (s.peerReviewStatus === 'OVERRIDDEN') return false;
+        const isPersonal = s.submissionCategory === 'PERSONAL' || (!s.challengeId && s.submissionCategory !== 'CHALLENGE');
         const completed = s.peerReviewCompletedCount ?? (s.peerReviewVotes?.length || 0);
-        if (completed >= 5) return false;
+        if (isPersonal) {
+          if (challengeIdFilter) return false;
+          if (s.status !== 'PENDING') return false;
+          if (completed >= 1) return false;
+        } else {
+          const ch = challengeMap.get(s.challengeId || '');
+          if (!s.peerReviewEnabled || !s.challengeId || ch?.peerReviewEnabled !== true) return false;
+          if (challengeIdFilter && s.challengeId !== challengeIdFilter) return false;
+          if (completed >= 5) return false;
+        }
         const alreadyVoted = (s.peerReviewVotes || []).some((v) => v.reviewerId === user.id);
         return !alreadyVoted;
       })
@@ -2476,17 +2512,31 @@ async function startServer() {
         if (countA !== countB) return countA - countB;
         return new Date(a.submittedAt).getTime() - new Date(b.submittedAt).getTime();
       })
-      .map((s) => ({
-        submission: s,
-        challengeTitle: s.challengeTitle || db.challenges.find((c) => c.id === s.challengeId)?.title || 'Challenge',
-        completedReviews: s.peerReviewCompletedCount ?? (s.peerReviewVotes?.length || 0),
-        maxReviews: 5,
-      }));
+      .map((s) => {
+        const isPersonal = s.submissionCategory === 'PERSONAL' || (!s.challengeId && s.submissionCategory !== 'CHALLENGE');
+        const owner = db.users.find(
+          (u) => u.id === s.userId || (s.userEmail && u.email === s.userEmail.toLowerCase())
+        );
+        const ownerAvatar = s.userProfileImageUrl || owner?.profileImageUrl || owner?.avatarUrl || '';
+        const enrichedSub = {
+          ...s,
+          userName: s.userName || owner?.fullName || s.userEmail?.split('@')[0] || 'Movement Member',
+          ...(ownerAvatar ? { userProfileImageUrl: ownerAvatar } : {}),
+        };
+        return {
+          submission: enrichedSub,
+          challengeTitle: isPersonal
+            ? 'Personal Activity'
+            : s.challengeTitle || challengeMap.get(s.challengeId || '')?.title || 'Challenge',
+          completedReviews: s.peerReviewCompletedCount ?? (s.peerReviewVotes?.length || 0),
+          maxReviews: isPersonal ? 1 : 5,
+        };
+      });
 
     res.json({ assignments, obligations });
   });
 
-  // PEER REVIEW: Submit Immutable Decision (APPROVE / REJECT) + 4..5 Review Formula + 5-Review Obligation Gate
+  // PEER REVIEW: Submit Immutable Decision (APPROVE / REJECT) + 1-Review Personal OR 4..5 Challenge Formula
   app.post('/api/submissions/:id/peer-review', requireAuth, (req, res) => {
     try {
       const reviewer = (req as any).user as DbSchema['users'][0];
@@ -2501,10 +2551,17 @@ async function startServer() {
       if (!submission) {
         return res.status(404).json({ error: 'Submission not found.' });
       }
-      if (!submission.peerReviewEnabled || !submission.challengeId) {
-        return res.status(400).json({ error: 'Peer review is not enabled for this submission.' });
+      const isPersonal =
+        submission.submissionCategory === 'PERSONAL' ||
+        (!submission.challengeId && submission.submissionCategory !== 'CHALLENGE');
+
+      if (!isPersonal) {
+        const linkedCh = db.challenges.find((c) => c.id === submission.challengeId);
+        if (!submission.peerReviewEnabled || !submission.challengeId || linkedCh?.peerReviewEnabled === false) {
+          return res.status(400).json({ error: 'Peer review is not enabled for this submission.' });
+        }
       }
-      if (submission.userId === reviewer.id) {
+      if (isSamePersonForSubmission(submission, reviewer)) {
         return res.status(403).json({ error: 'You cannot review your own submission.' });
       }
       if (submission.peerReviewStatus === 'OVERRIDDEN') {
@@ -2515,17 +2572,24 @@ async function startServer() {
       if (currentVotes.some((v) => v.reviewerId === reviewer.id)) {
         return res.status(409).json({ error: 'You have already reviewed this submission. Decisions cannot be edited.' });
       }
-      if (currentVotes.length >= 5) {
+      if (isPersonal) {
+        if (submission.status !== 'PENDING' || currentVotes.length >= 1) {
+          return res.status(409).json({ error: 'This personal activity submission has already been peer-reviewed.' });
+        }
+      } else if (currentVotes.length >= 5) {
         return res.status(409).json({ error: 'This submission has reached the maximum of 5 peer reviews.' });
       }
 
       const nowIso = new Date().toISOString();
+      const reviewerName = reviewer.fullName || reviewer.email?.split('@')[0] || 'Member';
+      const reviewerAvatar = reviewer.profileImageUrl || reviewer.avatarUrl || '';
       const newVote = {
         id: `${submission.id}_${reviewer.id}`,
         submissionId: submission.id,
-        challengeId: submission.challengeId,
+        challengeId: isPersonal ? 'PERSONAL' : submission.challengeId!,
         reviewerId: reviewer.id,
-        reviewerName: reviewer.fullName,
+        reviewerName,
+        ...(reviewerAvatar ? { reviewerProfileImageUrl: reviewerAvatar } : {}),
         decision: decision as 'APPROVE' | 'REJECT',
         ...(comment ? { comment: String(comment).trim() } : {}),
         createdAt: nowIso,
@@ -2535,6 +2599,7 @@ async function startServer() {
       submission.peerReviewCompletedCount = submission.peerReviewVotes.length;
       submission.peerReviewApprovalCount = submission.peerReviewVotes.filter((v) => v.decision === 'APPROVE').length;
       submission.peerReviewRejectionCount = submission.peerReviewVotes.filter((v) => v.decision === 'REJECT').length;
+      submission.peerReviewEnabled = true;
 
       if (!db.peerReviews) db.peerReviews = [];
       db.peerReviews.push(newVote);
@@ -2543,6 +2608,20 @@ async function startServer() {
       const bagsPerReusable = settings.bagsInOneReusable || 10;
       const co2eMinPerBag = settings.co2eMinGramsPerBag || 15;
       const co2eMaxPerBag = settings.co2eMaxGramsPerBag || 33;
+      const personalPoints = settings.pointsPerApprovedAction || 10;
+
+      const reviewersList = submission.peerReviewVotes.map((v) => ({
+        id: v.reviewerId,
+        name: v.reviewerName || 'Member',
+        ...(v.reviewerProfileImageUrl ? { profileImageUrl: v.reviewerProfileImageUrl } : {}),
+        decision: v.decision,
+      }));
+      const reviewerNamesFormatted = (() => {
+        const names = reviewersList.map((r) => r.name).filter(Boolean);
+        if (names.length <= 1) return names[0] || reviewerName;
+        if (names.length === 2) return `${names[0]} and ${names[1]}`;
+        return `${names.slice(0, 2).join(', ')} and ${names.length - 2} other${names.length - 2 > 1 ? 's' : ''}`;
+      })();
 
       const helperApplyPeerCredit = (sub: DbSchema['submissions'][0], reason: string) => {
         const submitter = db.users.find((u) => u.id === sub.userId);
@@ -2569,7 +2648,7 @@ async function startServer() {
         submitter.verifiedCo2eAvoidedGramsMax = Math.max(0, (submitter.verifiedCo2eAvoidedGramsMax || 0) + (targetCo2Max - (sub.co2eMaxCredited || 0)));
 
         sub.status = earned > 0 ? 'APPROVED' : 'REJECTED';
-        sub.peerReviewStatus = (sub.peerReviewCompletedCount || 0) >= 5 ? 'FINALIZED' : 'INITIAL_CALCULATED';
+        sub.peerReviewStatus = isPersonal || (sub.peerReviewCompletedCount || 0) >= 5 ? 'FINALIZED' : 'INITIAL_CALCULATED';
         sub.pointsEntitlementStatus = earned > 0 ? 'CREDITED' : 'NONE';
         sub.creditedPoints = earned;
         sub.currentPointsEntitlement = earned;
@@ -2589,7 +2668,7 @@ async function startServer() {
             id: 'tx_' + crypto.randomUUID(),
             userId: submitter.id,
             submissionId: sub.id,
-            challengeId: sub.challengeId,
+            ...(sub.challengeId ? { challengeId: sub.challengeId } : {}),
             type: prevCredited > 0 ? 'ADJUSTMENT' : 'AWARD',
             pointsDelta: delta,
             balanceBefore: prevBal,
@@ -2603,90 +2682,136 @@ async function startServer() {
         return delta;
       };
 
-      // Evaluate target submission scoring once completedCount >= 4
       const completedCount = submission.peerReviewCompletedCount;
-      if (completedCount >= 4) {
-        const linkedCh = db.challenges.find((c) => c.id === submission.challengeId);
-        const originalPoints = Number(submission.originalChallengePoints ?? linkedCh?.pointsReward ?? 15);
-        const approvals = submission.peerReviewApprovalCount;
-        submission.calculatedPeerPoints = Number(((approvals / completedCount) * originalPoints).toFixed(2));
+      let reviewerObligationCount = 0;
+      let releasedCount = 0;
+
+      if (isPersonal) {
+        const isApproved = decision === 'APPROVE';
+        submission.calculatedPeerPoints = isApproved ? personalPoints : 0;
         submission.currentPointsEntitlement = submission.calculatedPeerPoints;
-
-        const submitterObligationCount = (db.peerReviews || []).filter(
-          (v) => v.reviewerId === submission.userId && v.challengeId === submission.challengeId
-        ).length;
-
-        if (submitterObligationCount >= 5) {
-          const hadInitial = (submission.creditedPoints || 0) > 0;
-          const delta = helperApplyPeerCredit(
-            submission,
-            `Peer review formula: (${approvals}/${completedCount}) × ${originalPoints} pts`
-          );
+        helperApplyPeerCredit(
+          submission,
+          `Personal activity peer review by ${reviewerName}: ${decision}`
+        );
+        const notifMeta = {
+          submissionId: submission.id,
+          reviewerId: reviewer.id,
+          reviewerName,
+          ...(reviewerAvatar ? { reviewerProfileImageUrl: reviewerAvatar } : {}),
+          reviewers: reviewersList,
+        };
+        if (isApproved) {
           dispatchNotification(
             submission.userId,
-            completedCount === 5 && hadInitial ? 'Peer Review Score Updated' : 'Challenge Points Awarded! 🎉',
-            completedCount === 5 && hadInitial
-              ? `A 5th peer review recalculated your score to ${submission.calculatedPeerPoints} pts (${approvals}/5 approvals). Balance adjusted by ${delta >= 0 ? '+' : ''}${delta} pts.`
-              : `Your challenge proof received ${approvals}/${completedCount} peer approvals and earned ${submission.calculatedPeerPoints} points!`,
+            'Personal Proof Approved by Peer! 🎉',
+            `${reviewerName} reviewed and approved your submission (+${personalPoints} pts awarded, ${submission.bagsAvoided || 0} bags avoided).`,
             'POINTS_AWARDED',
             'rank',
             'View Standings',
-            { submissionId: submission.id }
+            notifMeta
           );
         } else {
-          submission.peerReviewStatus = 'AWAITING_OBLIGATION';
-          submission.pointsEntitlementStatus = 'PENDING_OBLIGATION';
           dispatchNotification(
             submission.userId,
-            'Peer Reviews Complete — Complete Your 5 Reviews',
-            `Your submission calculated ${submission.calculatedPeerPoints} pts (${approvals}/${completedCount} approvals). Complete ${5 - submitterObligationCount} more peer review(s) to unlock your points!`,
-            'REVIEW_OBLIGATION',
-            'challenges',
-            'Complete Reviews',
-            { submissionId: submission.id }
+            'Personal Submission Reviewed ⚠️',
+            `${reviewerName} reviewed your submission and did not approve it.${comment ? ` Note: ${String(comment).trim()}` : ''}`,
+            'ACTION_REJECTED',
+            'proof',
+            'View Submissions',
+            notifMeta
           );
         }
-      }
+      } else {
+        if (completedCount >= 4) {
+          const linkedCh = db.challenges.find((c) => c.id === submission.challengeId);
+          const originalPoints = Number(submission.originalChallengePoints ?? linkedCh?.pointsReward ?? 15);
+          const approvals = submission.peerReviewApprovalCount;
+          submission.calculatedPeerPoints = Number(((approvals / completedCount) * originalPoints).toFixed(2));
+          submission.currentPointsEntitlement = submission.calculatedPeerPoints;
 
-      // Check reviewer's own obligation count in this challenge & release held submissions if >= 5
-      const reviewerObligationCount = (db.peerReviews || []).filter(
-        (v) => v.reviewerId === reviewer.id && v.challengeId === submission.challengeId
-      ).length;
+          const submitterObligationCount = (db.peerReviews || []).filter(
+            (v) => v.reviewerId === submission.userId && v.challengeId === submission.challengeId
+          ).length;
 
-      let releasedCount = 0;
-      if (reviewerObligationCount >= 5) {
-        const heldOwnSubs = db.submissions.filter(
-          (s) =>
-            s.userId === reviewer.id &&
-            s.challengeId === submission.challengeId &&
-            s.pointsEntitlementStatus === 'PENDING_OBLIGATION' &&
-            s.peerReviewStatus !== 'OVERRIDDEN' &&
-            (s.peerReviewCompletedCount || 0) >= 4
-        );
+          const notifMeta = {
+            submissionId: submission.id,
+            reviewerId: reviewer.id,
+            reviewerName,
+            ...(reviewerAvatar ? { reviewerProfileImageUrl: reviewerAvatar } : {}),
+            reviewers: reviewersList,
+          };
 
-        heldOwnSubs.forEach((heldSub) => {
-          helperApplyPeerCredit(
-            heldSub,
-            'Mandatory 5 peer reviews completed; held challenge points released.'
+          if (submitterObligationCount >= 5) {
+            const hadInitial = (submission.creditedPoints || 0) > 0;
+            helperApplyPeerCredit(
+              submission,
+              `Peer review formula: (${approvals}/${completedCount}) × ${originalPoints} pts`
+            );
+            dispatchNotification(
+              submission.userId,
+              completedCount === 5 && hadInitial ? 'Peer Review Score Updated' : 'Challenge Points Awarded! 🎉',
+              completedCount === 5 && hadInitial
+                ? `${reviewerName} (with ${reviewerNamesFormatted}) reviewed your submission (${approvals}/5 approvals), adjusting your score to ${submission.calculatedPeerPoints} pts.`
+                : `${reviewerNamesFormatted} reviewed your challenge submission (${approvals}/${completedCount} approvals) and earned ${submission.calculatedPeerPoints} points!`,
+              'POINTS_AWARDED',
+              'rank',
+              'View Standings',
+              notifMeta
+            );
+          } else {
+            submission.peerReviewStatus = 'AWAITING_OBLIGATION';
+            submission.pointsEntitlementStatus = 'PENDING_OBLIGATION';
+            dispatchNotification(
+              submission.userId,
+              'Peer Reviews Complete — Complete Your 5 Reviews',
+              `${reviewerNamesFormatted} reviewed your submission (${approvals}/${completedCount} approvals, ${submission.calculatedPeerPoints} pts). Complete ${5 - submitterObligationCount} more peer review(s) to unlock your points!`,
+              'PEER_REVIEW_OBLIGATION',
+              'challenges',
+              'Complete Reviews',
+              notifMeta
+            );
+          }
+        }
+
+        reviewerObligationCount = (db.peerReviews || []).filter(
+          (v) => v.reviewerId === reviewer.id && v.challengeId === submission.challengeId
+        ).length;
+
+        if (reviewerObligationCount >= 5) {
+          const heldOwnSubs = db.submissions.filter(
+            (s) =>
+              s.userId === reviewer.id &&
+              s.challengeId === submission.challengeId &&
+              s.pointsEntitlementStatus === 'PENDING_OBLIGATION' &&
+              s.peerReviewStatus !== 'OVERRIDDEN' &&
+              (s.peerReviewCompletedCount || 0) >= 4
           );
-          releasedCount += 1;
-          dispatchNotification(
-            reviewer.id,
-            'Challenge Points Unlocked! 🎉',
-            `You completed 5 peer reviews and unlocked ${heldSub.calculatedPeerPoints || 0} points!`,
-            'POINTS_AWARDED',
-            'rank',
-            'Check Standings',
-            { submissionId: heldSub.id }
-          );
-        });
+
+          heldOwnSubs.forEach((heldSub) => {
+            helperApplyPeerCredit(
+              heldSub,
+              'Mandatory 5 peer reviews completed; held challenge points released.'
+            );
+            releasedCount += 1;
+            dispatchNotification(
+              reviewer.id,
+              'Challenge Points Unlocked! 🎉',
+              `You completed 5 peer reviews and unlocked ${heldSub.calculatedPeerPoints || 0} points!`,
+              'POINTS_AWARDED',
+              'rank',
+              'Check Standings',
+              { submissionId: heldSub.id }
+            );
+          });
+        }
       }
 
       logAudit(
         reviewer.id,
         reviewer.email,
         'PEER_REVIEW_SUBMITTED',
-        `Reviewed submission #${submission.id} (${decision}). Completed reviews: ${submission.peerReviewCompletedCount}/5.`,
+        `Reviewed submission #${submission.id} (${decision}). Completed reviews: ${submission.peerReviewCompletedCount}/${isPersonal ? 1 : 5}.`,
         submission.id,
         'SUBMISSION'
       );
@@ -2696,10 +2821,11 @@ async function startServer() {
         submission,
         reviewerObligationCount,
         releasedCount,
-        message:
-          releasedCount > 0
-            ? 'Review recorded! You reached 5 reviews and unlocked your challenge points.'
-            : `Peer review recorded (${reviewerObligationCount}/5 completed).`,
+        message: isPersonal
+          ? `Personal activity peer review recorded (${decision === 'APPROVE' ? `approved +${personalPoints} pts` : 'not approved'}).`
+          : releasedCount > 0
+          ? 'Review recorded! You reached 5 reviews and unlocked your challenge points.'
+          : `Peer review recorded (${reviewerObligationCount}/5 completed).`,
       });
     } catch (err: any) {
       console.error('Peer review error:', err);
@@ -2843,7 +2969,28 @@ async function startServer() {
     }
     // Feature 7: Strictly ignore/forbid peerReviewEnabled edits by non-Top Admins
     if (peerReviewEnabled !== undefined && admin.role === 'TOP_ADMIN') {
-      challenge.peerReviewEnabled = Boolean(peerReviewEnabled);
+      const nextPeerMode = Boolean(peerReviewEnabled);
+      challenge.peerReviewEnabled = nextPeerMode;
+      db.submissions.forEach((sub) => {
+        if (
+          sub.challengeId === challenge.id &&
+          sub.status === 'PENDING' &&
+          sub.peerReviewStatus !== 'OVERRIDDEN'
+        ) {
+          const completed = Number(sub.peerReviewCompletedCount ?? (sub.peerReviewVotes?.length || 0));
+          sub.peerReviewEnabled = nextPeerMode;
+          sub.peerReviewStatus = nextPeerMode
+            ? completed >= 5
+              ? 'FINALIZED'
+              : completed >= 4
+              ? 'AWAITING_OBLIGATION'
+              : 'PENDING_REVIEWS'
+            : 'NOT_APPLICABLE';
+          if (!nextPeerMode && sub.pointsEntitlementStatus === 'PENDING_OBLIGATION') {
+            sub.pointsEntitlementStatus = 'NONE';
+          }
+        }
+      });
     }
     if (status) challenge.status = status;
 
@@ -3151,7 +3298,10 @@ async function startServer() {
 
       db.orgProfile = {
         ...db.orgProfile,
-        logoUrl: logoUrl !== undefined ? String(logoUrl).trim() : (db.orgProfile.logoUrl || '/InShot_20260917_104142121.png'),
+        logoUrl:
+          logoUrl !== undefined && String(logoUrl).trim()
+            ? String(logoUrl).trim()
+            : (db.orgProfile.logoUrl || DEFAULT_ORG_PROFILE.logoUrl),
         logoPublicId: logoPublicId !== undefined ? String(logoPublicId).trim() : (db.orgProfile.logoPublicId || ''),
         orgName: String(orgName).trim(),
         movementName: String(movementName).trim(),
@@ -3490,19 +3640,31 @@ async function startServer() {
   // RANK (LEADERBOARD) & CONNECT (COMMUNITY)
   // ----------------------------------------------------
 
-  // Leaderboard: Generated strictly from users who have verified points > 0
+  // Leaderboard: Generated strictly from users who have verified points > 0 or verified actions > 0
   app.get('/api/rank', (req, res) => {
+    const postAvatarByUser = new Map<string, string>();
+    (db.communityPosts || []).forEach((p) => {
+      const avatar = p.userProfileImageUrl || p.userAvatarUrl;
+      if (p.userId && avatar && !postAvatarByUser.has(p.userId)) {
+        postAvatarByUser.set(p.userId, avatar);
+      }
+    });
+
     const verifiedUsers = db.users
-      .filter(u => u.verifiedPoints > 0)
-      .sort((a, b) => b.verifiedPoints - a.verifiedPoints)
+      .filter(u => (u.verifiedPoints || 0) > 0 || (u.verifiedActionsCount || 0) > 0)
+      .sort((a, b) => (b.verifiedPoints || 0) - (a.verifiedPoints || 0))
       .map((u, index) => ({
         userId: u.id,
         userName: u.fullName,
         position: index + 1,
-        verifiedPoints: u.verifiedPoints,
-        verifiedActionsCount: u.verifiedActionsCount,
-        verifiedBagsAvoided: u.verifiedBagsAvoided,
-        profileImageUrl: u.profileImageUrl || u.avatarUrl,
+        verifiedPoints: u.verifiedPoints || 0,
+        verifiedActionsCount: u.verifiedActionsCount || 0,
+        verifiedBagsAvoided: u.verifiedBagsAvoided || 0,
+        profileImageUrl:
+          u.profileImageUrl ||
+          u.avatarUrl ||
+          postAvatarByUser.get(u.id) ||
+          (u.firebaseUid ? postAvatarByUser.get(u.firebaseUid) : undefined),
         bio: u.bio,
         membershipCategory: u.membershipCategory,
       }));
@@ -3539,7 +3701,29 @@ async function startServer() {
 
   // Community posts (Public & Authenticated)
   app.get('/api/community/posts', (req, res) => {
-    const sorted = [...db.communityPosts].sort((a, b) => {
+    const userById = new Map<string, DbSchema['users'][0]>();
+    db.users.forEach((u) => {
+      if (u.id) userById.set(u.id, u);
+      if (u.firebaseUid) userById.set(u.firebaseUid, u);
+    });
+
+    const enriched = db.communityPosts.map((p) => {
+      const author = p.userId ? userById.get(p.userId) : undefined;
+      const resolvedAvatar =
+        author?.profileImageUrl || author?.avatarUrl || p.userProfileImageUrl || p.userAvatarUrl;
+      return {
+        ...p,
+        ...(author?.fullName ? { userName: author.fullName } : {}),
+        ...(resolvedAvatar
+          ? { userProfileImageUrl: resolvedAvatar, userAvatarUrl: resolvedAvatar }
+          : {}),
+        ...(author?.membershipCategory || p.userMembershipCategory
+          ? { userMembershipCategory: author?.membershipCategory || p.userMembershipCategory }
+          : {}),
+      };
+    });
+
+    const sorted = enriched.sort((a, b) => {
       if (a.isPinned && !b.isPinned) return -1;
       if (!a.isPinned && b.isPinned) return 1;
       return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();

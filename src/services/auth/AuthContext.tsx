@@ -26,6 +26,7 @@ import {
   isGenericDisplayName,
   checkIfUserIsAdminInFirestore,
   ensureAdminRecordInFirestore,
+  invalidateFirestoreCache,
 } from '../firebase/firestoreService';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase/firebaseConfig';
@@ -828,12 +829,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   ) => {
     const payload: ProfileUpdatePayload =
       typeof fullNameOrUpdates === 'object' && fullNameOrUpdates !== null
-        ? fullNameOrUpdates
+        ? { ...fullNameOrUpdates }
         : {
             ...(fullNameOrUpdates !== undefined ? { fullName: fullNameOrUpdates } : {}),
             ...(profileImageUrl !== undefined ? { profileImageUrl } : {}),
             ...(bio !== undefined ? { bio } : {}),
           };
+
+    if (payload.profileImageUrl !== undefined && payload.avatarUrl === undefined) {
+      payload.avatarUrl = payload.profileImageUrl;
+    }
 
     if (auth?.currentUser && payload.fullName) {
       await updateFirebaseProfile(auth.currentUser, { displayName: payload.fullName }).catch(() => {});
@@ -870,6 +875,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     // Best-effort sync to backend API without letting stale db.json overwrite Firestore metrics
     await api.updateProfile(payload).catch(() => null);
+    invalidateFirestoreCache('registeredUsers');
+    invalidateFirestoreCache('leaderboard');
+    invalidateFirestoreCache('communityPosts');
   };
 
   const isTopAdmin =
