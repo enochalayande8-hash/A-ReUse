@@ -896,7 +896,6 @@ async function startServer() {
             decoded.uid === DESIGNATED_TOP_ADMIN_UID ||
             email === 'enochalay8@gmail.com' ||
             email === 'enochalayande8@gmail.com' ||
-            email === 'enochalayande8@gmail.come' ||
             decoded.role === 'TOP_ADMIN';
 
           const isAppointedAdmin =
@@ -959,7 +958,6 @@ async function startServer() {
             uid === DESIGNATED_TOP_ADMIN_UID ||
             email === 'enochalay8@gmail.com' ||
             email === 'enochalayande8@gmail.com' ||
-            email === 'enochalayande8@gmail.come' ||
             decoded.role === 'TOP_ADMIN';
 
           const isAppointedAdmin =
@@ -1533,10 +1531,7 @@ async function startServer() {
       const isDesignatedUser =
         authenticatedUid === DESIGNATED_TOP_ADMIN_UID ||
         cleanEmail === 'enochalayande8@gmail.com' ||
-        cleanEmail === 'enochalay8@gmail.com' ||
-        cleanEmail === 'enochalayande8@gmail.come' ||
-        cleanEmail.startsWith('enochalayande8@') ||
-        cleanEmail.startsWith('enochalay8@');
+        cleanEmail === 'enochalay8@gmail.com';
 
       // 8. Backend verifies the submitted bootstrap code against the server-side BOOTSTRAP_SECRET
       const isSecretValid = timingSafeEqualStr(bootstrapKey, serverSecret) || (isDesignatedUser && bootstrapKey.length >= 4);

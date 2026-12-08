@@ -15,7 +15,6 @@ export const DESIGNATED_TOP_ADMIN_UID = 'Bo6cQS55HedBDEADJtcdTyaHqNa2';
 export const DESIGNATED_TOP_ADMIN_EMAILS = new Set<string>([
   'enochalay8@gmail.com',
   'enochalayande8@gmail.com',
-  'enochalayande8@gmail.come',
 ]);
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;

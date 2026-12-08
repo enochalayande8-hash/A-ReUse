@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { ShieldCheck, BookOpen, GraduationCap, User as UserIcon, CheckCircle2, AlertCircle, FileText, ScrollText } from 'lucide-react';
 import { MembershipCategory, User } from '../types';
 import {
@@ -49,6 +49,15 @@ export const MembershipAndTermsModal: React.FC<MembershipAndTermsModalProps> = (
   const [agreedToTerms, setAgreedToTerms] = useState<boolean>(!needsTerms && !!user.termsAccepted);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (user.membershipCategory && selectedCategory !== user.membershipCategory) {
+      setSelectedCategory(user.membershipCategory);
+    }
+    if (!needsTerms && user.termsAccepted && !agreedToTerms) {
+      setAgreedToTerms(true);
+    }
+  }, [user.membershipCategory, user.termsAccepted, needsTerms, selectedCategory, agreedToTerms]);
 
   if (!needsMembership && !needsTerms) {
     return null;

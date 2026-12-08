@@ -339,6 +339,7 @@ const MainContent: React.FC = () => {
     fetchUserData();
     let unsubPush: (() => void) | null = null;
     if (isAuthenticated && user?.id) {
+      fetchPublicData();
       syncExistingPushRegistration(user.id)
         .then((token) => {
           if (token) {
@@ -600,7 +601,6 @@ const MainContent: React.FC = () => {
           user={user}
           onComplete={async (updates) => {
             await updateProfile(updates);
-            await refreshUser();
             fetchPublicData();
           }}
         />

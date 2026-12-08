@@ -19,75 +19,96 @@ service cloud.firestore {
       return resource.data;
     }
 
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function hasVerifiedEmail(email) {
+      return isSignedIn() &&
+        'email' in request.auth.token &&
+        request.auth.token.email != null &&
+        'email_verified' in request.auth.token &&
+        request.auth.token.email_verified == true &&
+        (request.auth.token.email == email || request.auth.token.email.lower() == email.lower());
+    }
+
     function isOwner(userId) {
       return isSignedIn() && (
         request.auth.uid == userId ||
-        (request.auth.token.email != null &&
-         existing().email == request.auth.token.email)
+        ('email' in existing() &&
+         existing().email is string &&
+         hasVerifiedEmail(existing().email))
       );
     }
 
-    function isValidId(id) {
-      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
-    }
-
-    // Designated initial Top Admin Firebase UID or Bootstrapped Admin Email
+    // Designated initial Top Admin Firebase UID or Verified Bootstrap Email (no wildcard regexes)
     function isInitialTopAdminUid() {
       return isSignedIn() && (
         request.auth.uid == 'Bo6cQS55HedBDEADJtcdTyaHqNa2' ||
-        request.auth.token.email == 'enochalay8@gmail.com' ||
-        request.auth.token.email == 'enochalayande8@gmail.com' ||
-        request.auth.token.email == 'enochalayande8@gmail.come' ||
-        (request.auth.token.email != null && (
-          request.auth.token.email.matches('^enochalay.*@gmail\\.com$') ||
-          request.auth.token.email.matches('^enochalay.*@.*$')
-        ))
+        hasVerifiedEmail('enochalay8@gmail.com') ||
+        hasVerifiedEmail('enochalayande8@gmail.com')
       );
     }
 
-    // Appointed Administrator check (only ACTIVE admins qualify)
+    function isActiveUserDoc(u) {
+      return (!('accountStatus' in u) || (u.accountStatus != 'INACTIVE' && u.accountStatus != 'SUSPENDED')) &&
+        (!('adminStatus' in u) || u.adminStatus != 'INACTIVE');
+    }
+
+    function isActiveAdminRecord(a) {
+      return 'status' in a && a.status == 'ACTIVE';
+    }
+
+    // Appointed Administrator check (only ACTIVE, non-suspended admins qualify; verified email required for email lookup)
     function isAppointedAdmin() {
       return isSignedIn() && (
         (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
-         get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.status == 'ACTIVE') ||
-        (request.auth.token.email != null &&
-         exists(/databases/$(database)/documents/admins/$(request.auth.token.email)) &&
-         get(/databases/$(database)/documents/admins/$(request.auth.token.email)).data.status == 'ACTIVE') ||
+         isActiveAdminRecord(get(/databases/$(database)/documents/admins/$(request.auth.uid)).data)) ||
+        ('email' in request.auth.token &&
+         request.auth.token.email != null &&
+         'email_verified' in request.auth.token &&
+         request.auth.token.email_verified == true &&
+         exists(/databases/$(database)/documents/admins/$(request.auth.token.email.lower())) &&
+         isActiveAdminRecord(get(/databases/$(database)/documents/admins/$(request.auth.token.email.lower())).data)) ||
         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-         ((get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'ADMIN' &&
-           get(/databases/$(database)/documents/users/$(request.auth.uid)).data.adminStatus != 'INACTIVE') ||
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'TOP_ADMIN'))
+         'role' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+         isActiveUserDoc(get(/databases/$(database)/documents/users/$(request.auth.uid)).data) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['ADMIN', 'TOP_ADMIN'])
       );
     }
 
-    // TOP_ADMIN role check
+    // TOP_ADMIN role check (verified DB identity or hardcoded bootstrap only; no stale custom claim trust)
     function isTopAdmin() {
       return isSignedIn() && (
         isInitialTopAdminUid() ||
-        (request.auth.token.role == 'TOP_ADMIN') ||
         (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
-         get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'TOP_ADMIN' &&
-         get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.status == 'ACTIVE') ||
-        (request.auth.token.email != null &&
-         exists(/databases/$(database)/documents/admins/$(request.auth.token.email)) &&
-         get(/databases/$(database)/documents/admins/$(request.auth.token.email)).data.role == 'TOP_ADMIN' &&
-         get(/databases/$(database)/documents/admins/$(request.auth.token.email)).data.status == 'ACTIVE') ||
+         isActiveAdminRecord(get(/databases/$(database)/documents/admins/$(request.auth.uid)).data) &&
+         'role' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data &&
+         get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'TOP_ADMIN') ||
+        ('email' in request.auth.token &&
+         request.auth.token.email != null &&
+         'email_verified' in request.auth.token &&
+         request.auth.token.email_verified == true &&
+         exists(/databases/$(database)/documents/admins/$(request.auth.token.email.lower())) &&
+         isActiveAdminRecord(get(/databases/$(database)/documents/admins/$(request.auth.token.email.lower())).data) &&
+         'role' in get(/databases/$(database)/documents/admins/$(request.auth.token.email.lower())).data &&
+         get(/databases/$(database)/documents/admins/$(request.auth.token.email.lower())).data.role == 'TOP_ADMIN') ||
         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'TOP_ADMIN')
+         'role' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'TOP_ADMIN' &&
+         isActiveUserDoc(get(/databases/$(database)/documents/users/$(request.auth.uid)).data))
       );
     }
 
     // ADMIN role check
     function isAdmin() {
-      return isTopAdmin() || isAppointedAdmin() || (
-        isSignedIn() && (request.auth.token.role == 'ADMIN' || request.auth.token.role == 'TOP_ADMIN')
-      );
+      return isTopAdmin() || isAppointedAdmin();
     }
 
     function isValidUserPayload(data) {
-      return data.fullName is string && data.fullName.size() <= 100 &&
-        data.email is string && data.email.size() <= 120 &&
-        data.role in ['TOP_ADMIN', 'ADMIN', 'REGISTERED_USER'] &&
+      return 'fullName' in data && data.fullName is string && data.fullName.size() <= 100 &&
+        'email' in data && data.email is string && data.email.size() <= 120 &&
+        'role' in data && data.role in ['TOP_ADMIN', 'ADMIN', 'REGISTERED_USER'] &&
         (!('membershipCategory' in data) || data.membershipCategory == null ||
          data.membershipCategory in ['High School Student', 'College Student', 'Community Individual']) &&
         (!('bio' in data) || data.bio == null || (data.bio is string && data.bio.size() <= 1000)) &&
@@ -95,55 +116,316 @@ service cloud.firestore {
     }
 
     function isValidChallengePayload(data) {
-      return data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
-        data.description is string && data.description.size() > 0 && data.description.size() <= 10000 &&
-        data.pointsReward is number && data.pointsReward >= 0 &&
-        data.status in ['ACTIVE', 'UPCOMING', 'COMPLETED', 'INACTIVE'] &&
+      return 'title' in data && data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
+        'description' in data && data.description is string && data.description.size() > 0 && data.description.size() <= 10000 &&
+        'pointsReward' in data && data.pointsReward is number && data.pointsReward >= 0 &&
+        'status' in data && data.status in ['ACTIVE', 'UPCOMING', 'COMPLETED', 'INACTIVE'] &&
         (!('eligibleCategories' in data) || data.eligibleCategories == null || (data.eligibleCategories is list && data.eligibleCategories.size() <= 3)) &&
         (!('peerReviewEnabled' in data) || data.peerReviewEnabled == null || data.peerReviewEnabled is bool);
     }
 
-    // Users Collection (Public read for Leaderboard impact ranking & member profile inspection)
+    function isValidAdminPayload(data) {
+      return 'userId' in data && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
+        'email' in data && data.email is string && data.email.size() > 0 && data.email.size() <= 120 &&
+        'role' in data && data.role in ['TOP_ADMIN', 'ADMIN'] &&
+        'status' in data && data.status in ['ACTIVE', 'INACTIVE'] &&
+        (!('name' in data) || (data.name is string && data.name.size() <= 100));
+    }
+
+    function isValidPointsLedgerPayload(data) {
+      return 'userId' in data && data.userId is string && isValidId(data.userId) &&
+        'submissionId' in data && data.submissionId is string && isValidId(data.submissionId) &&
+        'actorId' in data && data.actorId is string && data.actorId == request.auth.uid &&
+        'type' in data && data.type in ['AWARD', 'ADJUSTMENT', 'REVERSAL', 'RESTORE'] &&
+        'pointsDelta' in data && data.pointsDelta is number && data.pointsDelta >= -10000 && data.pointsDelta <= 10000 &&
+        'balanceBefore' in data && data.balanceBefore is number && data.balanceBefore >= 0 &&
+        'balanceAfter' in data && data.balanceAfter is number && data.balanceAfter >= 0 &&
+        'reason' in data && data.reason is string && data.reason.size() <= 500 &&
+        'createdAt' in data && data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    function isValidNotificationPayload(data) {
+      return 'userId' in data && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
+        'title' in data && data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
+        'message' in data && data.message is string && data.message.size() > 0 && data.message.size() <= 1000 &&
+        'type' in data && data.type is string && data.type.size() > 0 && data.type.size() <= 64 &&
+        'read' in data && data.read is bool &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+        (!('readBy' in data) || data.readBy is list);
+    }
+
+    function isTargetAdminUser(uid) {
+      return (exists(/databases/$(database)/documents/admins/$(uid)) &&
+              isActiveAdminRecord(get(/databases/$(database)/documents/admins/$(uid)).data)) ||
+        (exists(/databases/$(database)/documents/users/$(uid)) &&
+         'role' in get(/databases/$(database)/documents/users/$(uid)).data &&
+         get(/databases/$(database)/documents/users/$(uid)).data.role in ['ADMIN', 'TOP_ADMIN'] &&
+         isActiveUserDoc(get(/databases/$(database)/documents/users/$(uid)).data));
+    }
+
+    function isAuthorizedMemberNotification(data) {
+      return (
+        // 1. Author broadcasting alert for their own newly published community post
+        (data.userId == 'ALL' &&
+         data.type == 'COMMUNITY_POST' &&
+         'metadata' in data && data.metadata is map &&
+         'postId' in data.metadata && isValidId(data.metadata.postId) &&
+         exists(/databases/$(database)/documents/communityPosts/$(data.metadata.postId)) &&
+         'userId' in get(/databases/$(database)/documents/communityPosts/$(data.metadata.postId)).data &&
+         get(/databases/$(database)/documents/communityPosts/$(data.metadata.postId)).data.userId == request.auth.uid) ||
+        // 2. Signed-in member triggering lifecycle alert for an existing non-inactive challenge
+        (data.userId == 'ALL' &&
+         data.type in ['CHALLENGE_EXPIRED', 'CHALLENGE_EXPIRING_SOON'] &&
+         'metadata' in data && data.metadata is map &&
+         'challengeId' in data.metadata && isValidId(data.metadata.challengeId) &&
+         exists(/databases/$(database)/documents/challenges/$(data.metadata.challengeId)) &&
+         'status' in get(/databases/$(database)/documents/challenges/$(data.metadata.challengeId)).data &&
+         get(/databases/$(database)/documents/challenges/$(data.metadata.challengeId)).data.status != 'INACTIVE') ||
+        // 3. Proof submitter notifying self or an active administrator about their own submission
+        (data.type in ['ACTION_SUBMITTED', 'PEER_REVIEW_OBLIGATION'] &&
+         'metadata' in data && data.metadata is map &&
+         'submissionId' in data.metadata && isValidId(data.metadata.submissionId) &&
+         exists(/databases/$(database)/documents/submissions/$(data.metadata.submissionId)) &&
+         'userId' in get(/databases/$(database)/documents/submissions/$(data.metadata.submissionId)).data &&
+         get(/databases/$(database)/documents/submissions/$(data.metadata.submissionId)).data.userId == request.auth.uid &&
+         (data.userId == request.auth.uid ||
+          (data.type == 'ACTION_SUBMITTED' && isTargetAdminUser(data.userId)))) ||
+        // 4. Peer reviewer notifying submission owner after casting a real peer review vote
+        (data.userId != request.auth.uid &&
+         data.type in ['POINTS_AWARDED', 'ACTION_REJECTED', 'PEER_REVIEW_OBLIGATION'] &&
+         'metadata' in data && data.metadata is map &&
+         'submissionId' in data.metadata && isValidId(data.metadata.submissionId) &&
+         exists(/databases/$(database)/documents/submissions/$(data.metadata.submissionId)) &&
+         'userId' in get(/databases/$(database)/documents/submissions/$(data.metadata.submissionId)).data &&
+         get(/databases/$(database)/documents/submissions/$(data.metadata.submissionId)).data.userId == data.userId &&
+         exists(/databases/$(database)/documents/peerReviews/$(data.metadata.submissionId + '_' + request.auth.uid))) ||
+        // 5. Reviewer notifying self when completing 5 peer reviews unlocks held challenge points
+        (data.userId == request.auth.uid &&
+         data.type == 'POINTS_AWARDED' &&
+         'metadata' in data && data.metadata is map &&
+         'challengeId' in data.metadata && isValidId(data.metadata.challengeId) &&
+         exists(/databases/$(database)/documents/challenges/$(data.metadata.challengeId)))
+      );
+    }
+
+    function isValidCommunityPostPayload(data) {
+      return 'userId' in data && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
+        'title' in data && data.title is string && data.title.size() > 0 && data.title.size() <= 300 &&
+        'content' in data && data.content is string && data.content.size() > 0 && data.content.size() <= 10000 &&
+        'category' in data && data.category in ['CAMPAIGN', 'DISCUSSION', 'ACHIEVEMENT', 'INITIATIVE'] &&
+        (!('imageUrl' in data) || data.imageUrl == null || (data.imageUrl is string && data.imageUrl.size() <= 2048)) &&
+        (!('videoUrl' in data) || data.videoUrl == null || (data.videoUrl is string && data.videoUrl.size() <= 2048)) &&
+        (!('cloudinaryPublicId' in data) || data.cloudinaryPublicId == null || (data.cloudinaryPublicId is string && data.cloudinaryPublicId.size() <= 256));
+    }
+
+    function isValidSingleInitialReaction(reactionsMap, emoji, uid) {
+      return !(emoji in reactionsMap) || (
+        reactionsMap[emoji] is list &&
+        reactionsMap[emoji].size() == 1 &&
+        reactionsMap[emoji][0] == uid
+      );
+    }
+
+    function isValidSingleReactionChange(existingReactions, incomingReactions, emoji, uid) {
+      return (
+        (!(emoji in existingReactions) && !(emoji in incomingReactions)) ||
+        (!(emoji in existingReactions) &&
+         (emoji in incomingReactions) &&
+         incomingReactions[emoji] is list &&
+         incomingReactions[emoji].size() == 1 &&
+         incomingReactions[emoji][0] == uid) ||
+        ((emoji in existingReactions) &&
+         (emoji in incomingReactions) &&
+         existingReactions[emoji] is list &&
+         incomingReactions[emoji] is list &&
+         (incomingReactions[emoji] == existingReactions[emoji] ||
+          (!(uid in existingReactions[emoji]) &&
+           (uid in incomingReactions[emoji]) &&
+           incomingReactions[emoji].size() == existingReactions[emoji].size() + 1 &&
+           incomingReactions[emoji].toSet().difference(existingReactions[emoji].toSet()).hasOnly([uid])) ||
+          ((uid in existingReactions[emoji]) &&
+           !(uid in incomingReactions[emoji]) &&
+           existingReactions[emoji].size() == incomingReactions[emoji].size() + 1 &&
+           existingReactions[emoji].toSet().difference(incomingReactions[emoji].toSet()).hasOnly([uid]))))
+      );
+    }
+
+    function reactionListCount(reactionsMap, emoji) {
+      return (emoji in reactionsMap && reactionsMap[emoji] is list) ? reactionsMap[emoji].size() : 0;
+    }
+
+    function reactionTotalCount(reactionsMap) {
+      return reactionListCount(reactionsMap, '👍') +
+        reactionListCount(reactionsMap, '❤️') +
+        reactionListCount(reactionsMap, '🌱') +
+        reactionListCount(reactionsMap, '👏') +
+        reactionListCount(reactionsMap, '🔥');
+    }
+
+    function isValidReactionUpdate(existingDoc, incomingDoc, uid) {
+      return 'reactions' in incomingDoc &&
+        incomingDoc.reactions is map &&
+        incomingDoc.reactions.keys().hasOnly(['👍', '❤️', '🌱', '👏', '🔥']) &&
+        'likesCount' in incomingDoc &&
+        incomingDoc.likesCount is int &&
+        incomingDoc.likesCount >= 0 &&
+        incomingDoc.likesCount == reactionTotalCount(incomingDoc.reactions) &&
+        ((!('reactions' in existingDoc) &&
+          isValidSingleInitialReaction(incomingDoc.reactions, '👍', uid) &&
+          isValidSingleInitialReaction(incomingDoc.reactions, '❤️', uid) &&
+          isValidSingleInitialReaction(incomingDoc.reactions, '🌱', uid) &&
+          isValidSingleInitialReaction(incomingDoc.reactions, '👏', uid) &&
+          isValidSingleInitialReaction(incomingDoc.reactions, '🔥', uid)) ||
+         ('reactions' in existingDoc &&
+          existingDoc.reactions is map &&
+          isValidSingleReactionChange(existingDoc.reactions, incomingDoc.reactions, '👍', uid) &&
+          isValidSingleReactionChange(existingDoc.reactions, incomingDoc.reactions, '❤️', uid) &&
+          isValidSingleReactionChange(existingDoc.reactions, incomingDoc.reactions, '🌱', uid) &&
+          isValidSingleReactionChange(existingDoc.reactions, incomingDoc.reactions, '👏', uid) &&
+          isValidSingleReactionChange(existingDoc.reactions, incomingDoc.reactions, '🔥', uid)));
+    }
+
+    // Users Collection (Authenticated reads only — blocks unauthenticated public PII scraping)
     match /users/{userId} {
-      allow get, list: if true;
-      allow create: if isSignedIn() && isValidUserPayload(incoming()) && (
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() && isValidId(userId) && isValidUserPayload(incoming()) && (
         isTopAdmin() ||
         (request.auth.uid == userId &&
-         (incoming().role == 'REGISTERED_USER' || isInitialTopAdminUid()) &&
+         (incoming().role == 'REGISTERED_USER' ||
+          (isInitialTopAdminUid() && incoming().role == 'TOP_ADMIN') ||
+          (isAppointedAdmin() && incoming().role == 'ADMIN')) &&
          (!('verifiedPoints' in incoming()) || incoming().verifiedPoints == 0))
       );
-      allow update: if isSignedIn() && isValidUserPayload(incoming()) && (
-        isAdmin() ||
+      allow update: if isSignedIn() && (
+        isTopAdmin() ||
+        // Regular Admins: impact stats & missing-profile reconciliation (covers reviewing another admin's submission or legacy skeleton docs; forbids role/privilege changes)
+        (isAdmin() &&
+         incoming().diff(existing()).affectedKeys().hasOnly([
+           'verifiedPoints', 'verifiedActionsCount', 'verifiedReusableBagUses',
+           'verifiedBagsAvoided', 'verifiedCo2eAvoidedGramsMin', 'verifiedCo2eAvoidedGramsMax',
+           'fullName', 'profileImageUrl', 'membershipCategory', 'updatedAt'
+         ]) &&
+         (!('verifiedPoints' in incoming()) || (incoming().verifiedPoints is number && incoming().verifiedPoints >= 0)) &&
+         (!('verifiedActionsCount' in incoming()) || (incoming().verifiedActionsCount is number && incoming().verifiedActionsCount >= 0)) &&
+         (!('verifiedReusableBagUses' in incoming()) || (incoming().verifiedReusableBagUses is number && incoming().verifiedReusableBagUses >= 0)) &&
+         (!('verifiedBagsAvoided' in incoming()) || (incoming().verifiedBagsAvoided is number && incoming().verifiedBagsAvoided >= 0)) &&
+         (!('verifiedCo2eAvoidedGramsMin' in incoming()) || (incoming().verifiedCo2eAvoidedGramsMin is number && incoming().verifiedCo2eAvoidedGramsMin >= 0)) &&
+         (!('verifiedCo2eAvoidedGramsMax' in incoming()) || (incoming().verifiedCo2eAvoidedGramsMax is number && incoming().verifiedCo2eAvoidedGramsMax >= 0)) &&
+         (!('fullName' in incoming()) || (incoming().fullName is string && incoming().fullName.size() <= 100)) &&
+         (!('membershipCategory' in incoming()) || incoming().membershipCategory == null ||
+          incoming().membershipCategory in ['High School Student', 'College Student', 'Community Individual'])) ||
+        // Regular Admins may moderate non-TOP_ADMIN accountStatus without modifying roles or points
+        (isAdmin() &&
+         'role' in existing() &&
+         existing().role != 'TOP_ADMIN' &&
+         isValidUserPayload(incoming()) &&
+         incoming().role == existing().role &&
+         incoming().diff(existing()).affectedKeys().hasOnly(['accountStatus', 'updatedAt']) &&
+         'accountStatus' in incoming() &&
+         incoming().accountStatus in ['ACTIVE', 'INACTIVE', 'SUSPENDED']) ||
         // Self profile/onboarding/push update without escalating role or editing verifiedPoints
         (isOwner(userId) &&
+         isValidUserPayload(incoming()) &&
+         'role' in existing() &&
          incoming().role == existing().role &&
          incoming().diff(existing()).affectedKeys().hasOnly([
            'fullName', 'profileImageUrl', 'avatarUrl', 'bio',
            'membershipCategory', 'termsAccepted', 'termsVersion', 'termsAcceptedAt',
            'fcmTokens', 'pushNotificationsEnabled', 'updatedAt', 'firebaseUid'
          ])) ||
-        // Atomic peer-review points/impact update when 4th/5th review finalizes another member's score
+        // Owner push-token sync/removal on legacy/skeleton docs before full profile repair completes
+        (request.auth.uid == userId &&
+         incoming().diff(existing()).affectedKeys().hasOnly([
+           'fcmTokens', 'pushNotificationsEnabled', 'updatedAt'
+         ]) &&
+         (!('fcmTokens' in incoming()) || incoming().fcmTokens is list) &&
+         (!('pushNotificationsEnabled' in incoming()) || incoming().pushNotificationsEnabled is bool)) ||
+        // Self-healing update when an existing users/{uid} doc lacks required metadata (e.g. skeleton doc from push registration)
+        (request.auth.uid == userId &&
+         isValidUserPayload(incoming()) &&
+         (!('role' in existing()) || !(existing().role in ['TOP_ADMIN', 'ADMIN', 'REGISTERED_USER']) ||
+          !('email' in existing()) || existing().email == null || existing().email == '' ||
+          !('fullName' in existing()) || existing().fullName == null || existing().fullName == '') &&
+         (((!('role' in existing()) || !(existing().role in ['TOP_ADMIN', 'ADMIN', 'REGISTERED_USER'])) &&
+           (incoming().role == 'REGISTERED_USER' ||
+            (isInitialTopAdminUid() && incoming().role == 'TOP_ADMIN') ||
+            (isAppointedAdmin() && incoming().role == 'ADMIN'))) ||
+          ('role' in existing() && existing().role in ['TOP_ADMIN', 'ADMIN', 'REGISTERED_USER'] && incoming().role == existing().role)) &&
+         (('email' in existing() && existing().email is string && existing().email != '' && incoming().email == existing().email) ||
+          ((!('email' in existing()) || existing().email == null || existing().email == '') &&
+           (!('email' in request.auth.token) || request.auth.token.email == null ||
+            incoming().email == request.auth.token.email ||
+            incoming().email == request.auth.token.email.lower()))) &&
+         (!('verifiedPoints' in incoming()) ||
+          ('verifiedPoints' in existing() && incoming().verifiedPoints == existing().verifiedPoints) ||
+          (!('verifiedPoints' in existing()) && incoming().verifiedPoints == 0)) &&
+         (!('accountStatus' in existing()) || existing().accountStatus == null || existing().accountStatus == '' ?
+          (!incoming().diff(existing()).affectedKeys().hasAny(['accountStatus']) || incoming().accountStatus == 'ACTIVE') :
+          !incoming().diff(existing()).affectedKeys().hasAny(['accountStatus'])) &&
+         incoming().diff(existing()).affectedKeys().hasOnly([
+           'fullName', 'email', 'role', 'accountStatus', 'createdAt',
+           'profileImageUrl', 'avatarUrl', 'bio',
+           'membershipCategory', 'termsAccepted', 'termsVersion', 'termsAcceptedAt',
+           'fcmTokens', 'pushNotificationsEnabled', 'updatedAt', 'firebaseUid'
+         ])) ||
+        // Atomic peer-review points/impact update strictly bound to a real submission & reviewer vote
         (request.auth.uid != userId &&
+         isValidUserPayload(incoming()) &&
+         'role' in existing() &&
+         incoming().role == existing().role &&
          incoming().diff(existing()).affectedKeys().hasOnly([
            'verifiedPoints', 'verifiedActionsCount', 'verifiedReusableBagUses',
-           'verifiedBagsAvoided', 'verifiedCo2eAvoidedGramsMin', 'verifiedCo2eAvoidedGramsMax'
+           'verifiedBagsAvoided', 'verifiedCo2eAvoidedGramsMin', 'verifiedCo2eAvoidedGramsMax',
+           'lastPeerCreditedSubmissionId'
          ]) &&
-         incoming().verifiedPoints >= 0) ||
+         'lastPeerCreditedSubmissionId' in incoming() &&
+         incoming().lastPeerCreditedSubmissionId is string &&
+         isValidId(incoming().lastPeerCreditedSubmissionId) &&
+         exists(/databases/$(database)/documents/submissions/$(incoming().lastPeerCreditedSubmissionId)) &&
+         'userId' in get(/databases/$(database)/documents/submissions/$(incoming().lastPeerCreditedSubmissionId)).data &&
+         get(/databases/$(database)/documents/submissions/$(incoming().lastPeerCreditedSubmissionId)).data.userId == userId &&
+         existsAfter(/databases/$(database)/documents/peerReviews/$(incoming().lastPeerCreditedSubmissionId + '_' + request.auth.uid)) &&
+         'pointsEntitlementStatus' in getAfter(/databases/$(database)/documents/submissions/$(incoming().lastPeerCreditedSubmissionId)).data &&
+         getAfter(/databases/$(database)/documents/submissions/$(incoming().lastPeerCreditedSubmissionId)).data.pointsEntitlementStatus in ['CREDITED', 'NONE'] &&
+         'creditedPoints' in getAfter(/databases/$(database)/documents/submissions/$(incoming().lastPeerCreditedSubmissionId)).data &&
+         getAfter(/databases/$(database)/documents/submissions/$(incoming().lastPeerCreditedSubmissionId)).data.creditedPoints is number &&
+         'verifiedPoints' in incoming() &&
+         incoming().verifiedPoints is number &&
+         incoming().verifiedPoints >= 0 &&
+         ((!('verifiedPoints' in existing()) &&
+           incoming().verifiedPoints <= getAfter(/databases/$(database)/documents/submissions/$(incoming().lastPeerCreditedSubmissionId)).data.creditedPoints) ||
+          ('verifiedPoints' in existing() &&
+           existing().verifiedPoints is number &&
+           incoming().verifiedPoints <= existing().verifiedPoints + getAfter(/databases/$(database)/documents/submissions/$(incoming().lastPeerCreditedSubmissionId)).data.creditedPoints))) ||
         // Atomic self-unlock when completing 5th peer review releases own PENDING_OBLIGATION submission
         (request.auth.uid == userId &&
+         isValidUserPayload(incoming()) &&
+         'role' in existing() &&
          incoming().role == existing().role &&
          incoming().diff(existing()).affectedKeys().hasOnly([
            'verifiedPoints', 'verifiedActionsCount', 'verifiedReusableBagUses',
            'verifiedBagsAvoided', 'verifiedCo2eAvoidedGramsMin', 'verifiedCo2eAvoidedGramsMax',
            'lastReleasedSubmissionId'
          ]) &&
+         'lastReleasedSubmissionId' in incoming() &&
          incoming().lastReleasedSubmissionId is string &&
          isValidId(incoming().lastReleasedSubmissionId) &&
          exists(/databases/$(database)/documents/submissions/$(incoming().lastReleasedSubmissionId)) &&
+         'userId' in get(/databases/$(database)/documents/submissions/$(incoming().lastReleasedSubmissionId)).data &&
          get(/databases/$(database)/documents/submissions/$(incoming().lastReleasedSubmissionId)).data.userId == request.auth.uid &&
+         'pointsEntitlementStatus' in get(/databases/$(database)/documents/submissions/$(incoming().lastReleasedSubmissionId)).data &&
          get(/databases/$(database)/documents/submissions/$(incoming().lastReleasedSubmissionId)).data.pointsEntitlementStatus == 'PENDING_OBLIGATION' &&
+         'pointsEntitlementStatus' in getAfter(/databases/$(database)/documents/submissions/$(incoming().lastReleasedSubmissionId)).data &&
          getAfter(/databases/$(database)/documents/submissions/$(incoming().lastReleasedSubmissionId)).data.pointsEntitlementStatus in ['CREDITED', 'NONE'] &&
-         incoming().verifiedPoints >= existing().verifiedPoints)
+         'verifiedPoints' in incoming() &&
+         incoming().verifiedPoints is number &&
+         ((!('verifiedPoints' in existing()) &&
+           incoming().verifiedPoints >= 0 &&
+           incoming().verifiedPoints <= 10000) ||
+          ('verifiedPoints' in existing() &&
+           existing().verifiedPoints is number &&
+           incoming().verifiedPoints >= existing().verifiedPoints &&
+           incoming().verifiedPoints <= existing().verifiedPoints + 10000)))
       );
       allow delete: if isTopAdmin();
     }
@@ -153,23 +435,49 @@ service cloud.firestore {
       // Top Admin and Active Admins read all; users read their own; signed-in peers read peer-review-enabled submissions
       allow get, list: if isSignedIn() && (
         isAdmin() ||
-        existing().userId == request.auth.uid ||
-        existing().peerReviewEnabled == true
+        ('userId' in existing() && existing().userId == request.auth.uid) ||
+        ('peerReviewEnabled' in existing() && existing().peerReviewEnabled == true) ||
+        ('submissionCategory' in existing() && existing().submissionCategory == 'PERSONAL' && !('peerReviewEnabled' in existing()))
       );
-      // Authenticated users create submission with initial PENDING state and 0 awarded/credited points
+      // Authenticated users create submission with initial PENDING state and 0 awarded/credited/peer counts
       allow create: if isSignedIn() &&
-        incoming().userId == request.auth.uid &&
-        incoming().status == 'PENDING' &&
+        isValidId(submissionId) &&
+        'userId' in incoming() && incoming().userId == request.auth.uid &&
+        'status' in incoming() && incoming().status == 'PENDING' &&
         (!('pointsAwarded' in incoming()) || incoming().pointsAwarded == 0) &&
         (!('creditedPoints' in incoming()) || incoming().creditedPoints == 0) &&
-        incoming().description is string && incoming().description.size() <= 2000;
-      // Admins review/override; peers cast bounded peer-review updates on other users' peer-review submissions
+        (!('calculatedPeerPoints' in incoming()) || incoming().calculatedPeerPoints == 0) &&
+        (!('currentPointsEntitlement' in incoming()) || incoming().currentPointsEntitlement == 0) &&
+        (!('peerReviewCompletedCount' in incoming()) || incoming().peerReviewCompletedCount == 0) &&
+        (!('peerReviewApprovalCount' in incoming()) || incoming().peerReviewApprovalCount == 0) &&
+        (!('peerReviewRejectionCount' in incoming()) || incoming().peerReviewRejectionCount == 0) &&
+        (!('pointsEntitlementStatus' in incoming()) || incoming().pointsEntitlementStatus == 'NONE') &&
+        'description' in incoming() && incoming().description is string && incoming().description.size() <= 2000;
+      // Admins review/override; peers cast bounded atomic peer-review updates on other users' peer-review submissions
       allow update: if isSignedIn() && (
         isAdmin() ||
-        (existing().userId != request.auth.uid &&
-         existing().peerReviewEnabled == true &&
-         existing().peerReviewStatus != 'OVERRIDDEN' &&
+        ('userId' in existing() && existing().userId != request.auth.uid &&
+         (('peerReviewEnabled' in existing() && existing().peerReviewEnabled == true) ||
+          ('submissionCategory' in existing() && existing().submissionCategory == 'PERSONAL' && !('peerReviewEnabled' in existing()))) &&
+         (!('peerReviewStatus' in existing()) || existing().peerReviewStatus != 'OVERRIDDEN') &&
+         !exists(/databases/$(database)/documents/peerReviews/$(submissionId + '_' + request.auth.uid)) &&
+         existsAfter(/databases/$(database)/documents/peerReviews/$(submissionId + '_' + request.auth.uid)) &&
+         'peerReviewCompletedCount' in incoming() &&
+         incoming().peerReviewCompletedCount is number &&
          incoming().peerReviewCompletedCount <= 5 &&
+         ((!('peerReviewCompletedCount' in existing()) && incoming().peerReviewCompletedCount == 1) ||
+          ('peerReviewCompletedCount' in existing() &&
+           existing().peerReviewCompletedCount is number &&
+           incoming().peerReviewCompletedCount == existing().peerReviewCompletedCount + 1)) &&
+         'creditedPoints' in incoming() && incoming().creditedPoints is number && incoming().creditedPoints >= 0 &&
+         'pointsAwarded' in incoming() && incoming().pointsAwarded is number && incoming().pointsAwarded >= 0 &&
+         ((!('originalChallengePoints' in existing()) &&
+           incoming().creditedPoints <= 100 &&
+           (!('calculatedPeerPoints' in incoming()) || (incoming().calculatedPeerPoints is number && incoming().calculatedPeerPoints <= 100))) ||
+          ('originalChallengePoints' in existing() &&
+           existing().originalChallengePoints is number &&
+           incoming().creditedPoints <= existing().originalChallengePoints &&
+           (!('calculatedPeerPoints' in incoming()) || (incoming().calculatedPeerPoints is number && incoming().calculatedPeerPoints <= existing().originalChallengePoints)))) &&
          incoming().diff(existing()).affectedKeys().hasOnly([
            'status', 'peerReviewVotes', 'peerReviewCompletedCount',
            'peerReviewApprovalCount', 'peerReviewRejectionCount',
@@ -181,15 +489,18 @@ service cloud.firestore {
            'co2eMinCredited', 'co2eMaxCredited'
          ])) ||
         // Atomic self-release of own PENDING_OBLIGATION submission when completing 5th peer review
-        (existing().userId == request.auth.uid &&
-         existing().peerReviewEnabled == true &&
-         existing().peerReviewStatus == 'AWAITING_OBLIGATION' &&
-         existing().pointsEntitlementStatus == 'PENDING_OBLIGATION' &&
-         existing().peerReviewCompletedCount >= 4 &&
-         existing().peerReviewStatus != 'OVERRIDDEN' &&
-         incoming().peerReviewStatus in ['INITIAL_CALCULATED', 'FINALIZED'] &&
-         incoming().pointsEntitlementStatus in ['CREDITED', 'NONE'] &&
-         incoming().creditedPoints == existing().calculatedPeerPoints &&
+        ('userId' in existing() && existing().userId == request.auth.uid &&
+         'peerReviewEnabled' in existing() && existing().peerReviewEnabled == true &&
+         'peerReviewStatus' in existing() && existing().peerReviewStatus == 'AWAITING_OBLIGATION' &&
+         'pointsEntitlementStatus' in existing() && existing().pointsEntitlementStatus == 'PENDING_OBLIGATION' &&
+         'peerReviewCompletedCount' in existing() && existing().peerReviewCompletedCount >= 4 &&
+         'calculatedPeerPoints' in existing() && existing().calculatedPeerPoints is number &&
+         'peerReviewStatus' in incoming() && incoming().peerReviewStatus in ['INITIAL_CALCULATED', 'FINALIZED'] &&
+         'pointsEntitlementStatus' in incoming() && incoming().pointsEntitlementStatus in ['CREDITED', 'NONE'] &&
+         'creditedPoints' in incoming() && incoming().creditedPoints == existing().calculatedPeerPoints &&
+         'pointsAwarded' in incoming() && incoming().pointsAwarded == existing().calculatedPeerPoints &&
+         incoming().creditedPoints >= 0 &&
+         incoming().creditedPoints <= 10000 &&
          incoming().diff(existing()).affectedKeys().hasOnly([
            'status', 'peerReviewStatus', 'pointsEntitlementStatus',
            'creditedPoints', 'currentPointsEntitlement', 'pointsAwarded',
@@ -201,61 +512,93 @@ service cloud.firestore {
       allow delete: if isTopAdmin();
     }
 
-    // Peer Reviews Votes Collection (Immutable, 1 per reviewer per submission, no self-review)
+    // Peer Reviews Votes Collection (Immutable, strictly 1 per reviewer per submission, no self-review)
     match /peerReviews/{voteId} {
       allow get, list: if isSignedIn();
       allow create: if isSignedIn() &&
         isValidId(voteId) &&
-        incoming().reviewerId == request.auth.uid &&
-        incoming().submissionId is string &&
-        incoming().submissionId.size() <= 128 &&
-        incoming().decision in ['APPROVE', 'REJECT'] &&
+        'reviewerId' in incoming() && incoming().reviewerId == request.auth.uid &&
+        'submissionId' in incoming() && incoming().submissionId is string && isValidId(incoming().submissionId) &&
+        voteId == incoming().submissionId + '_' + request.auth.uid &&
+        'decision' in incoming() && incoming().decision in ['APPROVE', 'REJECT'] &&
         (!('comment' in incoming()) || (incoming().comment is string && incoming().comment.size() <= 500)) &&
         !exists(/databases/$(database)/documents/peerReviews/$(voteId)) &&
         exists(/databases/$(database)/documents/submissions/$(incoming().submissionId)) &&
-        get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.userId != request.auth.uid;
+        'userId' in get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data &&
+        get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.userId != request.auth.uid &&
+        (('peerReviewEnabled' in get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data &&
+          get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.peerReviewEnabled == true) ||
+         ('submissionCategory' in get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data &&
+          get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.submissionCategory == 'PERSONAL' &&
+          !('peerReviewEnabled' in get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data)));
       allow update, delete: if false;
     }
 
-    // Transactional Points Ledger (Immutable audit & anti-duplication log)
+    // Transactional Points Ledger (Immutable audit log; non-admins strictly bound to real atomic peer review/unlock)
     match /pointsLedger/{txId} {
-      allow get, list: if isSignedIn() && (isAdmin() || existing().userId == request.auth.uid);
+      allow get, list: if isSignedIn() && (isAdmin() || ('userId' in existing() && existing().userId == request.auth.uid));
       allow create: if isSignedIn() &&
         isValidId(txId) &&
-        incoming().type in ['AWARD', 'ADJUSTMENT', 'REVERSAL', 'RESTORE'] &&
-        incoming().pointsDelta is number &&
-        (isAdmin() || incoming().type in ['AWARD', 'ADJUSTMENT']);
+        isValidPointsLedgerPayload(incoming()) && (
+          isAdmin() ||
+          (incoming().type in ['AWARD', 'ADJUSTMENT'] &&
+           exists(/databases/$(database)/documents/submissions/$(incoming().submissionId)) &&
+           'userId' in get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data &&
+           get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.userId == incoming().userId &&
+           ((incoming().userId != request.auth.uid &&
+             existsAfter(/databases/$(database)/documents/peerReviews/$(incoming().submissionId + '_' + request.auth.uid)) &&
+             'pointsEntitlementStatus' in getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data &&
+             getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.pointsEntitlementStatus == 'CREDITED' &&
+             'calculatedPeerPoints' in getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data &&
+             getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.calculatedPeerPoints is number &&
+             incoming().pointsDelta <= getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.calculatedPeerPoints) ||
+            (incoming().userId == request.auth.uid &&
+             incoming().type == 'AWARD' &&
+             'pointsEntitlementStatus' in get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data &&
+             get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.pointsEntitlementStatus == 'PENDING_OBLIGATION' &&
+             'pointsEntitlementStatus' in getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data &&
+             getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.pointsEntitlementStatus == 'CREDITED' &&
+             'creditedPoints' in getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data &&
+             incoming().pointsDelta == getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.creditedPoints)))
+        );
       allow update, delete: if false;
     }
 
-    // Notifications Collection (User-scoped or ALL broadcast; users may only toggle read status)
+    // Notifications Collection (Verified member event creation or Admin; users may only toggle read state)
     match /notifications/{notificationId} {
       allow get, list: if isSignedIn() && (
         isAdmin() ||
-        existing().userId == request.auth.uid ||
-        existing().userId == 'ALL'
+        ('userId' in existing() && (existing().userId == request.auth.uid || existing().userId == 'ALL'))
       );
       allow create: if isSignedIn() &&
-        incoming().title is string && incoming().title.size() <= 200 &&
-        incoming().message is string && incoming().message.size() <= 1000 &&
-        incoming().read is bool;
-      allow update: if isSignedIn() &&
-        (isAdmin() || existing().userId == request.auth.uid || existing().userId == 'ALL') &&
-        (isAdmin() || incoming().diff(existing()).affectedKeys().hasOnly(['read', 'readBy']));
+        isValidId(notificationId) &&
+        isValidNotificationPayload(incoming()) &&
+        (isAdmin() || isAuthorizedMemberNotification(incoming()));
+      allow update: if isSignedIn() && (
+        isAdmin() ||
+        ('userId' in existing() && existing().userId == request.auth.uid &&
+         incoming().diff(existing()).affectedKeys().hasOnly(['read', 'readBy']) &&
+         'read' in incoming() && incoming().read is bool &&
+         (!('readBy' in incoming()) || incoming().readBy is list)) ||
+        ('userId' in existing() && existing().userId == 'ALL' &&
+         incoming().diff(existing()).affectedKeys().hasOnly(['readBy']) &&
+         'readBy' in incoming() && incoming().readBy is list)
+      );
       allow delete: if isTopAdmin();
     }
 
     // FCM Push Tokens (Strictly owner-scoped or Top Admin)
     match /pushTokens/{tokenId} {
-      allow get, list: if isSignedIn() && (existing().userId == request.auth.uid || isTopAdmin());
+      allow get, list: if isSignedIn() && (('userId' in existing() && existing().userId == request.auth.uid) || isTopAdmin());
       allow create: if isSignedIn() &&
-        incoming().userId == request.auth.uid &&
-        incoming().token is string && incoming().token.size() <= 2048;
+        tokenId is string && tokenId.size() > 0 && tokenId.size() <= 200 && tokenId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        'userId' in incoming() && incoming().userId == request.auth.uid &&
+        'token' in incoming() && incoming().token is string && incoming().token.size() >= 20 && incoming().token.size() <= 2048;
       allow update: if isSignedIn() &&
-        existing().userId == request.auth.uid &&
-        incoming().userId == request.auth.uid &&
-        incoming().token is string && incoming().token.size() <= 2048;
-      allow delete: if isSignedIn() && (existing().userId == request.auth.uid || isTopAdmin());
+        'userId' in existing() && existing().userId == request.auth.uid &&
+        'userId' in incoming() && incoming().userId == request.auth.uid &&
+        'token' in incoming() && incoming().token is string && incoming().token.size() >= 20 && incoming().token.size() <= 2048;
+      allow delete: if isSignedIn() && (('userId' in existing() && existing().userId == request.auth.uid) || isTopAdmin());
     }
 
     // Challenges (Public read; Top Admin full write; Regular Admin cannot toggle peerReviewEnabled)
@@ -269,7 +612,7 @@ service cloud.firestore {
         isTopAdmin() ||
         (isAdmin() && !incoming().diff(existing()).affectedKeys().hasAny(['peerReviewEnabled'])) ||
         (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'endDate', 'expiredAt']) &&
-         incoming().status == 'COMPLETED')
+         'status' in incoming() && incoming().status == 'COMPLETED')
       );
       allow delete: if isTopAdmin();
     }
@@ -280,10 +623,11 @@ service cloud.firestore {
       allow write: if isTopAdmin();
     }
 
-    // Admins Roster (Read by signed in members to verify clearance, write strictly by Top Admin)
+    // Admins Roster (Read by signed in members to verify clearance; write strictly by Top Admin with payload validation)
     match /admins/{adminId} {
-      allow read: if isSignedIn();
-      allow write: if isTopAdmin() || (isSignedIn() && isInitialTopAdminUid());
+      allow get, list: if isSignedIn();
+      allow create, update: if isTopAdmin() && isValidAdminPayload(incoming());
+      allow delete: if isTopAdmin();
     }
 
     // Audit Logs (Read by admins, create by admins, immutable - no update or delete)
@@ -293,29 +637,83 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // Community Posts (Public read, authenticated create, admin moderation)
+    // Community Posts (Public read; authenticated create; strict owner/reaction updates; admin moderation)
     match /communityPosts/{postId} {
       allow get, list: if true;
       allow create: if isSignedIn() &&
+        isValidId(postId) &&
+        isValidCommunityPostPayload(incoming()) &&
         incoming().userId == request.auth.uid &&
-        incoming().title is string && incoming().title.size() <= 300 &&
-        incoming().content is string && incoming().content.size() <= 10000;
-      allow update: if isAdmin() ||
-        (isSignedIn() && existing().userId == request.auth.uid) ||
-        (isSignedIn() && incoming().diff(existing()).affectedKeys().hasOnly(['reactions', 'likesCount']));
-      allow delete: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+        (!('isPinned' in incoming()) || incoming().isPinned == false) &&
+        (!('likesCount' in incoming()) || incoming().likesCount == 0) &&
+        (!('reactions' in incoming()) || (incoming().reactions is map && incoming().reactions.size() == 0));
+      allow update: if isSignedIn() && (
+        isAdmin() ||
+        ('userId' in existing() && existing().userId == request.auth.uid &&
+         isValidCommunityPostPayload(incoming()) &&
+         incoming().userId == existing().userId &&
+         incoming().diff(existing()).affectedKeys().hasOnly([
+           'title', 'content', 'category', 'imageUrl', 'videoUrl',
+           'mediaType', 'cloudinaryPublicId', 'reactions', 'likesCount'
+         ]) &&
+         (!incoming().diff(existing()).affectedKeys().hasAny(['reactions', 'likesCount']) ||
+          isValidReactionUpdate(existing(), incoming(), request.auth.uid))) ||
+        (incoming().diff(existing()).affectedKeys().hasOnly(['reactions', 'likesCount']) &&
+         isValidReactionUpdate(existing(), incoming(), request.auth.uid))
+      );
+      allow delete: if isAdmin() || (isSignedIn() && 'userId' in existing() && existing().userId == request.auth.uid);
     }
 
-    // Temporary Auth Handoffs for Android APK / Chrome Google OAuth
+    // Temporary Auth Handoffs for Android APK / Chrome Google OAuth (No list; strict PENDING -> COMPLETED state machine)
     match /auth_handoffs/{handoffId} {
-      allow get, list: if isValidId(handoffId);
-      allow create, update, delete: if isValidId(handoffId);
+      allow get: if isValidId(handoffId) && handoffId.size() >= 16;
+      allow list: if false;
+      allow create: if isValidId(handoffId) && handoffId.size() >= 16 && (
+        (incoming().keys().hasAll(['handoffId', 'status', 'createdAt']) &&
+         incoming().keys().hasOnly(['handoffId', 'status', 'createdAt']) &&
+         incoming().handoffId == handoffId &&
+         incoming().status == 'PENDING' &&
+         incoming().createdAt is string &&
+         incoming().createdAt.size() <= 64) ||
+        (isSignedIn() &&
+         incoming().keys().hasAll(['handoffId', 'status', 'uid', 'token', 'email']) &&
+         incoming().keys().hasOnly([
+           'handoffId', 'status', 'token', 'uid', 'email', 'fullName', 'photoURL', 'completedAt'
+         ]) &&
+         incoming().handoffId == handoffId &&
+         incoming().status == 'COMPLETED' &&
+         incoming().uid == request.auth.uid &&
+         incoming().token is string && incoming().token.size() <= 4096 &&
+         incoming().email is string && incoming().email.size() <= 120 &&
+         (!('fullName' in incoming()) || (incoming().fullName is string && incoming().fullName.size() <= 100)) &&
+         (!('photoURL' in incoming()) || (incoming().photoURL is string && incoming().photoURL.size() <= 2048)) &&
+         (!('completedAt' in incoming()) || (incoming().completedAt is string && incoming().completedAt.size() <= 64)))
+      );
+      allow update: if isSignedIn() &&
+        isValidId(handoffId) &&
+        handoffId.size() >= 16 &&
+        'status' in existing() && existing().status == 'PENDING' &&
+        'handoffId' in incoming() && incoming().handoffId == handoffId &&
+        'status' in incoming() && incoming().status == 'COMPLETED' &&
+        'uid' in incoming() && incoming().uid == request.auth.uid &&
+        'token' in incoming() && incoming().token is string && incoming().token.size() <= 4096 &&
+        'email' in incoming() && incoming().email is string && incoming().email.size() <= 120 &&
+        (!('fullName' in incoming()) || (incoming().fullName is string && incoming().fullName.size() <= 100)) &&
+        (!('photoURL' in incoming()) || (incoming().photoURL is string && incoming().photoURL.size() <= 2048)) &&
+        (!('completedAt' in incoming()) || (incoming().completedAt is string && incoming().completedAt.size() <= 64)) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'handoffId', 'status', 'token', 'uid', 'email', 'fullName', 'photoURL', 'completedAt'
+        ]);
+      allow delete: if isTopAdmin() ||
+        (isSignedIn() && 'uid' in existing() && existing().uid == request.auth.uid) ||
+        (isValidId(handoffId) && handoffId.size() >= 16 && 'status' in existing() && existing().status == 'COMPLETED');
     }
 
-    // Organization & Impact Settings (Public read, write by Admins & Top Admin)
+    // Organization & Impact Settings (Public read for non-sensitive settings; private paymentSettings & all writes strictly Top Admin)
     match /settings/{settingId} {
-      allow get, list: if true;
-      allow write: if isAdmin();
+      allow get: if settingId != 'paymentSettings' || isTopAdmin();
+      allow list: if isTopAdmin();
+      allow write: if isTopAdmin();
     }
 
     // Health / Connection Test

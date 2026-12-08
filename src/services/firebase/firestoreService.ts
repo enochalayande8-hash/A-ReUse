@@ -145,6 +145,13 @@ const OWNER_PROFILE_UPDATE_KEYS = [
   'firebaseUid',
 ] as const;
 
+const VALID_MEMBERSHIP_CATEGORY_SET = new Set([
+  'High School Student',
+  'College Student',
+  'Community Individual',
+]);
+const VALID_USER_ROLE_SET = new Set(['TOP_ADMIN', 'ADMIN', 'REGISTERED_USER']);
+
 const GENERIC_PLACEHOLDER_NAMES = new Set(['user', 'member', 'movement member', '']);
 
 export function isGenericDisplayName(name?: string | null, email?: string | null): boolean {
@@ -198,44 +205,70 @@ export async function saveUserToFirestore(user: User): Promise<void> {
   try {
     const userRef = doc(db, 'users', user.id);
     const existingSnap = await getDoc(userRef).catch(() => null);
+    const cleanEmail = (user.email || auth?.currentUser?.email || '').toLowerCase().trim().slice(0, 120);
+    const validRole = VALID_USER_ROLE_SET.has(user.role) ? user.role : 'REGISTERED_USER';
+    const validCategory =
+      user.membershipCategory && VALID_MEMBERSHIP_CATEGORY_SET.has(user.membershipCategory)
+        ? user.membershipCategory
+        : undefined;
 
     if (!existingSnap || !existingSnap.exists()) {
-      const cleanEmail = (user.email || '').toLowerCase().trim();
       const safeFullName =
         user.fullName && user.fullName.trim()
           ? user.fullName.trim().slice(0, 100)
           : cleanEmail.split('@')[0] || 'Movement Member';
 
-      await setDoc(
-        userRef,
-        stripOversizedDataUrls({
-          fullName: safeFullName,
-          email: cleanEmail,
-          role: user.role || 'REGISTERED_USER',
-          accountStatus: user.accountStatus || 'ACTIVE',
-          createdAt: user.createdAt || new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-          verifiedActionsCount: user.verifiedActionsCount || 0,
-          verifiedPoints: user.verifiedPoints || 0,
-          verifiedReusableBagUses: user.verifiedReusableBagUses || 0,
-          verifiedBagsAvoided: user.verifiedBagsAvoided || 0,
-          verifiedCo2eAvoidedGramsMin: user.verifiedCo2eAvoidedGramsMin || 0,
-          verifiedCo2eAvoidedGramsMax: user.verifiedCo2eAvoidedGramsMax || 0,
-          ...(user.profileImageUrl ? { profileImageUrl: user.profileImageUrl } : {}),
-          ...(user.avatarUrl ? { avatarUrl: user.avatarUrl } : {}),
-          ...(user.bio !== undefined ? { bio: user.bio } : {}),
-          ...(user.firebaseUid ? { firebaseUid: user.firebaseUid } : {}),
-          ...(user.adminStatus ? { adminStatus: user.adminStatus } : {}),
-          ...(user.membershipCategory ? { membershipCategory: user.membershipCategory } : {}),
-          ...(user.termsAccepted !== undefined ? { termsAccepted: user.termsAccepted } : {}),
-          ...(user.termsVersion ? { termsVersion: user.termsVersion } : {}),
-          ...(user.termsAcceptedAt ? { termsAcceptedAt: user.termsAcceptedAt } : {}),
-          ...(user.pushNotificationsEnabled !== undefined
-            ? { pushNotificationsEnabled: user.pushNotificationsEnabled }
-            : {}),
-        }),
-        { merge: true }
-      );
+      const baseNewDoc = stripOversizedDataUrls({
+        fullName: safeFullName,
+        email: cleanEmail,
+        role: validRole,
+        accountStatus: user.accountStatus || 'ACTIVE',
+        createdAt: user.createdAt || new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        verifiedActionsCount: user.verifiedActionsCount || 0,
+        verifiedPoints: user.verifiedPoints || 0,
+        verifiedReusableBagUses: user.verifiedReusableBagUses || 0,
+        verifiedBagsAvoided: user.verifiedBagsAvoided || 0,
+        verifiedCo2eAvoidedGramsMin: user.verifiedCo2eAvoidedGramsMin || 0,
+        verifiedCo2eAvoidedGramsMax: user.verifiedCo2eAvoidedGramsMax || 0,
+        ...(user.profileImageUrl ? { profileImageUrl: user.profileImageUrl } : {}),
+        ...(user.avatarUrl ? { avatarUrl: user.avatarUrl } : {}),
+        ...(user.bio !== undefined ? { bio: String(user.bio).slice(0, 1000) } : {}),
+        ...(user.firebaseUid ? { firebaseUid: user.firebaseUid } : {}),
+        ...(user.adminStatus ? { adminStatus: user.adminStatus } : {}),
+        ...(validCategory ? { membershipCategory: validCategory } : {}),
+        ...(user.termsAccepted !== undefined ? { termsAccepted: user.termsAccepted } : {}),
+        ...(user.termsVersion ? { termsVersion: String(user.termsVersion).slice(0, 64) } : {}),
+        ...(user.termsAcceptedAt ? { termsAcceptedAt: String(user.termsAcceptedAt).slice(0, 64) } : {}),
+        ...(user.pushNotificationsEnabled !== undefined
+          ? { pushNotificationsEnabled: user.pushNotificationsEnabled }
+          : {}),
+      });
+
+      try {
+        await setDoc(userRef, baseNewDoc, { merge: true });
+      } catch (createErr: any) {
+        // If rules block client-side create with verifiedPoints > 0 or role == 'ADMIN',
+        // persist the valid user registration document cleanly without dropping onboarding fields.
+        if (createErr?.code === 'permission-denied') {
+          await setDoc(
+            userRef,
+            {
+              ...baseNewDoc,
+              role: validRole === 'TOP_ADMIN' ? 'TOP_ADMIN' : 'REGISTERED_USER',
+              verifiedActionsCount: 0,
+              verifiedPoints: 0,
+              verifiedReusableBagUses: 0,
+              verifiedBagsAvoided: 0,
+              verifiedCo2eAvoidedGramsMin: 0,
+              verifiedCo2eAvoidedGramsMax: 0,
+            },
+            { merge: true }
+          );
+        } else {
+          throw createErr;
+        }
+      }
       return;
     }
 
@@ -243,7 +276,15 @@ export async function saveUserToFirestore(user: User): Promise<void> {
     const existingData = existingSnap.data() as Partial<User>;
     const safeUpdate: Record<string, any> = {};
 
-    if (
+    // Repair missing or invalid required schema fields (e.g. skeleton docs created before profile setup)
+    if (!existingData.fullName || typeof existingData.fullName !== 'string' || existingData.fullName.length > 100) {
+      const repairName =
+        (user.fullName && user.fullName.trim()) ||
+        (typeof existingData.fullName === 'string' && existingData.fullName.trim()) ||
+        cleanEmail.split('@')[0] ||
+        'Movement Member';
+      safeUpdate.fullName = repairName.slice(0, 100);
+    } else if (
       user.fullName &&
       !isGenericDisplayName(user.fullName, user.email) &&
       (isGenericDisplayName(existingData.fullName, existingData.email || user.email) ||
@@ -251,6 +292,23 @@ export async function saveUserToFirestore(user: User): Promise<void> {
     ) {
       safeUpdate.fullName = user.fullName.trim().slice(0, 100);
     }
+
+    if (!existingData.email && cleanEmail) {
+      safeUpdate.email = cleanEmail;
+    }
+    if (!existingData.role || !VALID_USER_ROLE_SET.has(existingData.role as string)) {
+      safeUpdate.role = validRole;
+    }
+    if (!existingData.accountStatus) {
+      safeUpdate.accountStatus = user.accountStatus || 'ACTIVE';
+    }
+    if (!existingData.createdAt) {
+      safeUpdate.createdAt = user.createdAt || new Date().toISOString();
+    }
+    if (typeof existingData.bio === 'string' && existingData.bio.length > 1000) {
+      safeUpdate.bio = existingData.bio.slice(0, 1000);
+    }
+
     if (user.profileImageUrl && !existingData.profileImageUrl) {
       safeUpdate.profileImageUrl = user.profileImageUrl;
     }
@@ -263,17 +321,21 @@ export async function saveUserToFirestore(user: User): Promise<void> {
     if (user.firebaseUid && !existingData.firebaseUid) {
       safeUpdate.firebaseUid = user.firebaseUid;
     }
-    if (user.membershipCategory && !existingData.membershipCategory) {
-      safeUpdate.membershipCategory = user.membershipCategory;
+    if (validCategory && !existingData.membershipCategory) {
+      safeUpdate.membershipCategory = validCategory;
     }
-    if (user.termsAccepted && !existingData.termsAccepted) {
+    if (user.termsAccepted === true && existingData.termsAccepted !== true) {
       safeUpdate.termsAccepted = true;
     }
-    if (user.termsVersion && user.termsVersion !== existingData.termsVersion && user.termsAccepted) {
-      safeUpdate.termsVersion = user.termsVersion;
+    if (
+      user.termsVersion &&
+      user.termsVersion !== existingData.termsVersion &&
+      (user.termsAccepted === true || existingData.termsAccepted === true)
+    ) {
+      safeUpdate.termsVersion = String(user.termsVersion).slice(0, 64);
     }
     if (user.termsAcceptedAt && !existingData.termsAcceptedAt) {
-      safeUpdate.termsAcceptedAt = user.termsAcceptedAt;
+      safeUpdate.termsAcceptedAt = String(user.termsAcceptedAt).slice(0, 64);
     }
     if (
       user.pushNotificationsEnabled !== undefined &&
@@ -293,7 +355,7 @@ export async function saveUserToFirestore(user: User): Promise<void> {
 
 /**
  * Strictly updates allowlisted owner-writable profile / onboarding fields in Firestore.
- * Re-throws real errors so onboarding / profile forms never fail silently.
+ * Repairs missing required fields on skeleton documents and re-throws real errors so onboarding never fails silently.
  */
 export async function updateUserProfileFieldsInFirestore(
   userId: string,
@@ -304,42 +366,80 @@ export async function updateUserProfileFieldsInFirestore(
 
   const userRef = doc(db, 'users', userId);
   const existingSnap = await getDoc(userRef);
+  const cleanEmail = (fallbackUser?.email || auth?.currentUser?.email || '').toLowerCase().trim().slice(0, 120);
+  const validFallbackRole =
+    fallbackUser?.role && VALID_USER_ROLE_SET.has(fallbackUser.role) ? fallbackUser.role : 'REGISTERED_USER';
 
   if (!existingSnap.exists()) {
-    const cleanEmail = (fallbackUser?.email || auth?.currentUser?.email || '').toLowerCase().trim();
     const initName =
       (updates.fullName || fallbackUser?.fullName || auth?.currentUser?.displayName || '').trim() ||
       cleanEmail.split('@')[0] ||
       'Movement Member';
 
-    await setDoc(
-      userRef,
-      stripOversizedDataUrls({
-        fullName: initName.slice(0, 100),
-        email: cleanEmail,
-        role: fallbackUser?.role || 'REGISTERED_USER',
-        accountStatus: fallbackUser?.accountStatus || 'ACTIVE',
-        createdAt: fallbackUser?.createdAt || new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        firebaseUid: fallbackUser?.firebaseUid || userId,
-        verifiedActionsCount: 0,
-        verifiedPoints: 0,
-        verifiedReusableBagUses: 0,
-        verifiedBagsAvoided: 0,
-        verifiedCo2eAvoidedGramsMin: 0,
-        verifiedCo2eAvoidedGramsMax: 0,
-        ...(updates.membershipCategory ? { membershipCategory: updates.membershipCategory } : {}),
-        ...(updates.termsAccepted !== undefined ? { termsAccepted: updates.termsAccepted } : {}),
-        ...(updates.termsVersion ? { termsVersion: updates.termsVersion } : {}),
-        ...(updates.termsAcceptedAt ? { termsAcceptedAt: updates.termsAcceptedAt } : {}),
-        ...(updates.profileImageUrl !== undefined ? { profileImageUrl: updates.profileImageUrl } : {}),
-        ...(updates.avatarUrl !== undefined ? { avatarUrl: updates.avatarUrl } : {}),
-        ...(updates.bio !== undefined ? { bio: String(updates.bio).slice(0, 1000) } : {}),
-      })
-    );
+    const validCategory =
+      updates.membershipCategory && VALID_MEMBERSHIP_CATEGORY_SET.has(updates.membershipCategory)
+        ? updates.membershipCategory
+        : fallbackUser?.membershipCategory && VALID_MEMBERSHIP_CATEGORY_SET.has(fallbackUser.membershipCategory)
+        ? fallbackUser.membershipCategory
+        : undefined;
+
+    const newDocPayload = stripOversizedDataUrls({
+      fullName: initName.slice(0, 100),
+      email: cleanEmail,
+      role: validFallbackRole,
+      accountStatus: fallbackUser?.accountStatus || 'ACTIVE',
+      createdAt: fallbackUser?.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      firebaseUid: fallbackUser?.firebaseUid || userId,
+      verifiedActionsCount: fallbackUser?.verifiedActionsCount || 0,
+      verifiedPoints: fallbackUser?.verifiedPoints || 0,
+      verifiedReusableBagUses: fallbackUser?.verifiedReusableBagUses || 0,
+      verifiedBagsAvoided: fallbackUser?.verifiedBagsAvoided || 0,
+      verifiedCo2eAvoidedGramsMin: fallbackUser?.verifiedCo2eAvoidedGramsMin || 0,
+      verifiedCo2eAvoidedGramsMax: fallbackUser?.verifiedCo2eAvoidedGramsMax || 0,
+      ...(validCategory ? { membershipCategory: validCategory } : {}),
+      ...(updates.termsAccepted !== undefined
+        ? { termsAccepted: updates.termsAccepted }
+        : fallbackUser?.termsAccepted !== undefined
+        ? { termsAccepted: fallbackUser.termsAccepted }
+        : {}),
+      ...(updates.termsVersion
+        ? { termsVersion: String(updates.termsVersion).slice(0, 64) }
+        : fallbackUser?.termsVersion
+        ? { termsVersion: String(fallbackUser.termsVersion).slice(0, 64) }
+        : {}),
+      ...(updates.termsAcceptedAt
+        ? { termsAcceptedAt: String(updates.termsAcceptedAt).slice(0, 64) }
+        : fallbackUser?.termsAcceptedAt
+        ? { termsAcceptedAt: String(fallbackUser.termsAcceptedAt).slice(0, 64) }
+        : {}),
+      ...(updates.profileImageUrl !== undefined ? { profileImageUrl: updates.profileImageUrl } : {}),
+      ...(updates.avatarUrl !== undefined ? { avatarUrl: updates.avatarUrl } : {}),
+      ...(updates.bio !== undefined ? { bio: String(updates.bio).slice(0, 1000) } : {}),
+    });
+
+    try {
+      await setDoc(userRef, newDocPayload);
+    } catch (createErr: any) {
+      if (createErr?.code === 'permission-denied') {
+        await setDoc(userRef, {
+          ...newDocPayload,
+          role: validFallbackRole === 'TOP_ADMIN' ? 'TOP_ADMIN' : 'REGISTERED_USER',
+          verifiedActionsCount: 0,
+          verifiedPoints: 0,
+          verifiedReusableBagUses: 0,
+          verifiedBagsAvoided: 0,
+          verifiedCo2eAvoidedGramsMin: 0,
+          verifiedCo2eAvoidedGramsMax: 0,
+        });
+      } else {
+        throw createErr;
+      }
+    }
     return;
   }
 
+  const existingData = (existingSnap.data() || {}) as Partial<User>;
   const safePayload: Record<string, any> = {};
   const updatesRecord = updates as Record<string, any>;
   for (const key of OWNER_PROFILE_UPDATE_KEYS) {
@@ -349,30 +449,210 @@ export async function updateUserProfileFieldsInFirestore(
         if (cleanName) safePayload.fullName = cleanName;
       } else if (key === 'bio') {
         safePayload.bio = String(updatesRecord.bio || '').slice(0, 1000);
+      } else if (key === 'membershipCategory') {
+        if (VALID_MEMBERSHIP_CATEGORY_SET.has(updatesRecord.membershipCategory)) {
+          safePayload.membershipCategory = updatesRecord.membershipCategory;
+        }
+      } else if (key === 'termsVersion' || key === 'termsAcceptedAt') {
+        if (updatesRecord[key]) {
+          safePayload[key] = String(updatesRecord[key]).slice(0, 64);
+        }
       } else {
         safePayload[key] = updatesRecord[key];
       }
     }
   }
+
+  // Self-heal missing or oversized required schema fields on legacy / skeleton documents
+  // so Firestore isValidUserPayload(incoming()) validation succeeds reliably.
+  if (!existingData.fullName || typeof existingData.fullName !== 'string' || existingData.fullName.length > 100) {
+    if (!safePayload.fullName) {
+      safePayload.fullName = (
+        (typeof existingData.fullName === 'string' && existingData.fullName.trim()) ||
+        fallbackUser?.fullName ||
+        auth?.currentUser?.displayName ||
+        cleanEmail.split('@')[0] ||
+        'Movement Member'
+      ).slice(0, 100);
+    }
+  }
+  if (!existingData.email && cleanEmail) {
+    safePayload.email = cleanEmail;
+  }
+  if (!existingData.role || !VALID_USER_ROLE_SET.has(existingData.role as string)) {
+    safePayload.role = validFallbackRole;
+  }
+  if (!existingData.accountStatus) {
+    safePayload.accountStatus = fallbackUser?.accountStatus || 'ACTIVE';
+  }
+  if (!existingData.createdAt) {
+    safePayload.createdAt = fallbackUser?.createdAt || new Date().toISOString();
+  }
+  if (typeof existingData.bio === 'string' && existingData.bio.length > 1000 && safePayload.bio === undefined) {
+    safePayload.bio = existingData.bio.slice(0, 1000);
+  }
+  if (!existingData.firebaseUid && fallbackUser?.firebaseUid) {
+    safePayload.firebaseUid = fallbackUser.firebaseUid;
+  }
+
   safePayload.updatedAt = new Date().toISOString();
 
   await updateDoc(userRef, stripOversizedDataUrls(safePayload));
 }
 
-export async function getUserByEmailFromFirestore(email: string): Promise<User | null> {
+function mergeDuplicateUserRecords(records: User[], preferredTermsVersion?: string): User | null {
+  if (records.length === 0) return null;
+  if (records.length === 1) return records[0];
+
+  const roleWeight = (role?: string) => (role === 'TOP_ADMIN' ? 3 : role === 'ADMIN' ? 2 : 1);
+  const completenessScore = (u: User) => {
+    let score = 0;
+    if (u.termsAccepted === true) score += 20;
+    if (preferredTermsVersion && u.termsVersion === preferredTermsVersion) score += 30;
+    else if (u.termsVersion) score += 10;
+    if (u.membershipCategory && VALID_MEMBERSHIP_CATEGORY_SET.has(u.membershipCategory)) score += 25;
+    if (u.email) score += 10;
+    if (u.fullName && !isGenericDisplayName(u.fullName, u.email)) score += 8;
+    if ((Number(u.verifiedPoints) || 0) > 0) score += 5;
+    score += roleWeight(u.role) * 2;
+    return score;
+  };
+
+  const sorted = [...records].sort((a, b) => completenessScore(b) - completenessScore(a));
+  const primary = sorted[0];
+  const merged: User = { ...primary };
+
+  for (const candidate of sorted.slice(1)) {
+    if (!merged.membershipCategory && candidate.membershipCategory) {
+      merged.membershipCategory = candidate.membershipCategory;
+    }
+    if (merged.termsAccepted !== true && candidate.termsAccepted === true) {
+      merged.termsAccepted = true;
+    }
+    if (
+      preferredTermsVersion &&
+      merged.termsVersion !== preferredTermsVersion &&
+      candidate.termsAccepted === true &&
+      candidate.termsVersion === preferredTermsVersion
+    ) {
+      merged.termsVersion = candidate.termsVersion;
+      if (candidate.termsAcceptedAt) merged.termsAcceptedAt = candidate.termsAcceptedAt;
+    } else if (!merged.termsVersion && candidate.termsVersion) {
+      merged.termsVersion = candidate.termsVersion;
+    }
+    if (!merged.termsAcceptedAt && candidate.termsAcceptedAt) {
+      merged.termsAcceptedAt = candidate.termsAcceptedAt;
+    }
+    if (isGenericDisplayName(merged.fullName, merged.email) && candidate.fullName && !isGenericDisplayName(candidate.fullName, candidate.email || merged.email)) {
+      merged.fullName = candidate.fullName;
+    }
+    if (!merged.profileImageUrl && candidate.profileImageUrl) merged.profileImageUrl = candidate.profileImageUrl;
+    if (!merged.avatarUrl && candidate.avatarUrl) merged.avatarUrl = candidate.avatarUrl;
+    if (!merged.bio && candidate.bio) merged.bio = candidate.bio;
+    if (!merged.email && candidate.email) merged.email = candidate.email;
+    if (!merged.firebaseUid && candidate.firebaseUid) merged.firebaseUid = candidate.firebaseUid;
+    if (roleWeight(candidate.role) > roleWeight(merged.role)) {
+      merged.role = candidate.role;
+    }
+    merged.verifiedActionsCount = Math.max(Number(merged.verifiedActionsCount) || 0, Number(candidate.verifiedActionsCount) || 0);
+    merged.verifiedPoints = Math.max(Number(merged.verifiedPoints) || 0, Number(candidate.verifiedPoints) || 0);
+    merged.verifiedReusableBagUses = Math.max(Number(merged.verifiedReusableBagUses) || 0, Number(candidate.verifiedReusableBagUses) || 0);
+    merged.verifiedBagsAvoided = Math.max(Number(merged.verifiedBagsAvoided) || 0, Number(candidate.verifiedBagsAvoided) || 0);
+    merged.verifiedCo2eAvoidedGramsMin = Math.max(Number(merged.verifiedCo2eAvoidedGramsMin) || 0, Number(candidate.verifiedCo2eAvoidedGramsMin) || 0);
+    merged.verifiedCo2eAvoidedGramsMax = Math.max(Number(merged.verifiedCo2eAvoidedGramsMax) || 0, Number(candidate.verifiedCo2eAvoidedGramsMax) || 0);
+  }
+
+  return merged;
+}
+
+export async function getUserByEmailFromFirestore(
+  email: string,
+  preferredTermsVersion?: string
+): Promise<User | null> {
   if (!db || !email) return null;
   const cleanEmail = email.toLowerCase().trim();
   try {
-    const snap = await getDocs(query(collection(db, 'users'), where('email', '==', cleanEmail), limit(1)));
+    const snap = await getDocs(query(collection(db, 'users'), where('email', '==', cleanEmail), limit(10)));
     if (!snap.empty) {
-      const d = snap.docs[0];
-      return { id: d.id, ...d.data() } as User;
+      const docs = snap.docs.map((d) => ({ id: d.id, ...d.data() } as User));
+      return mergeDuplicateUserRecords(docs, preferredTermsVersion);
     }
     return null;
   } catch (err) {
     warnFirestore('getUserByEmail error', err);
     return null;
   }
+}
+
+/**
+ * Resolves the authoritative User profile by checking both the canonical Firebase UID document
+ * and any email-matched records (so partial/skeleton UID docs never mask saved onboarding state).
+ */
+export async function resolveUserByIdentityFromFirestore(
+  uid: string,
+  email?: string | null,
+  preferredTermsVersion?: string
+): Promise<User | null> {
+  if (!db || !uid) return null;
+  const uidDoc = await getUserFromFirestore(uid);
+  const cleanEmail = (email || uidDoc?.email || '').toLowerCase().trim();
+
+  const uidDocNeedsFallback =
+    !uidDoc ||
+    !uidDoc.email ||
+    !uidDoc.role ||
+    !uidDoc.membershipCategory ||
+    uidDoc.termsAccepted !== true ||
+    (preferredTermsVersion ? uidDoc.termsVersion !== preferredTermsVersion : !uidDoc.termsVersion) ||
+    isGenericDisplayName(uidDoc.fullName, cleanEmail) ||
+    (Number(uidDoc.verifiedPoints) || 0) === 0;
+
+  let emailDoc: User | null = null;
+  if (cleanEmail && uidDocNeedsFallback) {
+    emailDoc = await getUserByEmailFromFirestore(cleanEmail, preferredTermsVersion);
+  }
+
+  if (!uidDoc && !emailDoc) return null;
+  if (!uidDoc && emailDoc) {
+    return {
+      ...emailDoc,
+      id: uid,
+      firebaseUid: uid,
+    };
+  }
+  if (uidDoc && !emailDoc) {
+    return {
+      ...uidDoc,
+      id: uid,
+      firebaseUid: uidDoc.firebaseUid || uid,
+    };
+  }
+
+  // Both exist: merge preferring canonical UID doc for current onboarding/profile state,
+  // while restoring any missing classification/terms/stats from the email-matched record.
+  const merged = mergeDuplicateUserRecords(
+    [
+      { ...uidDoc!, id: uid, firebaseUid: uid },
+      ...(emailDoc && emailDoc.id !== uid ? [{ ...emailDoc, id: uid, firebaseUid: uid }] : []),
+    ],
+    preferredTermsVersion
+  );
+  if (!merged) return null;
+
+  return {
+    ...merged,
+    ...(uidDoc?.membershipCategory && VALID_MEMBERSHIP_CATEGORY_SET.has(uidDoc.membershipCategory)
+      ? { membershipCategory: uidDoc.membershipCategory }
+      : {}),
+    ...(uidDoc?.termsAccepted === true &&
+    (!preferredTermsVersion || uidDoc.termsVersion === preferredTermsVersion)
+      ? {
+          termsAccepted: true,
+          ...(uidDoc.termsVersion ? { termsVersion: uidDoc.termsVersion } : {}),
+          ...(uidDoc.termsAcceptedAt ? { termsAcceptedAt: uidDoc.termsAcceptedAt } : {}),
+        }
+      : {}),
+  };
 }
 
 /**
@@ -1582,8 +1862,8 @@ export async function reviewSubmissionInFirestore(
       );
 
       const nowIso = new Date().toISOString();
-      const actorId = reviewerUser?.id || auth?.currentUser?.uid || 'admin';
-      const actorEmail = reviewerUser?.email || auth?.currentUser?.email || 'admin@movement.org';
+      const actorId = auth?.currentUser?.uid || reviewerUser?.id || 'admin';
+      const actorEmail = auth?.currentUser?.email || reviewerUser?.email || 'admin@movement.org';
       const cleanNote = (reviewData.reviewNote || '').trim();
       const wasPreviouslyRejected = currentSub.status === 'REJECTED' || (currentSub.deductedPoints || 0) > 0;
 
@@ -1774,7 +2054,7 @@ export async function reviewSubmissionInFirestore(
     } = txResult;
 
     if (finalSubmission?.userId && notificationTitle) {
-      const actorId = reviewerUser?.id || auth?.currentUser?.uid || 'admin';
+      const actorId = auth?.currentUser?.uid || reviewerUser?.id || 'admin';
       await createNotificationInFirestore({
         id: `notif_${finalSubmission.userId}_rev_${submissionId}_${Date.now()}`,
         userId: finalSubmission.userId,
@@ -2241,6 +2521,7 @@ export async function submitPeerReviewInFirestore(
           verifiedBagsAvoided: Math.max(0, (Number(u.verifiedBagsAvoided) || 0) + bagsDelta),
           verifiedCo2eAvoidedGramsMin: Math.max(0, (Number(u.verifiedCo2eAvoidedGramsMin) || 0) + co2MinDelta),
           verifiedCo2eAvoidedGramsMax: Math.max(0, (Number(u.verifiedCo2eAvoidedGramsMax) || 0) + co2MaxDelta),
+          lastPeerCreditedSubmissionId: submissionId,
         });
 
         if (pointsDelta !== 0) {
@@ -2328,6 +2609,7 @@ export async function submitPeerReviewInFirestore(
             verifiedBagsAvoided: Math.max(0, (Number(u.verifiedBagsAvoided) || 0) + bagsDelta),
             verifiedCo2eAvoidedGramsMin: Math.max(0, (Number(u.verifiedCo2eAvoidedGramsMin) || 0) + co2MinDelta),
             verifiedCo2eAvoidedGramsMax: Math.max(0, (Number(u.verifiedCo2eAvoidedGramsMax) || 0) + co2MaxDelta),
+            lastPeerCreditedSubmissionId: submissionId,
           });
 
           if (pointsDelta !== 0) {
@@ -2379,7 +2661,6 @@ export async function submitPeerReviewInFirestore(
 
     const subUpdatePayload = stripUndefinedFields({
       status: nextStatus,
-      peerReviewEnabled: true,
       peerReviewVotes: nextVotes,
       peerReviewCompletedCount: completedCount,
       peerReviewApprovalCount: approvalCount,
@@ -2800,7 +3081,6 @@ export async function addAdminInFirestore(
     if (
       cleanEmail === 'enochalay8@gmail.com' ||
       cleanEmail === 'enochalayande8@gmail.com' ||
-      cleanEmail === 'enochalayande8@gmail.come' ||
       cleanEmail === topAdmin.email?.toLowerCase().trim()
     ) {
       return { success: false, message: 'This user is already the Top Administrator.' };
