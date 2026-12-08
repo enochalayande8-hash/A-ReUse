@@ -96,6 +96,7 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [lastSubmittedTaskId, setLastSubmittedTaskId] = useState<string | null>(null);
 
   // Sort posts: Pinned posts first, then chronological descending
   const sortPosts = (rawPosts: CommunityPost[]): CommunityPost[] => {
@@ -120,6 +121,19 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (!lastSubmittedTaskId) return;
+    const tracked = bgTasks.find((t) => t.id === lastSubmittedTaskId);
+    if (!tracked) return;
+    if (tracked.stage === 'failed') {
+      setSuccessMsg(null);
+      setError(tracked.error || 'Failed to publish post media.');
+      setLastSubmittedTaskId(null);
+    } else if (tracked.stage === 'completed') {
+      setLastSubmittedTaskId(null);
+    }
+  }, [bgTasks, lastSubmittedTaskId]);
 
   // Load registered gamechangers list
   const loadGamechangers = async () => {
@@ -258,7 +272,7 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
     const attachedImageDataUrl = imagePreview;
     const attachedVideoFile = videoFile;
 
-    startConnectPostPublish({
+    const taskId = startConnectPostPublish({
       title: postTitle,
       content: postContent,
       category: postCategory,
@@ -275,6 +289,7 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
         onPostCreated();
       },
     });
+    setLastSubmittedTaskId(taskId);
 
     // Clear composer & close modal immediately while background compression/upload runs
     if (videoObjectUrlRef.current) {

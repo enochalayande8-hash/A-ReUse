@@ -238,7 +238,7 @@ export const api = {
     onProgress?.(2);
 
     let directErrMessage: string | null = null;
-    let directIsDefinitiveError = false;
+    let shouldTryServerBinaryFallback = false;
 
     const fallbackExt = resourceType === 'video' ? 'mp4' : 'jpg';
     const uploadFilename =
@@ -287,18 +287,23 @@ export const api = {
         });
 
         return { ...directRes, via: 'cloudinary-direct' };
+      } else {
+        directErrMessage =
+          'Cloudinary storage service is not configured on the server. Please set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET.';
       }
     } catch (directErr: any) {
       directErrMessage =
         directErr instanceof Error ? directErr.message : String(directErr || '');
-      directIsDefinitiveError =
-        /not configured|authentication|unauthorized|expired|forbidden|invalid|must be|resource|size|503|401|403/i.test(
-          directErrMessage
-        );
-      console.warn('[Upload] Direct Cloudinary upload fallback to server binary stream:', directErr);
+      const isSignatureRouteUnavailable =
+        /API route is not configured|Service endpoint not found/i.test(directErrMessage);
+      shouldTryServerBinaryFallback = isSignatureRouteUnavailable;
     }
 
-    // Path B: Binary Stream to Server -> Cloudinary (with automatic 401 Firebase token refresh retry)
+    if (!shouldTryServerBinaryFallback && directErrMessage) {
+      throw new Error(directErrMessage);
+    }
+
+    // Path B: Binary Stream to Server -> Cloudinary (used only if signature endpoint is absent on host)
     const endpoint =
       resourceType === 'video'
         ? '/api/upload/video-binary'
@@ -396,9 +401,10 @@ export const api = {
     }
 
     if (
-      (serverAttempt.nonJson || directIsDefinitiveError) &&
+      serverAttempt.nonJson &&
       directErrMessage &&
-      !directErrMessage.includes('API route is not configured')
+      !directErrMessage.includes('API route is not configured') &&
+      !directErrMessage.includes('Service endpoint not found')
     ) {
       throw new Error(directErrMessage);
     }

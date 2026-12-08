@@ -49,10 +49,11 @@ function stripOversizedDataUrls<T extends Record<string, any>>(payload: T): T {
   const result: Record<string, any> = {};
   for (const [k, v] of Object.entries(payload)) {
     if (typeof v === 'string') {
-      if (v.startsWith('data:video/') && v.length > 1024) {
+      const trimmed = v.trim();
+      if (trimmed.startsWith('data:video/') || trimmed.startsWith('blob:')) {
         continue;
       }
-      if (v.startsWith('data:image/') && v.length > 200 * 1024) {
+      if (trimmed.startsWith('data:image/') && trimmed.length > 64 * 1024) {
         continue;
       }
     }

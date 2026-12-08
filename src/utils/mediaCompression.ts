@@ -131,8 +131,10 @@ export async function compressVideoIfNeeded(
     mimeType: file.type || 'video/mp4',
   };
 
-  // Fast pass-through for small files (<= 4 MB)
-  if (file.size <= 4 * 1024 * 1024) {
+  // Fast pass-through for small files (<= 4 MB) or large files (> 12 MB, e.g., 32 MB clips):
+  // real-time Canvas+MediaRecorder transcoding of large/4K mobile videos risks memory pressure,
+  // tab-switch stalls, or audio dropouts; direct signed upload to Cloudinary is faster and safer.
+  if (file.size <= 4 * 1024 * 1024 || file.size > 12 * 1024 * 1024) {
     onProgress?.(100);
     return passThrough;
   }
@@ -146,6 +148,7 @@ export async function compressVideoIfNeeded(
   const objectUrl = URL.createObjectURL(file);
   let videoEl: HTMLVideoElement | null = null;
   let audioCtx: AudioContext | null = null;
+  let activeTracks: MediaStreamTrack[] = [];
   let rafId = 0;
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
 
@@ -178,10 +181,10 @@ export async function compressVideoIfNeeded(
     const srcH = videoEl.videoHeight || 720;
     const approxBitrate = duration > 0 ? (file.size * 8) / duration : 0;
 
-    // Skip real-time re-encode if duration > 22s or video is already compact (<=720p & <=1.6 Mbps)
+    // Skip real-time re-encode if duration > 15s, tab is hidden, or video is already compact
     const isAlreadyCompact =
       Math.max(srcW, srcH) <= 720 && approxBitrate > 0 && approxBitrate <= 1_600_000 && file.size <= 8 * 1024 * 1024;
-    if (duration <= 0 || duration > 22 || isAlreadyCompact) {
+    if (duration <= 0 || duration > 15 || document.hidden || isAlreadyCompact) {
       onProgress?.(100);
       return passThrough;
     }
@@ -213,6 +216,7 @@ export async function compressVideoIfNeeded(
 
     const canvasStream: MediaStream = (canvas as any).captureStream(24);
     const combinedTracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
+    activeTracks = combinedTracks;
 
     // Capture audio silently via AudioContext without playing aloud
     let audioPlayable = true;
@@ -233,6 +237,7 @@ export async function compressVideoIfNeeded(
     }
 
     const stream = new MediaStream(combinedTracks);
+    activeTracks = stream.getTracks();
     const recorder = new MediaRecorder(stream, {
       mimeType,
       videoBitsPerSecond: 1_000_000,
@@ -287,7 +292,7 @@ export async function compressVideoIfNeeded(
         }
       };
 
-      const maxWaitMs = Math.min(30000, Math.max(12000, Math.round(duration * 1500)));
+      const maxWaitMs = Math.min(20000, Math.max(10000, Math.round(duration * 1500)));
       timeoutId = setTimeout(() => {
         if (recorder.state === 'recording') {
           try {
@@ -321,8 +326,6 @@ export async function compressVideoIfNeeded(
         });
     });
 
-    stream.getTracks().forEach((t) => t.stop());
-
     if (recordedBlob.size > 0 && recordedBlob.size < file.size * 0.88) {
       const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
       const compressedFile = new File(
@@ -348,6 +351,13 @@ export async function compressVideoIfNeeded(
   } finally {
     cancelAnimationFrame(rafId);
     if (timeoutId) clearTimeout(timeoutId);
+    activeTracks.forEach((t) => {
+      try {
+        t.stop();
+      } catch {
+        // ignore
+      }
+    });
     if (videoEl) {
       try {
         videoEl.pause();

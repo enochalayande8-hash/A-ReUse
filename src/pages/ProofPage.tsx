@@ -78,6 +78,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [lastSubmittedTaskId, setLastSubmittedTaskId] = useState<string | null>(null);
   const [previewModalSubmission, setPreviewModalSubmission] = useState<ProofSubmission | null>(null);
 
   useEffect(() => {
@@ -96,6 +97,19 @@ export const ProofPage: React.FC<ProofPageProps> = ({
       setError(null);
     }
   }, [preselectedChallengeId]);
+
+  useEffect(() => {
+    if (!lastSubmittedTaskId) return;
+    const tracked = bgTasks.find((t) => t.id === lastSubmittedTaskId);
+    if (!tracked) return;
+    if (tracked.stage === 'failed') {
+      setSuccessMsg(null);
+      setError(tracked.error || 'Failed to submit proof media.');
+      setLastSubmittedTaskId(null);
+    } else if (tracked.stage === 'completed') {
+      setLastSubmittedTaskId(null);
+    }
+  }, [bgTasks, lastSubmittedTaskId]);
 
   const selectedChallenge =
     submissionCategory === 'CHALLENGE'
@@ -208,7 +222,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
     setSuccessMsg(null);
 
     const attachedVideoFile = evidenceType === 'video' ? videoFile : null;
-    startProofSubmission({
+    const taskId = startProofSubmission({
       actionType,
       description: description.trim(),
       submissionCategory,
@@ -223,6 +237,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
         onSubmissionSuccess();
       },
     });
+    setLastSubmittedTaskId(taskId);
 
     if (videoObjectUrlRef.current) {
       URL.revokeObjectURL(videoObjectUrlRef.current);
@@ -507,6 +522,9 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                   <button
                     type="button"
                     onClick={() => {
+                      if (evidenceType !== 'image' || evidenceUrl.startsWith('data:')) {
+                        setEvidenceUrl('');
+                      }
                       setEvidenceType('image');
                       if (videoObjectUrlRef.current) {
                         URL.revokeObjectURL(videoObjectUrlRef.current);
@@ -529,6 +547,9 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                   <button
                     type="button"
                     onClick={() => {
+                      if (evidenceType !== 'video' || evidenceUrl.startsWith('data:')) {
+                        setEvidenceUrl('');
+                      }
                       setEvidenceType('video');
                       setFilePreview(null);
                       setImageBlob(null);
@@ -581,6 +602,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                           type="button"
                           onClick={() => {
                             setFilePreview(null);
+                            setImageBlob(null);
                             setEvidenceUrl('');
                           }}
                           className="absolute top-2 right-2 px-2.5 py-1 rounded-xl bg-[#40281d]/85 text-[#fffdf8] text-[10px] font-bold hover:bg-[#40281d] cursor-pointer"

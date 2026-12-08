@@ -93,6 +93,11 @@ interface BackgroundTasksContextValue {
 
 const BackgroundTasksContext = createContext<BackgroundTasksContextValue | undefined>(undefined);
 
+const isSafeRemoteMediaUrl = (url?: string | null): boolean => {
+  if (!url || typeof url !== 'string') return false;
+  return /^https?:\/\//i.test(url.trim());
+};
+
 export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [tasks, setTasks] = useState<BackgroundTask[]>([]);
   const timersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
@@ -205,11 +210,16 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
           const userAvatar = user.profileImageUrl || user.avatarUrl;
 
           let attachedVideoUrl: string | undefined;
-          let attachedImageUrl: string | undefined = imageDataUrl || undefined;
+          let attachedImageUrl: string | undefined = isSafeRemoteMediaUrl(imageDataUrl)
+            ? imageDataUrl!.trim()
+            : undefined;
           let uploadedCloudinaryPublicId: string | undefined;
 
           if (videoFile) {
             const vidRes = await uploadVideoWithCompression(taskId, videoFile, 'community');
+            if (!isSafeRemoteMediaUrl(vidRes.url)) {
+              throw new Error('Cloudinary did not return a valid video URL.');
+            }
             attachedVideoUrl = vidRes.url;
             uploadedCloudinaryPublicId = vidRes.cloudinaryPublicId;
           } else if (imageBlob || (imageDataUrl && imageDataUrl.startsWith('data:image/'))) {
@@ -230,6 +240,9 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
                 });
               },
             });
+            if (!isSafeRemoteMediaUrl(imgRes.url)) {
+              throw new Error('Cloudinary did not return a valid image URL.');
+            }
             attachedImageUrl = imgRes.url;
             uploadedCloudinaryPublicId = imgRes.cloudinaryPublicId;
           }
@@ -294,6 +307,7 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
               ...(attachedImageUrl ? { imageUrl: attachedImageUrl } : {}),
               ...(attachedVideoUrl ? { videoUrl: attachedVideoUrl } : {}),
               ...(mediaType ? { mediaType } : {}),
+              ...(uploadedCloudinaryPublicId ? { cloudinaryPublicId: uploadedCloudinaryPublicId } : {}),
             };
             await addCommunityPostToFirestore(newPost);
             await createNotificationInFirestore({
@@ -386,10 +400,16 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
           if (evidenceType === 'video') {
             if (videoFile) {
               const vidRes = await uploadVideoWithCompression(taskId, videoFile, 'proof');
+              if (!isSafeRemoteMediaUrl(vidRes.url)) {
+                throw new Error('Cloudinary did not return a valid video URL.');
+              }
               finalVideoUrl = vidRes.url;
               finalEvidenceUrl = vidRes.url;
               uploadedCloudinaryPublicId = vidRes.cloudinaryPublicId;
             } else {
+              if (!isSafeRemoteMediaUrl(finalEvidenceUrl)) {
+                throw new Error('Please upload a video clip or provide a valid HTTPS video URL.');
+              }
               finalVideoUrl = finalEvidenceUrl;
             }
           } else if (imageBlob || (imageDataUrl && imageDataUrl.startsWith('data:image/'))) {
@@ -410,9 +430,18 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
                 });
               },
             });
+            if (!isSafeRemoteMediaUrl(imgRes.url)) {
+              throw new Error('Cloudinary did not return a valid image URL.');
+            }
             finalEvidenceUrl = imgRes.url;
             uploadedProofImageUrl = imgRes.url;
             uploadedCloudinaryPublicId = imgRes.cloudinaryPublicId;
+          } else if (!isSafeRemoteMediaUrl(finalEvidenceUrl)) {
+            throw new Error('Please upload a photo or provide a valid HTTPS image URL.');
+          }
+
+          if (!isSafeRemoteMediaUrl(finalEvidenceUrl)) {
+            throw new Error('Media must be uploaded to Cloudinary before saving.');
           }
 
           updateTask(taskId, {
@@ -617,6 +646,9 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
             },
           });
           const finalPhotoUrl = uploaded.url;
+          if (!isSafeRemoteMediaUrl(finalPhotoUrl)) {
+            throw new Error('Cloudinary did not return a valid profile photo URL.');
+          }
 
           input.onUrlReady?.(finalPhotoUrl);
 

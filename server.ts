@@ -1,5 +1,6 @@
 import express from 'express';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import fs from 'fs';
 import crypto from 'crypto';
 import { createServer as createViteServer } from 'vite';
@@ -11,6 +12,8 @@ import { v2 as cloudinary } from 'cloudinary';
 
 dotenv.config();
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const DB_DIR = path.join(process.cwd(), 'data');
 const DB_FILE = path.join(DB_DIR, 'db.json');
@@ -24,9 +27,9 @@ if (!fs.existsSync(DB_DIR)) {
 const DESIGNATED_TOP_ADMIN_UID = 'Bo6cQS55HedBDEADJtcdTyaHqNa2';
 
 // Cloudinary Configuration (Server-Side Only - Private Credentials Never Sent to Client)
-const CLOUDINARY_CLOUD_NAME = process.env.CLOUDINARY_CLOUD_NAME || 'pmimncr8';
-const CLOUDINARY_API_KEY = process.env.CLOUDINARY_API_KEY || '153486846846714';
-const CLOUDINARY_API_SECRET = process.env.CLOUDINARY_API_SECRET || '1QE_63YApAs9RlqGEli65PwDG9c';
+const CLOUDINARY_CLOUD_NAME = (process.env.CLOUDINARY_CLOUD_NAME || '').trim();
+const CLOUDINARY_API_KEY = (process.env.CLOUDINARY_API_KEY || '').trim();
+const CLOUDINARY_API_SECRET = (process.env.CLOUDINARY_API_SECRET || '').trim();
 
 const isCloudinaryConfigured = Boolean(
   CLOUDINARY_CLOUD_NAME && CLOUDINARY_API_KEY && CLOUDINARY_API_SECRET
@@ -1889,36 +1892,29 @@ async function startServer() {
         return res.status(400).json({ error: 'Invalid video format. Must be a valid video Data URI or URL (MP4, WebM, MOV).' });
       }
 
-      // Size check for data URI (~35MB limit)
       if (isDataVideo) {
         const approxSizeBytes = (video.length * 3) / 4;
         const MAX_SIZE = 35 * 1024 * 1024;
         if (approxSizeBytes > MAX_SIZE) {
           return res.status(413).json({ error: 'Video file size exceeds maximum limit of 35MB. Please upload a shorter clip.' });
         }
-      }
 
-      if (isCloudinaryConfigured && isDataVideo) {
-        try {
-          const uploadRes = await uploadVideoToCloudinary(video, user.id);
-          return res.status(200).json({
-            success: true,
-            videoUrl: uploadRes.videoUrl,
-            cloudinaryPublicId: uploadRes.cloudinaryPublicId,
-            message: 'Video uploaded successfully to Cloudinary.',
-          });
-        } catch (cErr: any) {
-          console.warn('[CLOUDINARY VIDEO NOTE]:', cErr?.message);
-          // If Cloudinary video plan limit or error, deliver direct video URI fallback
-          return res.status(200).json({
-            success: true,
-            videoUrl: video,
-            message: 'Video prepared for movement verification.',
+        if (!isCloudinaryConfigured) {
+          return res.status(503).json({
+            error: 'Cloudinary storage service is not configured on the server. Please set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET.',
           });
         }
+
+        const uploadRes = await uploadVideoToCloudinary(video, user.id);
+        return res.status(200).json({
+          success: true,
+          videoUrl: uploadRes.videoUrl,
+          cloudinaryPublicId: uploadRes.cloudinaryPublicId,
+          message: 'Video uploaded successfully to Cloudinary.',
+        });
       }
 
-      // Standalone / fallback delivery
+      // Validated external HTTP(S) video reference
       return res.status(200).json({
         success: true,
         videoUrl: video,
@@ -2056,27 +2052,27 @@ async function startServer() {
           return res.status(413).json({ error: 'Image file size exceeds the maximum limit of 15MB.' });
         }
 
-        if (isCloudinaryConfigured) {
-          try {
-            const uploadRes = await uploadProofToCloudinary(finalEvidenceUrl, user.id);
-            finalEvidenceUrl = uploadRes.proofImageUrl;
-            finalProofImageUrl = uploadRes.proofImageUrl;
-            finalCloudinaryPublicId = uploadRes.cloudinaryPublicId;
-          } catch (cErr: any) {
-            console.warn('[CLOUDINARY IMAGE NOTE]:', cErr?.message);
-          }
+        if (!isCloudinaryConfigured) {
+          return res.status(503).json({
+            error: 'Cloudinary storage service is not configured on the server. Please set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET.',
+          });
         }
+
+        const uploadRes = await uploadProofToCloudinary(finalEvidenceUrl, user.id);
+        finalEvidenceUrl = uploadRes.proofImageUrl;
+        finalProofImageUrl = uploadRes.proofImageUrl;
+        finalCloudinaryPublicId = uploadRes.cloudinaryPublicId;
       } else if (resolvedMediaType === 'video' && finalEvidenceUrl && finalEvidenceUrl.startsWith('data:video/')) {
-        if (isCloudinaryConfigured) {
-          try {
-            const uploadRes = await uploadVideoToCloudinary(finalEvidenceUrl, user.id);
-            finalEvidenceUrl = uploadRes.videoUrl;
-            finalVideoUrl = uploadRes.videoUrl;
-            finalCloudinaryPublicId = uploadRes.cloudinaryPublicId;
-          } catch (vErr: any) {
-            console.warn('[CLOUDINARY VIDEO NOTE]:', vErr?.message);
-          }
+        if (!isCloudinaryConfigured) {
+          return res.status(503).json({
+            error: 'Cloudinary storage service is not configured on the server. Please set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET.',
+          });
         }
+
+        const uploadRes = await uploadVideoToCloudinary(finalEvidenceUrl, user.id);
+        finalEvidenceUrl = uploadRes.videoUrl;
+        finalVideoUrl = uploadRes.videoUrl;
+        finalCloudinaryPublicId = uploadRes.cloudinaryPublicId;
       }
 
       const peerEnabled = isChallengeSubmission ? Boolean(linkedChallenge?.peerReviewEnabled) : true;
@@ -2458,6 +2454,19 @@ async function startServer() {
       res.status(500).json({ error: 'Failed to apply admin override.' });
     }
   });
+
+  const isSamePersonForSubmission = (
+    sub: DbSchema['submissions'][0],
+    u: DbSchema['users'][0]
+  ) => {
+    if (sub.userId && (sub.userId === u.id || (u.firebaseUid && sub.userId === u.firebaseUid))) {
+      return true;
+    }
+    if (sub.userEmail && u.email && sub.userEmail.toLowerCase() === u.email.toLowerCase()) {
+      return true;
+    }
+    return false;
+  };
 
   // PEER REVIEW: Fair Assignment Queue + Participant Obligation Progress (Features 8 & 9 + Personal Activity Peer Review)
   app.get('/api/peer-reviews/queue', requireAuth, (req, res) => {
@@ -3737,6 +3746,15 @@ async function startServer() {
 
     if (!title || !content) {
       return res.status(400).json({ error: 'Title and content are required.' });
+    }
+
+    if (
+      (typeof imageUrl === 'string' && imageUrl.trim().startsWith('data:')) ||
+      (typeof videoUrl === 'string' && videoUrl.trim().startsWith('data:'))
+    ) {
+      return res.status(400).json({
+        error: 'Uploaded images and videos must be stored via Cloudinary URL rather than inline data URIs.',
+      });
     }
 
     const resolvedMediaType = mediaType || (videoUrl ? 'video' : imageUrl ? 'image' : undefined);
