@@ -76,6 +76,8 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   const [profileImageUrl, setProfileImageUrl] = useState<string>(user?.profileImageUrl || user?.avatarUrl || '');
   const [nationality, setNationality] = useState(user?.nationality || '');
   const [countryOfResidence, setCountryOfResidence] = useState(user?.countryOfResidence || '');
+  const [stateRegion, setStateRegion] = useState(user?.stateRegion || '');
+  const [cityTown, setCityTown] = useState(user?.cityTown || '');
   const [gender, setGender] = useState(user?.gender || '');
   const [ageRange, setAgeRange] = useState(user?.ageRange || '');
   const [dateOfBirth, setDateOfBirth] = useState(user?.dateOfBirth || '');
@@ -108,6 +110,8 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     setProfileImageUrl(currentUser.profileImageUrl || currentUser.avatarUrl || '');
     setNationality(currentUser.nationality || '');
     setCountryOfResidence(currentUser.countryOfResidence || '');
+    setStateRegion(currentUser.stateRegion || '');
+    setCityTown(currentUser.cityTown || '');
     setGender(currentUser.gender || '');
     setAgeRange(currentUser.ageRange || '');
     setDateOfBirth(currentUser.dateOfBirth || '');
@@ -247,6 +251,8 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
         bio: bio.trim(),
         nationality: nationality.trim(),
         countryOfResidence: countryOfResidence.trim(),
+        stateRegion: stateRegion.trim(),
+        cityTown: cityTown.trim(),
         gender: gender.trim(),
         ageRange: ageRange.trim(),
         dateOfBirth: dateOfBirth.trim(),
@@ -622,6 +628,34 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
               <div>
                 <label className="block text-[11px] font-bold text-[#40281d] uppercase mb-1">
+                  State / Region
+                </label>
+                <input
+                  type="text"
+                  maxLength={80}
+                  value={stateRegion}
+                  onChange={(e) => setStateRegion(e.target.value)}
+                  placeholder="e.g. Lagos State, California (optional)"
+                  className="w-full px-3 py-2 rounded-xl bg-white border border-[#eadfce] text-xs text-[#40281d] focus:border-[#e2a72e] focus:outline-hidden"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-[#40281d] uppercase mb-1">
+                  City / Town
+                </label>
+                <input
+                  type="text"
+                  maxLength={80}
+                  value={cityTown}
+                  onChange={(e) => setCityTown(e.target.value)}
+                  placeholder="e.g. Ikeja, London (optional)"
+                  className="w-full px-3 py-2 rounded-xl bg-white border border-[#eadfce] text-xs text-[#40281d] focus:border-[#e2a72e] focus:outline-hidden"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-[#40281d] uppercase mb-1">
                   {getInstitutionLabelForCategory(user.membershipCategory)}
                 </label>
                 <input
@@ -730,7 +764,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   [
                     { key: 'showDateOfBirthPublicly', label: 'Show Date of Birth publicly' },
                     { key: 'showAgeRangePublicly', label: 'Show Age Range publicly' },
-                    { key: 'showLocationPublicly', label: 'Show Nationality & Country publicly' },
+                    { key: 'showLocationPublicly', label: 'Show Nationality & Location publicly' },
                     { key: 'showInstitutionPublicly', label: 'Show School / Community publicly' },
                     { key: 'showSocialLinksPublicly', label: 'Show Social Media Links publicly' },
                   ] as const
@@ -817,6 +851,8 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
         const hasDetails = Boolean(
           user.nationality ||
             user.countryOfResidence ||
+            user.stateRegion ||
+            user.cityTown ||
             user.gender ||
             user.ageRange ||
             formattedDob ||
@@ -849,11 +885,11 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
             {!hasDetails ? (
               <p className="text-xs text-[#78675e]">
-                Add your nationality, country, school or community, interests, or social links via &quot;Edit Profile&quot;. Your membership category ({user.membershipCategory}) remains locked for challenge fairness.
+                Add your nationality, country, state/region, city/town, school or community, interests, or social links via &quot;Edit Profile&quot;. Your membership category ({user.membershipCategory}) remains locked for challenge fairness.
               </p>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                {(user.nationality || user.countryOfResidence) && (
+                {(user.nationality || user.countryOfResidence || user.stateRegion || user.cityTown) && (
                   <div className="p-3 rounded-xl bg-[#fbf7ed] border border-[#eadfce] flex items-start gap-2.5">
                     <MapPin className="w-4 h-4 text-[#e2a72e] mt-0.5 flex-shrink-0" />
                     <div>
@@ -861,7 +897,12 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                         Location &amp; Nationality
                       </span>
                       <span className="font-semibold text-[#40281d]">
-                        {[user.nationality, user.countryOfResidence].filter(Boolean).join(' • ')}
+                        {[
+                          [user.cityTown, user.stateRegion, user.countryOfResidence].filter(Boolean).join(', '),
+                          user.nationality ? `Nationality: ${user.nationality}` : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' • ')}
                       </span>
                       {!privacy.showLocationPublicly && (
                         <span className="block text-[10px] text-[#78675e] mt-0.5">Hidden from public profile</span>

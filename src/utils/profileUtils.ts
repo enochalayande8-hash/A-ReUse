@@ -151,7 +151,14 @@ export function projectPublicUserProfile(
     ...target,
     ...(canSeeDob ? {} : { dateOfBirth: undefined }),
     ...(canSeeAgeRange ? {} : { ageRange: undefined }),
-    ...(canSeeLocation ? {} : { nationality: undefined, countryOfResidence: undefined }),
+    ...(canSeeLocation
+      ? {}
+      : {
+          nationality: undefined,
+          countryOfResidence: undefined,
+          stateRegion: undefined,
+          cityTown: undefined,
+        }),
     ...(canSeeInstitution ? {} : { institutionName: undefined, institutionCountry: undefined }),
     ...(canSeeSocials ? {} : { socialLinks: undefined }),
     profilePrivacy: privacy,

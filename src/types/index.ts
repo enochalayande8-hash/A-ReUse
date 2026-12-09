@@ -35,6 +35,8 @@ export interface User {
   bio?: string;
   nationality?: string;
   countryOfResidence?: string;
+  stateRegion?: string;
+  cityTown?: string;
   gender?: string;
   ageRange?: string;
   dateOfBirth?: string;

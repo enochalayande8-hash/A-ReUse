@@ -439,6 +439,8 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
               const hasPublicDetails = Boolean(
                 user.nationality ||
                   user.countryOfResidence ||
+                  user.stateRegion ||
+                  user.cityTown ||
                   user.gender ||
                   user.ageRange ||
                   formattedDob ||
@@ -459,15 +461,20 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
 
               return (
                 <div className="space-y-3 text-xs">
-                  {(user.nationality || user.countryOfResidence) && (
+                  {(user.nationality || user.countryOfResidence || user.stateRegion || user.cityTown) && (
                     <div className="p-3 rounded-xl bg-[#fbf7ed] border border-[#eadfce] flex items-start gap-2.5">
                       <MapPin className="w-4 h-4 text-[#e2a72e] mt-0.5 flex-shrink-0" />
                       <div>
                         <span className="text-[10px] font-bold uppercase tracking-wider text-[#78675e] block">
-                          Nationality &amp; Residence
+                          Location &amp; Nationality
                         </span>
                         <span className="font-semibold text-[#40281d]">
-                          {[user.nationality, user.countryOfResidence].filter(Boolean).join(' • ')}
+                          {[
+                            [user.cityTown, user.stateRegion, user.countryOfResidence].filter(Boolean).join(', '),
+                            user.nationality ? `Nationality: ${user.nationality}` : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' • ')}
                         </span>
                       </div>
                     </div>

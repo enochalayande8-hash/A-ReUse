@@ -357,6 +357,8 @@ interface DbSchema {
     bio?: string;
     nationality?: string;
     countryOfResidence?: string;
+    stateRegion?: string;
+    cityTown?: string;
     gender?: string;
     ageRange?: string;
     dateOfBirth?: string;
@@ -1482,6 +1484,8 @@ async function startServer() {
       bio,
       nationality,
       countryOfResidence,
+      stateRegion,
+      cityTown,
       gender,
       ageRange,
       dateOfBirth,
@@ -1517,6 +1521,12 @@ async function startServer() {
     }
     if (countryOfResidence !== undefined) {
       user.countryOfResidence = typeof countryOfResidence === 'string' ? countryOfResidence.trim().slice(0, 80) : '';
+    }
+    if (stateRegion !== undefined) {
+      user.stateRegion = typeof stateRegion === 'string' ? stateRegion.trim().slice(0, 80) : '';
+    }
+    if (cityTown !== undefined) {
+      user.cityTown = typeof cityTown === 'string' ? cityTown.trim().slice(0, 80) : '';
     }
     if (gender !== undefined) {
       user.gender = typeof gender === 'string' ? gender.trim().slice(0, 40) : '';
@@ -4069,6 +4079,8 @@ async function startServer() {
           ? {
               nationality: target.nationality,
               countryOfResidence: target.countryOfResidence,
+              stateRegion: target.stateRegion,
+              cityTown: target.cityTown,
             }
           : {}),
         gender: target.gender,
@@ -4394,8 +4406,8 @@ async function startServer() {
     try {
       const { hasServiceAccountCredentials } = await import('./api/_lib/firebaseAdmin.js');
       if (hasServiceAccountCredentials()) {
-        const { default: emitHandler } = await import('./api/notifications/emit.js');
-        await emitHandler(req as any, res as any);
+        const { handleEmitNotification } = await import('./api/_lib/notificationHandlers.js');
+        await handleEmitNotification(req as any, res as any);
         return;
       }
     } catch (err) {
@@ -4488,8 +4500,8 @@ async function startServer() {
   app.post('/api/proof/edit', async (req, res, next) => {
     try {
       if (hasServiceAccountCredentials()) {
-        const mod = await import('./api/proof/edit.js');
-        await mod.default(req as any, res as any);
+        const { handleProofEdit } = await import('./api/_lib/proofActionHandlers.js');
+        await handleProofEdit(req as any, res as any);
         return;
       }
     } catch (err) {
@@ -4974,8 +4986,8 @@ async function startServer() {
   app.post('/api/proof/analyze-evidence', async (req, res, next) => {
     try {
       if (hasServiceAccountCredentials()) {
-        const mod = await import('./api/proof/analyze-evidence.js');
-        await mod.default(req as any, res as any);
+        const { handleAnalyzeEvidence } = await import('./api/_lib/proofActionHandlers.js');
+        await handleAnalyzeEvidence(req as any, res as any);
         return;
       }
     } catch (err) {
@@ -5026,8 +5038,8 @@ async function startServer() {
   app.post('/api/proof/record-fingerprint', async (req, res, next) => {
     try {
       if (hasServiceAccountCredentials()) {
-        const mod = await import('./api/proof/record-fingerprint.js');
-        await mod.default(req as any, res as any);
+        const { handleRecordFingerprint } = await import('./api/_lib/proofActionHandlers.js');
+        await handleRecordFingerprint(req as any, res as any);
         return;
       }
     } catch (err) {

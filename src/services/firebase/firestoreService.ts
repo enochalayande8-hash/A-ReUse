@@ -158,6 +158,8 @@ const OWNER_PROFILE_UPDATE_KEYS = [
   'bio',
   'nationality',
   'countryOfResidence',
+  'stateRegion',
+  'cityTown',
   'gender',
   'ageRange',
   'dateOfBirth',
@@ -333,17 +335,27 @@ export async function saveUserToFirestore(user: User): Promise<void> {
       safeUpdate.fullName = user.fullName.trim().slice(0, 100);
     }
 
+    const needsSelfHealSchemaRepair =
+      !existingData.fullName ||
+      typeof existingData.fullName !== 'string' ||
+      existingData.fullName.trim() === '' ||
+      !existingData.email ||
+      !existingData.role ||
+      !VALID_USER_ROLE_SET.has(existingData.role as string);
+
     if (!existingData.email && cleanEmail) {
       safeUpdate.email = cleanEmail;
     }
     if (!existingData.role || !VALID_USER_ROLE_SET.has(existingData.role as string)) {
       safeUpdate.role = validRole;
     }
-    if (!existingData.accountStatus) {
-      safeUpdate.accountStatus = user.accountStatus || 'ACTIVE';
-    }
-    if (!existingData.createdAt) {
-      safeUpdate.createdAt = user.createdAt || new Date().toISOString();
+    if (needsSelfHealSchemaRepair) {
+      if (!existingData.accountStatus) {
+        safeUpdate.accountStatus = user.accountStatus || 'ACTIVE';
+      }
+      if (!existingData.createdAt) {
+        safeUpdate.createdAt = user.createdAt || new Date().toISOString();
+      }
     }
     if (typeof existingData.bio === 'string' && existingData.bio.length > 1000) {
       safeUpdate.bio = existingData.bio.slice(0, 1000);
@@ -472,6 +484,8 @@ export async function updateUserProfileFieldsInFirestore(
       ...(updates.bio !== undefined ? { bio: String(updates.bio).slice(0, 1000) } : {}),
       ...(updates.nationality !== undefined ? { nationality: String(updates.nationality).trim().slice(0, 80) } : {}),
       ...(updates.countryOfResidence !== undefined ? { countryOfResidence: String(updates.countryOfResidence).trim().slice(0, 80) } : {}),
+      ...(updates.stateRegion !== undefined ? { stateRegion: String(updates.stateRegion).trim().slice(0, 80) } : {}),
+      ...(updates.cityTown !== undefined ? { cityTown: String(updates.cityTown).trim().slice(0, 80) } : {}),
       ...(updates.gender !== undefined ? { gender: String(updates.gender).trim().slice(0, 40) } : {}),
       ...(updates.ageRange !== undefined ? { ageRange: String(updates.ageRange).trim().slice(0, 32) } : {}),
       ...(updates.dateOfBirth !== undefined ? { dateOfBirth: String(updates.dateOfBirth).trim().slice(0, 32) } : {}),
@@ -525,7 +539,13 @@ export async function updateUserProfileFieldsInFirestore(
         if (cleanName) safePayload.fullName = cleanName;
       } else if (key === 'bio') {
         safePayload.bio = String(updatesRecord.bio || '').slice(0, 1000);
-      } else if (key === 'nationality' || key === 'countryOfResidence' || key === 'institutionCountry') {
+      } else if (
+        key === 'nationality' ||
+        key === 'countryOfResidence' ||
+        key === 'stateRegion' ||
+        key === 'cityTown' ||
+        key === 'institutionCountry'
+      ) {
         safePayload[key] = String(updatesRecord[key] || '').trim().slice(0, 80);
       } else if (key === 'gender') {
         safePayload.gender = String(updatesRecord.gender || '').trim().slice(0, 40);
@@ -552,7 +572,10 @@ export async function updateUserProfileFieldsInFirestore(
       } else if (key === 'profilePrivacy') {
         safePayload.profilePrivacy = normalizeProfilePrivacy(updatesRecord.profilePrivacy);
       } else if (key === 'membershipCategory') {
-        if (VALID_MEMBERSHIP_CATEGORY_SET.has(updatesRecord.membershipCategory)) {
+        if (
+          VALID_MEMBERSHIP_CATEGORY_SET.has(updatesRecord.membershipCategory) &&
+          existingData.membershipCategory !== updatesRecord.membershipCategory
+        ) {
           safePayload.membershipCategory = updatesRecord.membershipCategory;
         }
       } else if (key === 'termsVersion' || key === 'termsAcceptedAt') {
@@ -565,9 +588,19 @@ export async function updateUserProfileFieldsInFirestore(
     }
   }
 
-  // Self-heal missing or oversized required schema fields on legacy / skeleton documents
-  // so Firestore isValidUserPayload(incoming()) validation succeeds reliably.
-  if (!existingData.fullName || typeof existingData.fullName !== 'string' || existingData.fullName.length > 100) {
+  // Self-heal missing required schema fields ONLY when the self-healing security rule branch
+  // applies (role, email, or fullName is missing). Otherwise standard owner update rule forbids accountStatus/createdAt/email.
+  const needsSelfHealSchemaRepair =
+    !existingData.role ||
+    !VALID_USER_ROLE_SET.has(existingData.role as string) ||
+    !existingData.email ||
+    typeof existingData.email !== 'string' ||
+    existingData.email.trim() === '' ||
+    !existingData.fullName ||
+    typeof existingData.fullName !== 'string' ||
+    existingData.fullName.trim() === '';
+
+  if (!existingData.fullName || typeof existingData.fullName !== 'string' || existingData.fullName.trim() === '' || existingData.fullName.length > 100) {
     if (!safePayload.fullName) {
       safePayload.fullName = (
         (typeof existingData.fullName === 'string' && existingData.fullName.trim()) ||
@@ -578,17 +611,19 @@ export async function updateUserProfileFieldsInFirestore(
       ).slice(0, 100);
     }
   }
-  if (!existingData.email && cleanEmail) {
-    safePayload.email = cleanEmail;
-  }
-  if (!existingData.role || !VALID_USER_ROLE_SET.has(existingData.role as string)) {
-    safePayload.role = validFallbackRole;
-  }
-  if (!existingData.accountStatus) {
-    safePayload.accountStatus = fallbackUser?.accountStatus || 'ACTIVE';
-  }
-  if (!existingData.createdAt) {
-    safePayload.createdAt = fallbackUser?.createdAt || new Date().toISOString();
+  if (needsSelfHealSchemaRepair) {
+    if (!existingData.email && cleanEmail) {
+      safePayload.email = cleanEmail;
+    }
+    if (!existingData.role || !VALID_USER_ROLE_SET.has(existingData.role as string)) {
+      safePayload.role = validFallbackRole;
+    }
+    if (!existingData.accountStatus) {
+      safePayload.accountStatus = fallbackUser?.accountStatus || 'ACTIVE';
+    }
+    if (!existingData.createdAt) {
+      safePayload.createdAt = fallbackUser?.createdAt || new Date().toISOString();
+    }
   }
   if (typeof existingData.bio === 'string' && existingData.bio.length > 1000 && safePayload.bio === undefined) {
     safePayload.bio = existingData.bio.slice(0, 1000);
@@ -664,6 +699,21 @@ function mergeDuplicateUserRecords(records: User[], preferredTermsVersion?: stri
     if (!merged.profileImageUrl && candidate.profileImageUrl) merged.profileImageUrl = candidate.profileImageUrl;
     if (!merged.avatarUrl && candidate.avatarUrl) merged.avatarUrl = candidate.avatarUrl;
     if (!merged.bio && candidate.bio) merged.bio = candidate.bio;
+    if (!merged.nationality && candidate.nationality) merged.nationality = candidate.nationality;
+    if (!merged.countryOfResidence && candidate.countryOfResidence) merged.countryOfResidence = candidate.countryOfResidence;
+    if (!merged.stateRegion && candidate.stateRegion) merged.stateRegion = candidate.stateRegion;
+    if (!merged.cityTown && candidate.cityTown) merged.cityTown = candidate.cityTown;
+    if (!merged.gender && candidate.gender) merged.gender = candidate.gender;
+    if (!merged.ageRange && candidate.ageRange) merged.ageRange = candidate.ageRange;
+    if (!merged.dateOfBirth && candidate.dateOfBirth) merged.dateOfBirth = candidate.dateOfBirth;
+    if (!merged.institutionName && candidate.institutionName) merged.institutionName = candidate.institutionName;
+    if (!merged.institutionCountry && candidate.institutionCountry) merged.institutionCountry = candidate.institutionCountry;
+    if (!merged.preferredLanguage && candidate.preferredLanguage) merged.preferredLanguage = candidate.preferredLanguage;
+    if ((!merged.environmentalInterests || merged.environmentalInterests.length === 0) && candidate.environmentalInterests?.length) {
+      merged.environmentalInterests = candidate.environmentalInterests;
+    }
+    if (!merged.socialLinks && candidate.socialLinks) merged.socialLinks = candidate.socialLinks;
+    if (!merged.profilePrivacy && candidate.profilePrivacy) merged.profilePrivacy = candidate.profilePrivacy;
     if (!merged.email && candidate.email) merged.email = candidate.email;
     if (!merged.firebaseUid && candidate.firebaseUid) merged.firebaseUid = candidate.firebaseUid;
     if (roleWeight(candidate.role) > roleWeight(merged.role)) {
@@ -685,13 +735,21 @@ export async function getUserByEmailFromFirestore(
   preferredTermsVersion?: string
 ): Promise<User | null> {
   if (!db || !email) return null;
-  const cleanEmail = email.toLowerCase().trim();
+  const trimmedEmail = email.trim();
+  const cleanEmail = trimmedEmail.toLowerCase();
   try {
     const snap = await getDocs(query(collection(db, 'users'), where('email', '==', cleanEmail), limit(10)));
     clearFirestoreServiceStatus();
     if (!snap.empty) {
       const docs = snap.docs.map((d) => ({ id: d.id, ...d.data() } as User));
       return mergeDuplicateUserRecords(docs, preferredTermsVersion);
+    }
+    if (trimmedEmail && trimmedEmail !== cleanEmail) {
+      const exactSnap = await getDocs(query(collection(db, 'users'), where('email', '==', trimmedEmail), limit(10)));
+      if (!exactSnap.empty) {
+        const docs = exactSnap.docs.map((d) => ({ id: d.id, ...d.data() } as User));
+        return mergeDuplicateUserRecords(docs, preferredTermsVersion);
+      }
     }
     return null;
   } catch (err: any) {
@@ -713,7 +771,7 @@ export async function getUserByEmailFromFirestore(
 
 /**
  * Resolves the authoritative User profile by checking both the canonical Firebase UID document
- * and any email-matched records (so partial/skeleton UID docs never mask saved onboarding state).
+ * and any email-matched or firebaseUid-matched records (so partial/skeleton UID docs never mask saved onboarding state).
  */
 export async function resolveUserByIdentityFromFirestore(
   uid: string,
@@ -722,7 +780,8 @@ export async function resolveUserByIdentityFromFirestore(
 ): Promise<User | null> {
   if (!db || !uid) return null;
   const uidDoc = await getUserFromFirestore(uid);
-  const cleanEmail = (email || uidDoc?.email || '').toLowerCase().trim();
+  const rawEmail = (email || uidDoc?.email || '').trim();
+  const cleanEmail = rawEmail.toLowerCase();
 
   const uidDocNeedsFallback =
     !uidDoc ||
@@ -735,19 +794,36 @@ export async function resolveUserByIdentityFromFirestore(
     (Number(uidDoc.verifiedPoints) || 0) === 0;
 
   let emailDoc: User | null = null;
-  if (cleanEmail && uidDocNeedsFallback) {
-    emailDoc = await getUserByEmailFromFirestore(cleanEmail, preferredTermsVersion);
+  if (rawEmail && uidDocNeedsFallback) {
+    emailDoc = await getUserByEmailFromFirestore(rawEmail, preferredTermsVersion);
   }
 
-  if (!uidDoc && !emailDoc) return null;
-  if (!uidDoc && emailDoc) {
+  let firebaseUidDoc: User | null = null;
+  if (!uidDoc && !emailDoc) {
+    try {
+      const fbUidSnap = await getDocs(
+        query(collection(db, 'users'), where('firebaseUid', '==', uid), limit(10))
+      );
+      if (!fbUidSnap.empty) {
+        const docs = fbUidSnap.docs.map((d) => ({ id: d.id, ...d.data() } as User));
+        firebaseUidDoc = mergeDuplicateUserRecords(docs, preferredTermsVersion);
+      }
+    } catch {
+      // Fallback query is best-effort
+    }
+  }
+
+  const secondaryDoc = emailDoc || firebaseUidDoc;
+
+  if (!uidDoc && !secondaryDoc) return null;
+  if (!uidDoc && secondaryDoc) {
     return {
-      ...emailDoc,
+      ...secondaryDoc,
       id: uid,
       firebaseUid: uid,
     };
   }
-  if (uidDoc && !emailDoc) {
+  if (uidDoc && !secondaryDoc) {
     return {
       ...uidDoc,
       id: uid,
@@ -760,7 +836,7 @@ export async function resolveUserByIdentityFromFirestore(
   const merged = mergeDuplicateUserRecords(
     [
       { ...uidDoc!, id: uid, firebaseUid: uid },
-      ...(emailDoc && emailDoc.id !== uid ? [{ ...emailDoc, id: uid, firebaseUid: uid }] : []),
+      ...(secondaryDoc && secondaryDoc.id !== uid ? [{ ...secondaryDoc, id: uid, firebaseUid: uid }] : []),
     ],
     preferredTermsVersion
   );

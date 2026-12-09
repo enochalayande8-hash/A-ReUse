@@ -196,6 +196,8 @@ export const api = {
     bio?: string;
     nationality?: string;
     countryOfResidence?: string;
+    stateRegion?: string;
+    cityTown?: string;
     gender?: string;
     ageRange?: string;
     dateOfBirth?: string;

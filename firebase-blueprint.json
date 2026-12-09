@@ -28,6 +28,8 @@
         "bio": { "type": "string", "maxLength": 1000 },
         "nationality": { "type": "string", "maxLength": 80 },
         "countryOfResidence": { "type": "string", "maxLength": 80 },
+        "stateRegion": { "type": "string", "maxLength": 80 },
+        "cityTown": { "type": "string", "maxLength": 80 },
         "gender": { "type": "string", "maxLength": 40 },
         "ageRange": { "type": "string", "maxLength": 32 },
         "dateOfBirth": { "type": "string", "maxLength": 32 },

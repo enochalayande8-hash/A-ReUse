@@ -9,6 +9,8 @@ export interface AuthState {
   isTopAdmin: boolean;
   isAdmin: boolean;
   serviceError: FirestoreServiceErrorState | null;
+  profileReadDegraded: boolean;
+  agreementSkipped: boolean;
 }
 
 export interface ProfileUpdatePayload {
@@ -18,6 +20,8 @@ export interface ProfileUpdatePayload {
   bio?: string;
   nationality?: string;
   countryOfResidence?: string;
+  stateRegion?: string;
+  cityTown?: string;
   gender?: string;
   ageRange?: string;
   dateOfBirth?: string;
@@ -50,6 +54,7 @@ export interface AuthContextValue extends AuthState {
   claimTopAdmin: (bootstrapKey: string) => Promise<void>;
   refreshUser: () => Promise<void>;
   clearServiceError: () => void;
+  skipAgreementPrompt: () => void;
   updateProfile: (
     fullNameOrUpdates?: string | ProfileUpdatePayload,
     profileImageUrl?: string,

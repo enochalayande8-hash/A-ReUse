@@ -3,6 +3,42 @@
   "outputDirectory": "dist",
   "rewrites": [
     {
+      "source": "/api/notifications/:op",
+      "destination": "/api/notifications?op=:op"
+    },
+    {
+      "source": "/api/cloudinary/status",
+      "destination": "/api/media?action=cloudinary-status"
+    },
+    {
+      "source": "/api/upload/cloudinary-signature",
+      "destination": "/api/media?action=cloudinary-signature"
+    },
+    {
+      "source": "/api/upload/video",
+      "destination": "/api/media?action=upload-video"
+    },
+    {
+      "source": "/api/proof/upload-image",
+      "destination": "/api/media?action=proof-upload-image"
+    },
+    {
+      "source": "/api/admin/organization/upload-logo",
+      "destination": "/api/media?action=org-upload-logo"
+    },
+    {
+      "source": "/api/proof/edit",
+      "destination": "/api/proof/actions?action=edit"
+    },
+    {
+      "source": "/api/proof/analyze-evidence",
+      "destination": "/api/proof/actions?action=analyze-evidence"
+    },
+    {
+      "source": "/api/proof/record-fingerprint",
+      "destination": "/api/proof/actions?action=record-fingerprint"
+    },
+    {
       "source": "/((?!api/).*)",
       "destination": "/index.html"
     }

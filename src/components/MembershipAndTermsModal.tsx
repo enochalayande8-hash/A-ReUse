@@ -11,11 +11,12 @@ import {
 interface MembershipAndTermsModalProps {
   user: User;
   onComplete: (updates: {
-    membershipCategory: MembershipCategory;
+    membershipCategory?: MembershipCategory;
     termsAccepted: boolean;
     termsVersion: string;
     termsAcceptedAt: string;
   }) => Promise<void>;
+  onSkipReturningUser?: () => void;
 }
 
 const CATEGORY_DESCRIPTIONS: Record<MembershipCategory, string> = {
@@ -39,6 +40,7 @@ const getCategoryIcon = (category: MembershipCategory) => {
 export const MembershipAndTermsModal: React.FC<MembershipAndTermsModalProps> = ({
   user,
   onComplete,
+  onSkipReturningUser,
 }) => {
   const needsMembership = !user.membershipCategory;
   const needsTerms = !user.termsAccepted || user.termsVersion !== CURRENT_TERMS_VERSION;
@@ -80,7 +82,9 @@ export const MembershipAndTermsModal: React.FC<MembershipAndTermsModalProps> = (
     setIsSaving(true);
     try {
       await onComplete({
-        membershipCategory: selectedCategory,
+        ...(needsMembership || selectedCategory !== user.membershipCategory
+          ? { membershipCategory: selectedCategory }
+          : {}),
         termsAccepted: true,
         termsVersion: CURRENT_TERMS_VERSION,
         termsAcceptedAt: new Date().toISOString(),
@@ -223,14 +227,33 @@ export const MembershipAndTermsModal: React.FC<MembershipAndTermsModalProps> = (
             </div>
           )}
 
-          <div className="pt-2 flex justify-end">
-            <button
-              type="submit"
-              disabled={isSaving || !selectedCategory || (needsTerms && !agreedToTerms)}
-              className="w-full sm:w-auto px-6 py-3 rounded-xl bg-[#40281d] text-[#e2a72e] text-xs font-extrabold hover:bg-[#2C1810] transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shadow-sm"
-            >
-              {isSaving ? 'Saving & Continuing...' : 'Save & Continue to A-ReUse'}
-            </button>
+          <div className="pt-2 space-y-2.5">
+            <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-2.5">
+              {onSkipReturningUser ? (
+                <button
+                  type="button"
+                  disabled={isSaving}
+                  onClick={onSkipReturningUser}
+                  className="w-full sm:w-auto px-4 py-3 rounded-xl border border-[#40281d]/25 bg-white text-[#40281d] text-xs font-bold hover:bg-[#40281d]/5 transition-all cursor-pointer disabled:opacity-50"
+                >
+                  Already Registered? Skip
+                </button>
+              ) : (
+                <div />
+              )}
+              <button
+                type="submit"
+                disabled={isSaving || !selectedCategory || (needsTerms && !agreedToTerms)}
+                className="w-full sm:w-auto px-6 py-3 rounded-xl bg-[#40281d] text-[#e2a72e] text-xs font-extrabold hover:bg-[#2C1810] transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shadow-sm"
+              >
+                {isSaving ? 'Saving & Continuing...' : 'Save & Continue to A-ReUse'}
+              </button>
+            </div>
+            {onSkipReturningUser && (
+              <p className="text-[11px] text-[#78675e] leading-snug">
+                Temporary continuity option for already-registered returning members experiencing a re-prompt. Skipping closes this notice for your current session without altering your profile or points.
+              </p>
+            )}
           </div>
         </form>
       </div>

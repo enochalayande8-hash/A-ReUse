@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 import { MembershipCategory, User } from '../../types';
 import { AuthContextValue, ProfileUpdatePayload } from './authTypes';
 import { CURRENT_TERMS_VERSION } from '../../utils/communityPolicy';
@@ -81,6 +81,46 @@ function readVerifiedOnboardingSnapshot(uid?: string | null): VerifiedOnboarding
   return readSafeJson<VerifiedOnboardingSnapshot>(getOnboardingSnapshotKey(uid));
 }
 
+const getTermsSkipSessionKey = (uid: string) => `agm_terms_skip_${CURRENT_TERMS_VERSION}_${uid}`;
+const inMemoryTermsSkipSet = new Set<string>();
+
+function hasSkippedAgreementInSession(uid?: string | null): boolean {
+  if (!uid) return false;
+  if (inMemoryTermsSkipSet.has(uid)) return true;
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      return window.sessionStorage.getItem(getTermsSkipSessionKey(uid)) === '1';
+    }
+  } catch {
+    // ignore storage restriction
+  }
+  return false;
+}
+
+function markAgreementSkippedInSession(uid?: string | null): void {
+  if (!uid) return;
+  inMemoryTermsSkipSet.add(uid);
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.setItem(getTermsSkipSessionKey(uid), '1');
+    }
+  } catch {
+    // ignore storage restriction
+  }
+}
+
+function clearAgreementSkippedInSession(uid?: string | null): void {
+  if (!uid) return;
+  inMemoryTermsSkipSet.delete(uid);
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.removeItem(getTermsSkipSessionKey(uid));
+    }
+  } catch {
+    // ignore storage restriction
+  }
+}
+
 // Helper to determine if an email or UID is recognized as Top Admin
 export const isDesignatedTopAdmin = (email?: string | null, uid?: string | null): boolean => {
   if (uid && uid === 'Bo6cQS55HedBDEADJtcdTyaHqNa2') return true;
@@ -110,7 +150,7 @@ const pendingSignupByEmail = new Map<
 >();
 const inFlightSessionByUid = new Map<
   string,
-  Promise<{ user: User; token: string; serviceError: FirestoreServiceErrorState | null }>
+  Promise<{ user: User; token: string; serviceError: FirestoreServiceErrorState | null; profileReadFailed: boolean }>
 >();
 
 async function resolveUserSession(
@@ -118,7 +158,7 @@ async function resolveUserSession(
   customFullName?: string,
   extraFields?: SessionExtraFields,
   inMemoryFallbackUser?: User | null
-): Promise<{ user: User; token: string; serviceError: FirestoreServiceErrorState | null }> {
+): Promise<{ user: User; token: string; serviceError: FirestoreServiceErrorState | null; profileReadFailed: boolean }> {
   const cleanEmailKey = (fbUser?.email || '').toLowerCase().trim();
   const pendingSignup = cleanEmailKey ? pendingSignupByEmail.get(cleanEmailKey) : undefined;
   const effectiveFullName = customFullName || pendingSignup?.fullName;
@@ -136,6 +176,7 @@ async function resolveUserSession(
     user: User;
     token: string;
     serviceError: FirestoreServiceErrorState | null;
+    profileReadFailed: boolean;
   }> => {
     const idToken = await fbUser.getIdToken();
     const cleanEmail = (fbUser.email || '').toLowerCase().trim();
@@ -250,6 +291,8 @@ async function resolveUserSession(
       ...(existingUser?.bio !== undefined ? { bio: existingUser.bio } : {}),
       ...(existingUser?.nationality !== undefined ? { nationality: existingUser.nationality } : {}),
       ...(existingUser?.countryOfResidence !== undefined ? { countryOfResidence: existingUser.countryOfResidence } : {}),
+      ...(existingUser?.stateRegion !== undefined ? { stateRegion: existingUser.stateRegion } : {}),
+      ...(existingUser?.cityTown !== undefined ? { cityTown: existingUser.cityTown } : {}),
       ...(existingUser?.gender !== undefined ? { gender: existingUser.gender } : {}),
       ...(existingUser?.ageRange !== undefined ? { ageRange: existingUser.ageRange } : {}),
       ...(existingUser?.dateOfBirth !== undefined ? { dateOfBirth: existingUser.dateOfBirth } : {}),
@@ -364,14 +407,24 @@ async function resolveUserSession(
           };
           if (isTopAdmin) mergedUser.role = 'TOP_ADMIN';
           persistVerifiedOnboardingSnapshot(mergedUser);
-          return { user: mergedUser, token: res.token, serviceError: sessionServiceError };
+          return {
+            user: mergedUser,
+            token: res.token,
+            serviceError: sessionServiceError,
+            profileReadFailed: profileReadFailed && !cachedOnboarding?.termsAccepted && !sameUidFallback?.termsAccepted,
+          };
         }
       } catch (apiErr) {
         console.warn('[Auth] Backend API session unreachable, using Firestore session:', apiErr);
       }
     }
 
-    return { user: resolvedUser, token: idToken, serviceError: sessionServiceError };
+    return {
+      user: resolvedUser,
+      token: idToken,
+      serviceError: sessionServiceError,
+      profileReadFailed: profileReadFailed && !cachedOnboarding?.termsAccepted && !sameUidFallback?.termsAccepted,
+    };
   };
 
   if (fbUser?.uid && !effectiveExtraFields && !effectiveFullName && !inMemoryFallbackUser) {
@@ -390,6 +443,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [token, setToken] = useState<string | null>(getStoredToken());
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [serviceError, setServiceError] = useState<FirestoreServiceErrorState | null>(null);
+  const [profileReadDegraded, setProfileReadDegraded] = useState<boolean>(false);
+  const [agreementSkipped, setAgreementSkipped] = useState<boolean>(false);
+  const latestUserRef = useRef<User | null>(null);
+  latestUserRef.current = user;
 
   useEffect(() => {
     return subscribeFirestoreServiceStatus((nextError) => {
@@ -432,10 +489,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       .then(async (result) => {
         if (result && result.user && isMounted) {
           try {
-            const session = await resolveUserSession(result.user);
+            const session = await resolveUserSession(result.user, undefined, undefined, latestUserRef.current);
             setStoredToken(session.token);
             setToken(session.token);
             setUser(session.user);
+            setServiceError(session.serviceError);
+            setProfileReadDegraded(session.profileReadFailed);
+            setAgreementSkipped(hasSkippedAgreementInSession(session.user.id || session.user.firebaseUid));
           } catch (resErr) {
             console.warn('[Auth] Redirect resolution note:', resErr);
           }
@@ -456,17 +516,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       if (fbUser) {
         try {
-          const session = await resolveUserSession(fbUser, undefined, undefined, user);
+          const session = await resolveUserSession(fbUser, undefined, undefined, latestUserRef.current);
           if (isMounted) {
             setStoredToken(session.token);
             setToken(session.token);
             setUser(session.user);
             setServiceError(session.serviceError);
+            setProfileReadDegraded(session.profileReadFailed);
+            setAgreementSkipped(hasSkippedAgreementInSession(session.user.id || session.user.firebaseUid));
           }
         } catch (err) {
           console.warn('[Auth] Auth state restoration error:', err);
           if (isMounted) {
             setServiceError(reportFirestoreError(err, 'onAuthStateChanged'));
+            setProfileReadDegraded(true);
           }
         } finally {
           if (isMounted) setIsLoading(false);
@@ -544,6 +607,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                   ? data.termsAcceptedAt
                   : prev.termsAcceptedAt;
 
+              const nextNationality = data.nationality !== undefined ? data.nationality : prev.nationality;
+              const nextCountry =
+                data.countryOfResidence !== undefined ? data.countryOfResidence : prev.countryOfResidence;
+              const nextStateRegion = data.stateRegion !== undefined ? data.stateRegion : prev.stateRegion;
+              const nextCityTown = data.cityTown !== undefined ? data.cityTown : prev.cityTown;
               const nextAdminStatus = data.adminStatus ?? prev.adminStatus;
               const nextAccountStatus = data.accountStatus || prev.accountStatus;
               const nextVerifiedPoints = Math.max(Number(prev.verifiedPoints) || 0, Number(data.verifiedPoints) || 0);
@@ -566,6 +634,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 prev.profileImageUrl !== nextProfileImage ||
                 prev.avatarUrl !== nextAvatar ||
                 prev.bio !== nextBio ||
+                prev.nationality !== nextNationality ||
+                prev.countryOfResidence !== nextCountry ||
+                prev.stateRegion !== nextStateRegion ||
+                prev.cityTown !== nextCityTown ||
                 prev.adminStatus !== nextAdminStatus ||
                 prev.accountStatus !== nextAccountStatus ||
                 prev.membershipCategory !== nextMembershipCategory ||
@@ -583,6 +655,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                   profileImageUrl: nextProfileImage,
                   avatarUrl: nextAvatar,
                   bio: nextBio,
+                  nationality: nextNationality,
+                  countryOfResidence: nextCountry,
+                  stateRegion: nextStateRegion,
+                  cityTown: nextCityTown,
                   adminStatus: nextAdminStatus,
                   accountStatus: nextAccountStatus,
                   membershipCategory: nextMembershipCategory,
@@ -636,11 +712,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         try {
           const userCredential = await signInWithEmailAndPassword(auth, cleanEmail, password);
           const fbUser = userCredential.user;
-          const session = await resolveUserSession(fbUser);
+          const session = await resolveUserSession(fbUser, undefined, undefined, latestUserRef.current);
 
           setStoredToken(session.token);
           setToken(session.token);
           setUser(session.user);
+          setServiceError(session.serviceError);
+          setProfileReadDegraded(session.profileReadFailed);
+          setAgreementSkipped(hasSkippedAgreementInSession(session.user.id || session.user.firebaseUid));
           return;
         } catch (err: any) {
           fbError = err;
@@ -731,6 +810,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
           const session = await resolveUserSession(fbUser, cleanName, extraFields);
 
+          clearAgreementSkippedInSession(fbUser?.uid);
+          setAgreementSkipped(false);
+          setProfileReadDegraded(session.profileReadFailed);
+          setServiceError(session.serviceError);
           setStoredToken(session.token);
           setToken(session.token);
           setUser(session.user);
@@ -819,10 +902,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       if (resultUser) {
-        const session = await resolveUserSession(resultUser);
+        const session = await resolveUserSession(resultUser, undefined, undefined, latestUserRef.current);
         setStoredToken(session.token);
         setToken(session.token);
         setUser(session.user);
+        setServiceError(session.serviceError);
+        setProfileReadDegraded(session.profileReadFailed);
+        setAgreementSkipped(hasSkippedAgreementInSession(session.user.id || session.user.firebaseUid));
       }
     } catch (err: any) {
       if (err?.code === 'auth/popup-closed-by-user' || err?.code === 'auth/cancelled-popup-request') {
@@ -903,14 +989,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const logout = async () => {
+    const logoutUid = user?.id || auth?.currentUser?.uid;
     setIsLoading(true);
     try {
-      await unregisterDevicePushOnLogout(user?.id || auth?.currentUser?.uid).catch(() => {});
+      await unregisterDevicePushOnLogout(logoutUid).catch(() => {});
       if (auth) {
         await firebaseSignOut(auth).catch(() => {});
       }
       await api.logout().catch(() => {});
     } finally {
+      clearAgreementSkippedInSession(logoutUid);
+      setAgreementSkipped(false);
+      setProfileReadDegraded(false);
       setStoredToken(null);
       setToken(null);
       setUser(null);
@@ -998,12 +1088,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const refreshUser = async () => {
     if (auth?.currentUser) {
       try {
-        const session = await resolveUserSession(auth.currentUser, undefined, undefined, user);
+        const session = await resolveUserSession(auth.currentUser, undefined, undefined, latestUserRef.current);
         setUser(session.user);
         setServiceError(session.serviceError);
+        setProfileReadDegraded(session.profileReadFailed);
+        setAgreementSkipped(hasSkippedAgreementInSession(session.user.id || session.user.firebaseUid));
         return;
       } catch (err) {
         setServiceError(reportFirestoreError(err, 'refreshUser'));
+        setProfileReadDegraded(true);
         return;
       }
     }
@@ -1019,6 +1112,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const clearServiceError = () => {
     clearFirestoreServiceStatus();
     setServiceError(null);
+    setProfileReadDegraded(false);
+  };
+
+  const skipAgreementPrompt = () => {
+    const targetUid = auth?.currentUser?.uid || user?.id || (user as any)?.firebaseUid;
+    markAgreementSkippedInSession(targetUid);
+    setAgreementSkipped(true);
   };
 
   const updateProfile = async (
@@ -1081,6 +1181,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         ...(payload.bio !== undefined ? { bio: payload.bio } : {}),
         ...(payload.nationality !== undefined ? { nationality: payload.nationality } : {}),
         ...(payload.countryOfResidence !== undefined ? { countryOfResidence: payload.countryOfResidence } : {}),
+        ...(payload.stateRegion !== undefined ? { stateRegion: payload.stateRegion } : {}),
+        ...(payload.cityTown !== undefined ? { cityTown: payload.cityTown } : {}),
         ...(payload.gender !== undefined ? { gender: payload.gender } : {}),
         ...(payload.ageRange !== undefined ? { ageRange: payload.ageRange } : {}),
         ...(payload.dateOfBirth !== undefined ? { dateOfBirth: payload.dateOfBirth } : {}),
@@ -1097,6 +1199,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
       persistVerifiedOnboardingSnapshot(mergedLocal);
       setUser(mergedLocal);
+      if (isOnboardingUpdate && mergedLocal.termsAccepted === true && mergedLocal.termsVersion === CURRENT_TERMS_VERSION) {
+        clearAgreementSkippedInSession(targetId);
+        setAgreementSkipped(false);
+      }
     }
 
     // Best-effort sync to backend API without letting stale db.json overwrite Firestore metrics
@@ -1126,6 +1232,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isTopAdmin,
         isAdmin,
         serviceError,
+        profileReadDegraded,
+        agreementSkipped,
         login,
         signup,
         loginWithGoogle,
@@ -1135,6 +1243,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         claimTopAdmin,
         refreshUser,
         clearServiceError,
+        skipAgreementPrompt,
         updateProfile,
       }}
     >

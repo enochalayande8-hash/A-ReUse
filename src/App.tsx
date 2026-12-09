@@ -55,7 +55,19 @@ import {
 } from './types';
 
 const MainContent: React.FC = () => {
-  const { user, isAuthenticated, isAdmin, isTopAdmin, serviceError, refreshUser, clearServiceError, updateProfile } = useAuth();
+  const {
+    user,
+    isAuthenticated,
+    isAdmin,
+    isTopAdmin,
+    serviceError,
+    profileReadDegraded,
+    agreementSkipped,
+    refreshUser,
+    clearServiceError,
+    skipAgreementPrompt,
+    updateProfile,
+  } = useAuth();
 
   // Navigation State
   const [currentTab, setCurrentTab] = useState<string>('home');
@@ -438,9 +450,11 @@ const MainContent: React.FC = () => {
   };
 
   // Existing members missing membership classification or updated Community Rules / Terms acceptance
-  // Never show onboarding prompt when a transient/quota Firestore read error prevented loading the profile
+  // Never show onboarding prompt when a Firestore read error prevented loading the profile or user skipped re-prompt
   const needsClassificationOrTermsPrompt = Boolean(
     !serviceError &&
+      !profileReadDegraded &&
+      !agreementSkipped &&
       isAuthenticated &&
       user &&
       (!user.membershipCategory ||
@@ -655,6 +669,7 @@ const MainContent: React.FC = () => {
       {needsClassificationOrTermsPrompt && user && (
         <MembershipAndTermsModal
           user={user}
+          onSkipReturningUser={skipAgreementPrompt}
           onComplete={async (updates) => {
             await updateProfile(updates);
             fetchPublicData();
