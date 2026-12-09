@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { CommunityPost, User } from '../types';
+import { CommunityPost, ConnectComment, User } from '../types';
 import { useAuth } from '../services/auth/AuthContext';
 import { useBackgroundTasks } from '../services/background/BackgroundTasksContext';
 import { api } from '../services/api';
@@ -8,6 +8,10 @@ import {
   togglePinInFirestore,
   deleteCommunityPostFromFirestore,
   fetchRegisteredUsersFromFirestore,
+  fetchPostCommentsFromFirestore,
+  addPostCommentInFirestore,
+  deletePostCommentInFirestore,
+  createNotificationInFirestore,
 } from '../services/firebase/firestoreService';
 import { compressImageFile } from '../utils/mediaCompression';
 import { getUserBadges } from '../utils/badgeUtils';
@@ -37,6 +41,7 @@ import {
   Users,
   Search,
   Play,
+  CornerDownRight,
 } from 'lucide-react';
 
 interface ConnectPageProps {
@@ -97,6 +102,14 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [lastSubmittedTaskId, setLastSubmittedTaskId] = useState<string | null>(null);
+
+  // Comments & Replies State
+  const [expandedCommentsByPost, setExpandedCommentsByPost] = useState<Record<string, boolean>>({});
+  const [commentsByPost, setCommentsByPost] = useState<Record<string, ConnectComment[]>>({});
+  const [loadingCommentsByPost, setLoadingCommentsByPost] = useState<Record<string, boolean>>({});
+  const [commentDraftByPost, setCommentDraftByPost] = useState<Record<string, string>>({});
+  const [replyTargetByPost, setReplyTargetByPost] = useState<Record<string, ConnectComment | null>>({});
+  const [submittingCommentByPost, setSubmittingCommentByPost] = useState<Record<string, boolean>>({});
 
   // Sort posts: Pinned posts first, then chronological descending
   const sortPosts = (rawPosts: CommunityPost[]): CommunityPost[] => {
@@ -322,6 +335,9 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
     }
 
     const currentUserId = user.id;
+    const targetPost = localPosts.find((p) => p.id === postId);
+    const alreadyReacted = Boolean(targetPost?.reactions?.[emoji]?.includes(currentUserId));
+    const wasAdded = !alreadyReacted;
 
     // Optimistic local update
     setLocalPosts((prev) =>
@@ -347,12 +363,172 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
       })
     );
 
-    // Sync in Firestore & API
+    // Sync in Firestore & API, then emit server-verified reaction notification if added on another user's post
     try {
       await toggleReactionInFirestore(postId, emoji, currentUserId);
       api.reactToCommunityPost(postId, emoji).catch(() => {});
+      if (wasAdded && targetPost?.userId && targetPost.userId !== currentUserId) {
+        api
+          .emitNotification({
+            event: 'COMMUNITY_REACTION',
+            postId,
+            emoji,
+          })
+          .catch(async () => {
+            const slug = encodeURIComponent(emoji).replace(/[^a-zA-Z0-9]/g, '');
+            await createNotificationInFirestore({
+              id: `notif_${targetPost.userId}_react_${postId}_${currentUserId}_${slug}`,
+              userId: targetPost.userId,
+              actorUid: currentUserId,
+              title: `${user.fullName || 'A member'} reacted ${emoji} to your post`,
+              message: `On "${targetPost.title || 'Community update'}"`,
+              type: 'COMMUNITY_REACTION',
+              read: false,
+              createdAt: new Date().toISOString(),
+              linkTab: 'connect',
+              actionLabel: 'View Discussion',
+              eventKey: `react_${postId}_${currentUserId}_${slug}`,
+              metadata: { postId, emoji },
+            }).catch(() => {});
+          });
+      }
     } catch (err) {
       console.warn('[ConnectPage] Reaction sync note:', err);
+    }
+  };
+
+  // Toggle & load post comments
+  const handleToggleCommentsSection = async (postId: string) => {
+    const nextExpanded = !expandedCommentsByPost[postId];
+    setExpandedCommentsByPost((prev) => ({ ...prev, [postId]: nextExpanded }));
+    if (nextExpanded && !commentsByPost[postId]) {
+      setLoadingCommentsByPost((prev) => ({ ...prev, [postId]: true }));
+      try {
+        const fetched = await fetchPostCommentsFromFirestore(postId);
+        setCommentsByPost((prev) => ({ ...prev, [postId]: fetched }));
+      } finally {
+        setLoadingCommentsByPost((prev) => ({ ...prev, [postId]: false }));
+      }
+    }
+  };
+
+  // Submit a new comment or reply on a community post
+  const handleSubmitComment = async (e: React.FormEvent, post: CommunityPost) => {
+    e.preventDefault();
+    if (!isAuthenticated || !user) {
+      onNavigateToAuth();
+      return;
+    }
+    const postId = post.id;
+    const draft = (commentDraftByPost[postId] || '').trim();
+    if (!draft) return;
+
+    const replyTarget = replyTargetByPost[postId] || null;
+    const commentId = `cmt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const nowIso = new Date().toISOString();
+    const authorAvatar = user.profileImageUrl || user.avatarUrl;
+    const newComment: ConnectComment = {
+      id: commentId,
+      postId,
+      ...(replyTarget ? { parentCommentId: replyTarget.id } : {}),
+      authorId: user.id,
+      authorName: user.fullName || user.email.split('@')[0] || 'Movement Member',
+      authorRole: user.role,
+      ...(user.membershipCategory ? { authorMembershipCategory: user.membershipCategory } : {}),
+      ...(authorAvatar ? { authorProfileImageUrl: authorAvatar } : {}),
+      content: draft.slice(0, 2000),
+      createdAt: nowIso,
+    };
+
+    setSubmittingCommentByPost((prev) => ({ ...prev, [postId]: true }));
+    setError(null);
+    try {
+      const saved = await addPostCommentInFirestore(postId, newComment);
+      setCommentsByPost((prev) => ({
+        ...prev,
+        [postId]: [...(prev[postId] || []), saved],
+      }));
+      setLocalPosts((prev) =>
+        prev.map((p) =>
+          p.id === postId
+            ? { ...p, commentCount: (commentsByPost[postId]?.length ?? p.commentCount ?? 0) + 1 }
+            : p
+        )
+      );
+      setCommentDraftByPost((prev) => ({ ...prev, [postId]: '' }));
+      setReplyTargetByPost((prev) => ({ ...prev, [postId]: null }));
+
+      // Emit verified server notifications + FCM push for post owner and parent comment author
+      api
+        .emitNotification({
+          event: 'COMMUNITY_COMMENT',
+          postId,
+          commentId: saved.id,
+        })
+        .catch(async () => {
+          const snippet = saved.content.slice(0, 140);
+          if (post.userId && post.userId !== user.id) {
+            await createNotificationInFirestore({
+              id: `notif_${post.userId}_comment_${postId}_${saved.id}`,
+              userId: post.userId,
+              actorUid: user.id,
+              title: `${saved.authorName} commented on your post 💬`,
+              message: `"${snippet}"`,
+              type: 'COMMUNITY_COMMENT',
+              read: false,
+              createdAt: nowIso,
+              linkTab: 'connect',
+              actionLabel: 'View Comment',
+              eventKey: `comment_${postId}_${saved.id}`,
+              metadata: { postId, commentId: saved.id },
+            }).catch(() => {});
+          }
+          if (
+            replyTarget?.authorId &&
+            replyTarget.authorId !== user.id &&
+            replyTarget.authorId !== post.userId
+          ) {
+            await createNotificationInFirestore({
+              id: `notif_${replyTarget.authorId}_reply_${postId}_${saved.id}`,
+              userId: replyTarget.authorId,
+              actorUid: user.id,
+              title: `${saved.authorName} replied to your comment 💬`,
+              message: `"${snippet}"`,
+              type: 'COMMUNITY_REPLY',
+              read: false,
+              createdAt: nowIso,
+              linkTab: 'connect',
+              actionLabel: 'View Reply',
+              eventKey: `reply_${postId}_${saved.id}`,
+              metadata: { postId, commentId: saved.id, parentCommentId: replyTarget.id },
+            }).catch(() => {});
+          }
+        });
+    } catch (err: any) {
+      setError(err?.message || 'Unable to save comment. Please try again.');
+    } finally {
+      setSubmittingCommentByPost((prev) => ({ ...prev, [postId]: false }));
+    }
+  };
+
+  const handleDeleteComment = async (postId: string, comment: ConnectComment) => {
+    if (!user) return;
+    const isCommentByTopAdmin = comment.authorRole === 'TOP_ADMIN';
+    if (!isTopAdmin && isAdmin && isCommentByTopAdmin) {
+      setError('Admins cannot delete comments published by Top Admin.');
+      return;
+    }
+    const canDeleteCmt = isTopAdmin || (isAdmin && !isCommentByTopAdmin) || user.id === comment.authorId;
+    if (!canDeleteCmt) return;
+
+    const ok = await deletePostCommentInFirestore(postId, comment.id);
+    if (ok) {
+      setCommentsByPost((prev) => ({
+        ...prev,
+        [postId]: (prev[postId] || []).filter(
+          (c) => c.id !== comment.id && c.parentCommentId !== comment.id
+        ),
+      }));
     }
   };
 
@@ -943,6 +1119,8 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
                     <img
                       src={post.imageUrl}
                       alt={post.title}
+                      loading="lazy"
+                      decoding="async"
                       onClick={() => setModalImagePost(post)}
                       className="w-full max-h-72 object-cover rounded-xl border border-[#eadfce] cursor-pointer hover:opacity-95 transition-opacity"
                     />
@@ -986,12 +1164,224 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
                     })}
                   </div>
 
-                  {post.likesCount > 0 && (
-                    <span className="text-[11px] text-[#78675e] font-medium">
-                      {post.likesCount} {post.likesCount === 1 ? 'reaction' : 'reactions'}
-                    </span>
-                  )}
+                  <div className="flex items-center gap-2">
+                    {post.likesCount > 0 && (
+                      <span className="text-[11px] text-[#78675e] font-medium">
+                        {post.likesCount} {post.likesCount === 1 ? 'reaction' : 'reactions'}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleToggleCommentsSection(post.id)}
+                      className={`px-2.5 py-1 rounded-full text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer border ${
+                        expandedCommentsByPost[post.id]
+                          ? 'bg-[#40281d] text-[#fffdf8] border-[#40281d]'
+                          : 'bg-[#fbf7ed] text-[#5c463b] border-[#eadfce] hover:bg-white hover:border-[#e2a72e]'
+                      }`}
+                    >
+                      <MessageSquare className="w-3.5 h-3.5" />
+                      <span>
+                        Comments
+                        {(commentsByPost[post.id]?.length ?? post.commentCount ?? 0) > 0
+                          ? ` (${commentsByPost[post.id]?.length ?? post.commentCount})`
+                          : ''}
+                      </span>
+                    </button>
+                  </div>
                 </div>
+
+                {/* Expandable Comments & Replies Thread */}
+                {expandedCommentsByPost[post.id] && (
+                  <div className="mt-3 pt-3 border-t border-[#eadfce] space-y-3 animate-fadeIn">
+                    {loadingCommentsByPost[post.id] ? (
+                      <p className="text-[11px] text-[#78675e]">Loading comments...</p>
+                    ) : (
+                      (() => {
+                        const allComments = commentsByPost[post.id] || [];
+                        const topLevel = allComments.filter((c) => !c.parentCommentId);
+                        const repliesMap = new Map<string, ConnectComment[]>();
+                        allComments
+                          .filter((c) => c.parentCommentId)
+                          .forEach((rep) => {
+                            const key = rep.parentCommentId!;
+                            const arr = repliesMap.get(key) || [];
+                            arr.push(rep);
+                            repliesMap.set(key, arr);
+                          });
+
+                        if (allComments.length === 0) {
+                          return (
+                            <p className="text-[11px] text-[#78675e]">
+                              No comments yet. Be the first to encourage or reply!
+                            </p>
+                          );
+                        }
+
+                        const renderCommentRow = (cmt: ConnectComment, isReply = false) => {
+                          const canDel =
+                            Boolean(user) &&
+                            (isTopAdmin ||
+                              (isAdmin && cmt.authorRole !== 'TOP_ADMIN') ||
+                              user?.id === cmt.authorId);
+
+                          return (
+                            <div
+                              key={cmt.id}
+                              className={`${
+                                isReply
+                                  ? 'ml-6 pl-3 border-l-2 border-[#eadfce] bg-[#fffdf8]'
+                                  : 'bg-[#fbf7ed]/80 border border-[#eadfce]'
+                              } rounded-xl p-2.5 space-y-1`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSelectedProfileUser({
+                                      id: cmt.authorId,
+                                      user: {
+                                        id: cmt.authorId,
+                                        fullName: cmt.authorName,
+                                        role: cmt.authorRole,
+                                        membershipCategory: cmt.authorMembershipCategory,
+                                        profileImageUrl: cmt.authorProfileImageUrl,
+                                      },
+                                    })
+                                  }
+                                  className="flex items-center gap-2 text-left cursor-pointer group"
+                                >
+                                  {isReply && (
+                                    <CornerDownRight className="w-3 h-3 text-[#78675e] shrink-0" />
+                                  )}
+                                  <UserAvatar
+                                    src={cmt.authorProfileImageUrl}
+                                    alt={cmt.authorName}
+                                    fallbackText={cmt.authorName}
+                                    imgClassName="w-6 h-6 rounded-full object-cover border border-[#eadfce]"
+                                    fallbackClassName="w-6 h-6 rounded-full bg-[#40281d] text-[#e2a72e] text-[10px] font-bold flex items-center justify-center"
+                                  />
+                                  <span className="text-[11px] font-bold text-[#40281d] group-hover:underline">
+                                    {cmt.authorName}
+                                  </span>
+                                  <MembershipBadgeIcon category={cmt.authorMembershipCategory} size="sm" />
+                                  <span className="text-[10px] text-[#78675e]">
+                                    {cmt.createdAt
+                                      ? new Date(cmt.createdAt).toLocaleDateString(undefined, {
+                                          month: 'short',
+                                          day: 'numeric',
+                                        })
+                                      : 'Now'}
+                                  </span>
+                                </button>
+
+                                <div className="flex items-center gap-1.5">
+                                  {!isReply && isAuthenticated && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setReplyTargetByPost((prev) => ({
+                                          ...prev,
+                                          [post.id]: cmt,
+                                        }))
+                                      }
+                                      className="text-[10px] font-bold text-[#46705b] hover:underline cursor-pointer"
+                                    >
+                                      Reply
+                                    </button>
+                                  )}
+                                  {canDel && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteComment(post.id, cmt)}
+                                      className="text-[#78675e] hover:text-red-700 p-0.5 cursor-pointer"
+                                      title="Delete comment"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                              <p className="text-xs text-[#40281d] leading-relaxed pl-8 whitespace-pre-line">
+                                {cmt.content}
+                              </p>
+                            </div>
+                          );
+                        };
+
+                        return (
+                          <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                            {topLevel.map((cmt) => (
+                              <div key={cmt.id} className="space-y-1.5">
+                                {renderCommentRow(cmt, false)}
+                                {(repliesMap.get(cmt.id) || []).map((rep) => renderCommentRow(rep, true))}
+                              </div>
+                            ))}
+                          </div>
+                        );
+                      })()
+                    )}
+
+                    {/* Comment / Reply Composer */}
+                    {isAuthenticated ? (
+                      <form onSubmit={(e) => handleSubmitComment(e, post)} className="space-y-1.5">
+                        {replyTargetByPost[post.id] && (
+                          <div className="flex items-center justify-between px-2.5 py-1 rounded-lg bg-[#f4df9e]/40 text-[11px] text-[#40281d]">
+                            <span>
+                              Replying to <strong>{replyTargetByPost[post.id]!.authorName}</strong>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setReplyTargetByPost((prev) => ({ ...prev, [post.id]: null }))
+                              }
+                              className="text-[10px] font-bold text-[#78675e] hover:text-[#40281d] cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        )}
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            maxLength={2000}
+                            value={commentDraftByPost[post.id] || ''}
+                            onChange={(e) =>
+                              setCommentDraftByPost((prev) => ({
+                                ...prev,
+                                [post.id]: e.target.value,
+                              }))
+                            }
+                            placeholder={
+                              replyTargetByPost[post.id]
+                                ? `Write a reply to ${replyTargetByPost[post.id]!.authorName}...`
+                                : 'Write a supportive comment or tip...'
+                            }
+                            className="flex-1 px-3 py-2 rounded-xl bg-white border border-[#eadfce] text-xs text-[#40281d] focus:border-[#e2a72e] focus:outline-hidden"
+                          />
+                          <button
+                            type="submit"
+                            disabled={
+                              submittingCommentByPost[post.id] ||
+                              !(commentDraftByPost[post.id] || '').trim()
+                            }
+                            className="px-3.5 py-2 rounded-xl bg-[#40281d] text-[#e2a72e] text-xs font-extrabold hover:bg-[#2C1810] disabled:opacity-50 transition-colors cursor-pointer flex items-center gap-1"
+                          >
+                            <Send className="w-3 h-3" />
+                            <span>{replyTargetByPost[post.id] ? 'Reply' : 'Post'}</span>
+                          </button>
+                        </div>
+                      </form>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={onNavigateToAuth}
+                        className="text-[11px] font-bold text-[#46705b] hover:underline cursor-pointer"
+                      >
+                        Log in to add a comment or reply
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             );
           })}

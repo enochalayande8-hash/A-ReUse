@@ -32,9 +32,54 @@ import {
 import { doc, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase/firebaseConfig';
 import { unregisterDevicePushOnLogout } from '../firebase/messagingService';
-import { isAndroidAppOrWebView } from '../firebase/safeStorage';
+import { isAndroidAppOrWebView, readSafeJson, writeSafeJson } from '../firebase/safeStorage';
+import {
+  classifyFirestoreError,
+  clearFirestoreServiceStatus,
+  FirestoreServiceErrorState,
+  formatFirestoreErrorMessage,
+  isTransientOrQuotaFirestoreError,
+  reportFirestoreError,
+  subscribeFirestoreServiceStatus,
+} from '../../utils/firestoreErrors';
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
+
+interface VerifiedOnboardingSnapshot {
+  uid: string;
+  email: string;
+  membershipCategory: MembershipCategory;
+  termsAccepted: boolean;
+  termsVersion: string;
+  termsAcceptedAt: string;
+  fullName?: string;
+  updatedAt: string;
+}
+
+const getOnboardingSnapshotKey = (uid: string) => `agm_verified_onboarding_${uid}`;
+
+function persistVerifiedOnboardingSnapshot(user: Partial<User> | null | undefined): void {
+  const uid = user?.id || user?.firebaseUid;
+  if (!uid || !user?.membershipCategory || user?.termsAccepted !== true || !user?.termsVersion) {
+    return;
+  }
+  const snapshot: VerifiedOnboardingSnapshot = {
+    uid,
+    email: (user.email || '').toLowerCase().trim(),
+    membershipCategory: user.membershipCategory,
+    termsAccepted: true,
+    termsVersion: user.termsVersion,
+    termsAcceptedAt: user.termsAcceptedAt || new Date().toISOString(),
+    ...(user.fullName ? { fullName: user.fullName } : {}),
+    updatedAt: new Date().toISOString(),
+  };
+  writeSafeJson(getOnboardingSnapshotKey(uid), snapshot);
+}
+
+function readVerifiedOnboardingSnapshot(uid?: string | null): VerifiedOnboardingSnapshot | null {
+  if (!uid) return null;
+  return readSafeJson<VerifiedOnboardingSnapshot>(getOnboardingSnapshotKey(uid));
+}
 
 // Helper to determine if an email or UID is recognized as Top Admin
 export const isDesignatedTopAdmin = (email?: string | null, uid?: string | null): boolean => {
@@ -63,41 +108,66 @@ const pendingSignupByEmail = new Map<
   string,
   { fullName?: string; extraFields: SessionExtraFields }
 >();
-const inFlightSessionByUid = new Map<string, Promise<{ user: User; token: string }>>();
+const inFlightSessionByUid = new Map<
+  string,
+  Promise<{ user: User; token: string; serviceError: FirestoreServiceErrorState | null }>
+>();
 
 async function resolveUserSession(
   fbUser: any,
   customFullName?: string,
-  extraFields?: SessionExtraFields
-): Promise<{ user: User; token: string }> {
+  extraFields?: SessionExtraFields,
+  inMemoryFallbackUser?: User | null
+): Promise<{ user: User; token: string; serviceError: FirestoreServiceErrorState | null }> {
   const cleanEmailKey = (fbUser?.email || '').toLowerCase().trim();
   const pendingSignup = cleanEmailKey ? pendingSignupByEmail.get(cleanEmailKey) : undefined;
   const effectiveFullName = customFullName || pendingSignup?.fullName;
   const effectiveExtraFields = extraFields || pendingSignup?.extraFields;
 
   // Deduplicate concurrent session resolutions for the same UID when no new onboarding fields are supplied
-  if (!effectiveExtraFields && !effectiveFullName && fbUser?.uid) {
+  if (!effectiveExtraFields && !effectiveFullName && !inMemoryFallbackUser && fbUser?.uid) {
     const existingFlight = inFlightSessionByUid.get(fbUser.uid);
     if (existingFlight) {
       return existingFlight;
     }
   }
 
-  const runResolution = async (): Promise<{ user: User; token: string }> => {
+  const runResolution = async (): Promise<{
+    user: User;
+    token: string;
+    serviceError: FirestoreServiceErrorState | null;
+  }> => {
     const idToken = await fbUser.getIdToken();
     const cleanEmail = (fbUser.email || '').toLowerCase().trim();
     const isTopAdmin = isDesignatedTopAdmin(cleanEmail, fbUser.uid);
 
     // 1. Read authoritative user profile & metrics from Firestore FIRST (merging UID + email docs safely)
     let existingUser: User | null = null;
+    let profileReadFailed = false;
+    let sessionServiceError: FirestoreServiceErrorState | null = null;
+
     try {
       existingUser = await resolveUserByIdentityFromFirestore(
         fbUser.uid,
         cleanEmail,
         CURRENT_TERMS_VERSION
       );
+      clearFirestoreServiceStatus();
     } catch (fsErr) {
-      console.warn('[Firestore] Note reading user document:', fsErr);
+      profileReadFailed = true;
+      sessionServiceError = reportFirestoreError(fsErr, 'resolveUserSession.readProfile');
+      console.warn('[Firestore] Profile read failed during session resolution:', fsErr);
+    }
+
+    const cachedOnboarding = readVerifiedOnboardingSnapshot(fbUser.uid);
+    const sameUidFallback =
+      inMemoryFallbackUser &&
+      (inMemoryFallbackUser.id === fbUser.uid || inMemoryFallbackUser.firebaseUid === fbUser.uid)
+        ? inMemoryFallbackUser
+        : null;
+
+    if (profileReadFailed && sameUidFallback) {
+      existingUser = sameUidFallback;
     }
 
     let resolvedRole: 'TOP_ADMIN' | 'ADMIN' | 'REGISTERED_USER' = isTopAdmin
@@ -108,13 +178,15 @@ async function resolveUserSession(
     if (isTopAdmin) {
       resolvedRole = 'TOP_ADMIN';
       resolvedAdminStatus = 'ACTIVE';
-      ensureAdminRecordInFirestore(
-        fbUser.uid,
-        cleanEmail,
-        effectiveFullName || existingUser?.fullName || fbUser.displayName,
-        'TOP_ADMIN'
-      ).catch(() => {});
-    } else {
+      if (!profileReadFailed) {
+        ensureAdminRecordInFirestore(
+          fbUser.uid,
+          cleanEmail,
+          effectiveFullName || existingUser?.fullName || fbUser.displayName,
+          'TOP_ADMIN'
+        ).catch(() => {});
+      }
+    } else if (!profileReadFailed) {
       const isAppointed = await checkIfUserIsAdminInFirestore(fbUser.uid, cleanEmail);
       if (isAppointed) {
         resolvedRole = 'ADMIN';
@@ -134,26 +206,33 @@ async function resolveUserSession(
     const isPrivilegedAdmin = resolvedRole === 'TOP_ADMIN' || resolvedRole === 'ADMIN';
 
     const bestInitialName =
-      [effectiveFullName, existingUser?.fullName, fbUser.displayName].find(
+      [effectiveFullName, existingUser?.fullName, cachedOnboarding?.fullName, fbUser.displayName].find(
         (n) => n && !isGenericDisplayName(n, cleanEmail)
       ) ||
       existingUser?.fullName ||
+      cachedOnboarding?.fullName ||
       fbUser.displayName ||
       cleanEmail.split('@')[0] ||
       'Movement Member';
 
     const resolvedMembershipCategory =
-      effectiveExtraFields?.membershipCategory || existingUser?.membershipCategory;
+      effectiveExtraFields?.membershipCategory ||
+      existingUser?.membershipCategory ||
+      (profileReadFailed ? cachedOnboarding?.membershipCategory : undefined);
     const hasTermsAccepted = Boolean(
-      effectiveExtraFields?.termsAccepted || existingUser?.termsAccepted
+      effectiveExtraFields?.termsAccepted ||
+        existingUser?.termsAccepted ||
+        (profileReadFailed && cachedOnboarding?.termsAccepted)
     );
     const resolvedTermsVersion =
       effectiveExtraFields?.termsVersion ||
       existingUser?.termsVersion ||
+      (profileReadFailed ? cachedOnboarding?.termsVersion : undefined) ||
       CURRENT_TERMS_VERSION;
     const resolvedTermsAcceptedAt =
       effectiveExtraFields?.termsAcceptedAt ||
       existingUser?.termsAcceptedAt ||
+      (profileReadFailed ? cachedOnboarding?.termsAcceptedAt : undefined) ||
       new Date().toISOString();
 
     let resolvedUser: User = {
@@ -189,94 +268,102 @@ async function resolveUserSession(
       verifiedCo2eAvoidedGramsMax: existingUser?.verifiedCo2eAvoidedGramsMax || 0,
     };
 
-    // 2. Reconcile verified stats & wiped profile fields when user doc is missing or has zero/placeholder data
-    const shouldReconcile =
-      !existingUser ||
-      (Number(resolvedUser.verifiedPoints) || 0) === 0 ||
-      (Number(resolvedUser.verifiedActionsCount) || 0) === 0 ||
-      (Number(resolvedUser.verifiedBagsAvoided) || 0) === 0 ||
-      isGenericDisplayName(resolvedUser.fullName, cleanEmail) ||
-      !resolvedUser.membershipCategory ||
-      !resolvedUser.profileImageUrl;
+    if (!profileReadFailed) {
+      // 2. Reconcile verified stats & wiped profile fields when user doc is missing or has zero/placeholder data
+      const shouldReconcile =
+        !existingUser ||
+        (Number(resolvedUser.verifiedPoints) || 0) === 0 ||
+        (Number(resolvedUser.verifiedActionsCount) || 0) === 0 ||
+        (Number(resolvedUser.verifiedBagsAvoided) || 0) === 0 ||
+        isGenericDisplayName(resolvedUser.fullName, cleanEmail) ||
+        !resolvedUser.membershipCategory ||
+        !resolvedUser.profileImageUrl;
 
-    if (shouldReconcile) {
-      resolvedUser = await reconcileUserStatsFromFirestore(resolvedUser, isPrivilegedAdmin);
+      if (shouldReconcile) {
+        resolvedUser = await reconcileUserStatsFromFirestore(resolvedUser, isPrivilegedAdmin);
+      }
+
+      // Initialize doc in Firestore if brand new, or safely fill missing profile fields without overwriting stats
+      await saveUserToFirestore(resolvedUser).catch(() => {});
     }
 
-    // Initialize doc in Firestore if brand new, or safely fill missing profile fields without overwriting stats
-    await saveUserToFirestore(resolvedUser).catch(() => {});
+    // Persist verified onboarding snapshot locally as a defensive guard against transient quota errors
+    persistVerifiedOnboardingSnapshot(resolvedUser);
 
     // 3. Synchronize backend Express session (hydrating db.json up to Firestore truth, NEVER downgrading)
-    try {
-      const res = await api.firebaseSession({
-        uid: fbUser.uid,
-        email: cleanEmail,
-        fullName: resolvedUser.fullName,
-        idToken,
-        ...(resolvedUser.profileImageUrl ? { profileImageUrl: resolvedUser.profileImageUrl } : {}),
-        ...(resolvedUser.bio !== undefined ? { bio: resolvedUser.bio } : {}),
-        ...(resolvedUser.membershipCategory ? { membershipCategory: resolvedUser.membershipCategory } : {}),
-        ...(resolvedUser.termsAccepted !== undefined ? { termsAccepted: resolvedUser.termsAccepted } : {}),
-        ...(resolvedUser.termsVersion ? { termsVersion: resolvedUser.termsVersion } : {}),
-        ...(resolvedUser.termsAcceptedAt ? { termsAcceptedAt: resolvedUser.termsAcceptedAt } : {}),
-        verifiedActionsCount: resolvedUser.verifiedActionsCount,
-        verifiedPoints: resolvedUser.verifiedPoints,
-        verifiedReusableBagUses: resolvedUser.verifiedReusableBagUses,
-        verifiedBagsAvoided: resolvedUser.verifiedBagsAvoided,
-        verifiedCo2eAvoidedGramsMin: resolvedUser.verifiedCo2eAvoidedGramsMin,
-        verifiedCo2eAvoidedGramsMax: resolvedUser.verifiedCo2eAvoidedGramsMax,
-      });
-      if (res && res.user && res.token) {
-        const mergedTermsAccepted =
-          resolvedUser.termsAccepted === true || res.user.termsAccepted === true
-            ? true
-            : resolvedUser.termsAccepted ?? res.user.termsAccepted;
-        const mergedTermsVersion =
-          resolvedUser.termsVersion === CURRENT_TERMS_VERSION
-            ? CURRENT_TERMS_VERSION
-            : res.user.termsVersion === CURRENT_TERMS_VERSION && res.user.termsAccepted === true
-            ? CURRENT_TERMS_VERSION
-            : resolvedUser.termsVersion || res.user.termsVersion;
+    if (!profileReadFailed) {
+      try {
+        const res = await api.firebaseSession({
+          uid: fbUser.uid,
+          email: cleanEmail,
+          fullName: resolvedUser.fullName,
+          idToken,
+          ...(resolvedUser.profileImageUrl ? { profileImageUrl: resolvedUser.profileImageUrl } : {}),
+          ...(resolvedUser.bio !== undefined ? { bio: resolvedUser.bio } : {}),
+          ...(resolvedUser.membershipCategory ? { membershipCategory: resolvedUser.membershipCategory } : {}),
+          ...(resolvedUser.termsAccepted !== undefined ? { termsAccepted: resolvedUser.termsAccepted } : {}),
+          ...(resolvedUser.termsVersion ? { termsVersion: resolvedUser.termsVersion } : {}),
+          ...(resolvedUser.termsAcceptedAt ? { termsAcceptedAt: resolvedUser.termsAcceptedAt } : {}),
+          verifiedActionsCount: resolvedUser.verifiedActionsCount,
+          verifiedPoints: resolvedUser.verifiedPoints,
+          verifiedReusableBagUses: resolvedUser.verifiedReusableBagUses,
+          verifiedBagsAvoided: resolvedUser.verifiedBagsAvoided,
+          verifiedCo2eAvoidedGramsMin: resolvedUser.verifiedCo2eAvoidedGramsMin,
+          verifiedCo2eAvoidedGramsMax: resolvedUser.verifiedCo2eAvoidedGramsMax,
+        });
+        if (res && res.user && res.token) {
+          const mergedTermsAccepted =
+            resolvedUser.termsAccepted === true || res.user.termsAccepted === true
+              ? true
+              : resolvedUser.termsAccepted ?? res.user.termsAccepted;
+          const mergedTermsVersion =
+            resolvedUser.termsVersion === CURRENT_TERMS_VERSION
+              ? CURRENT_TERMS_VERSION
+              : res.user.termsVersion === CURRENT_TERMS_VERSION && res.user.termsAccepted === true
+              ? CURRENT_TERMS_VERSION
+              : resolvedUser.termsVersion || res.user.termsVersion;
 
-        const mergedUser: User = {
-          ...res.user,
-          ...resolvedUser,
-          fullName: !isGenericDisplayName(resolvedUser.fullName, cleanEmail)
-            ? resolvedUser.fullName
-            : res.user.fullName,
-          membershipCategory: resolvedUser.membershipCategory || res.user.membershipCategory,
-          termsAccepted: mergedTermsAccepted,
-          termsVersion: mergedTermsVersion,
-          termsAcceptedAt: resolvedUser.termsAcceptedAt || res.user.termsAcceptedAt,
-          profileImageUrl: resolvedUser.profileImageUrl || res.user.profileImageUrl,
-          bio: resolvedUser.bio ?? res.user.bio,
-          verifiedActionsCount: Math.max(resolvedUser.verifiedActionsCount || 0, res.user.verifiedActionsCount || 0),
-          verifiedPoints: Math.max(resolvedUser.verifiedPoints || 0, res.user.verifiedPoints || 0),
-          verifiedReusableBagUses: Math.max(
-            resolvedUser.verifiedReusableBagUses || 0,
-            res.user.verifiedReusableBagUses || 0
-          ),
-          verifiedBagsAvoided: Math.max(resolvedUser.verifiedBagsAvoided || 0, res.user.verifiedBagsAvoided || 0),
-          verifiedCo2eAvoidedGramsMin: Math.max(
-            resolvedUser.verifiedCo2eAvoidedGramsMin || 0,
-            res.user.verifiedCo2eAvoidedGramsMin || 0
-          ),
-          verifiedCo2eAvoidedGramsMax: Math.max(
-            resolvedUser.verifiedCo2eAvoidedGramsMax || 0,
-            res.user.verifiedCo2eAvoidedGramsMax || 0
-          ),
-        };
-        if (isTopAdmin) mergedUser.role = 'TOP_ADMIN';
-        return { user: mergedUser, token: res.token };
+          const mergedUser: User = {
+            ...res.user,
+            ...resolvedUser,
+            fullName: !isGenericDisplayName(resolvedUser.fullName, cleanEmail)
+              ? resolvedUser.fullName
+              : res.user.fullName,
+            membershipCategory: resolvedUser.membershipCategory || res.user.membershipCategory,
+            termsAccepted: mergedTermsAccepted,
+            termsVersion: mergedTermsVersion,
+            termsAcceptedAt: resolvedUser.termsAcceptedAt || res.user.termsAcceptedAt,
+            profileImageUrl: resolvedUser.profileImageUrl || res.user.profileImageUrl,
+            bio: resolvedUser.bio ?? res.user.bio,
+            verifiedActionsCount: Math.max(resolvedUser.verifiedActionsCount || 0, res.user.verifiedActionsCount || 0),
+            verifiedPoints: Math.max(resolvedUser.verifiedPoints || 0, res.user.verifiedPoints || 0),
+            verifiedReusableBagUses: Math.max(
+              resolvedUser.verifiedReusableBagUses || 0,
+              res.user.verifiedReusableBagUses || 0
+            ),
+            verifiedBagsAvoided: Math.max(resolvedUser.verifiedBagsAvoided || 0, res.user.verifiedBagsAvoided || 0),
+            verifiedCo2eAvoidedGramsMin: Math.max(
+              resolvedUser.verifiedCo2eAvoidedGramsMin || 0,
+              res.user.verifiedCo2eAvoidedGramsMin || 0
+            ),
+            verifiedCo2eAvoidedGramsMax: Math.max(
+              resolvedUser.verifiedCo2eAvoidedGramsMax || 0,
+              res.user.verifiedCo2eAvoidedGramsMax || 0
+            ),
+          };
+          if (isTopAdmin) mergedUser.role = 'TOP_ADMIN';
+          persistVerifiedOnboardingSnapshot(mergedUser);
+          return { user: mergedUser, token: res.token, serviceError: sessionServiceError };
+        }
+      } catch (apiErr) {
+        console.warn('[Auth] Backend API session unreachable, using Firestore session:', apiErr);
       }
-    } catch (apiErr) {
-      console.warn('[Auth] Backend API session unreachable, using Firestore session:', apiErr);
     }
 
-    return { user: resolvedUser, token: idToken };
+    return { user: resolvedUser, token: idToken, serviceError: sessionServiceError };
   };
 
-  if (fbUser?.uid && !effectiveExtraFields && !effectiveFullName) {
+  if (fbUser?.uid && !effectiveExtraFields && !effectiveFullName && !inMemoryFallbackUser) {
     const promise = runResolution().finally(() => {
       inFlightSessionByUid.delete(fbUser.uid);
     });
@@ -291,6 +378,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [user, setUser] = useState<User | null>(null);
   const [token, setToken] = useState<string | null>(getStoredToken());
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [serviceError, setServiceError] = useState<FirestoreServiceErrorState | null>(null);
+
+  useEffect(() => {
+    return subscribeFirestoreServiceStatus((nextError) => {
+      setServiceError(nextError);
+    });
+  }, []);
 
   // Initialize and observe Firebase Auth state or stored local token
   useEffect(() => {
@@ -351,14 +445,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       if (fbUser) {
         try {
-          const session = await resolveUserSession(fbUser);
+          const session = await resolveUserSession(fbUser, undefined, undefined, user);
           if (isMounted) {
             setStoredToken(session.token);
             setToken(session.token);
             setUser(session.user);
+            setServiceError(session.serviceError);
           }
         } catch (err) {
           console.warn('[Auth] Auth state restoration error:', err);
+          if (isMounted) {
+            setServiceError(reportFirestoreError(err, 'onAuthStateChanged'));
+          }
         } finally {
           if (isMounted) setIsLoading(false);
         }
@@ -467,7 +565,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 prev.verifiedBagsAvoided !== nextVerifiedBags ||
                 prev.verifiedReusableBagUses !== nextVerifiedReusable
               ) {
-                return {
+                const updatedSnapshot: User = {
                   ...prev,
                   role: nextRole,
                   fullName: nextFullName,
@@ -493,6 +591,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                     Number(data.verifiedCo2eAvoidedGramsMax) || 0
                   ),
                 };
+                persistVerifiedOnboardingSnapshot(updatedSnapshot);
+                return updatedSnapshot;
               }
               return prev;
             });
@@ -500,6 +600,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         },
         (err) => {
           console.warn('[AuthContext] User doc snapshot listener error:', err);
+          if (isTransientOrQuotaFirestoreError(err)) {
+            reportFirestoreError(err, 'AuthContext.onSnapshot');
+          }
         }
       );
     } catch (err) {
@@ -884,11 +987,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const refreshUser = async () => {
     if (auth?.currentUser) {
       try {
-        const session = await resolveUserSession(auth.currentUser);
+        const session = await resolveUserSession(auth.currentUser, undefined, undefined, user);
         setUser(session.user);
+        setServiceError(session.serviceError);
         return;
-      } catch {
-        // ignore
+      } catch (err) {
+        setServiceError(reportFirestoreError(err, 'refreshUser'));
+        return;
       }
     }
     if (!getStoredToken()) return;
@@ -898,6 +1003,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch {
       // ignore
     }
+  };
+
+  const clearServiceError = () => {
+    clearFirestoreServiceStatus();
+    setServiceError(null);
   };
 
   const updateProfile = async (
@@ -933,19 +1043,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         // Persist directly to Firestore with allowlisted profile keys (never wipes verifiedPoints)
         await updateUserProfileFieldsInFirestore(targetId, payload, user || undefined);
       } catch (fsErr: any) {
-        if (
-          !isOnboardingUpdate &&
-          (fsErr?.code === 'resource-exhausted' || String(fsErr?.message || '').toLowerCase().includes('quota'))
-        ) {
+        const errCat = classifyFirestoreError(fsErr);
+        if (!isOnboardingUpdate && errCat === 'QUOTA_EXCEEDED') {
+          reportFirestoreError(fsErr, 'updateProfile');
           console.warn('[AuthContext] Firestore profile update skipped due to quota:', fsErr);
         } else if (
-          fsErr?.code === 'permission-denied' ||
-          fsErr?.code === 'resource-exhausted' ||
-          String(fsErr?.message || '').toLowerCase().includes('quota')
+          errCat === 'QUOTA_EXCEEDED' ||
+          errCat === 'PERMISSION_DENIED' ||
+          errCat === 'UNAVAILABLE' ||
+          errCat === 'AUTH'
         ) {
-          throw new Error(
-            'Unable to save your membership & agreement right now due to a Firestore permission or quota error. Please try again.'
-          );
+          throw new Error(formatFirestoreErrorMessage(fsErr));
         } else {
           throw fsErr;
         }
@@ -965,6 +1073,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         ...(payload.termsVersion !== undefined ? { termsVersion: payload.termsVersion } : {}),
         ...(payload.termsAcceptedAt !== undefined ? { termsAcceptedAt: payload.termsAcceptedAt } : {}),
       };
+      persistVerifiedOnboardingSnapshot(mergedLocal);
       setUser(mergedLocal);
     }
 
@@ -994,6 +1103,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isAuthenticated,
         isTopAdmin,
         isAdmin,
+        serviceError,
         login,
         signup,
         loginWithGoogle,
@@ -1002,6 +1112,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         forgotPassword,
         claimTopAdmin,
         refreshUser,
+        clearServiceError,
         updateProfile,
       }}
     >

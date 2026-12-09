@@ -5,6 +5,7 @@ import {
   ProofSubmission,
   SubmissionCategory,
   User,
+  MasterChallengeRegistration,
 } from '../../types';
 import { api } from '../api';
 import { auth } from '../firebase/firebaseConfig';
@@ -13,9 +14,14 @@ import {
   createNotificationInFirestore,
   createSubmissionInFirestore,
   fetchAdminsFromFirestore,
+  fetchMyMasterChallengeRegistrationsFromFirestore,
   invalidateFirestoreCache,
 } from '../firebase/firestoreService';
-import { INELIGIBLE_CHALLENGE_MESSAGE } from '../../utils/challengeUtils';
+import {
+  INELIGIBLE_CHALLENGE_MESSAGE,
+  isChallengeActive,
+  isMasterChallenge,
+} from '../../utils/challengeUtils';
 import {
   compressImageFile,
   compressVideoIfNeeded,
@@ -310,23 +316,32 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
               ...(uploadedCloudinaryPublicId ? { cloudinaryPublicId: uploadedCloudinaryPublicId } : {}),
             };
             await addCommunityPostToFirestore(newPost);
-            await createNotificationInFirestore({
-              id: `notif_ALL_post_${newPost.id}`,
-              userId: 'ALL',
-              title: `${newPost.userName} shared a community update 💬`,
-              message: `"${newPost.title}"`,
-              type: 'COMMUNITY_POST',
-              read: false,
-              createdAt: new Date().toISOString(),
-              linkTab: 'connect',
-              actionLabel: 'View Discussion',
-              eventKey: `post_${newPost.id}`,
-              metadata: { postId: newPost.id },
-            });
             createdPost = newPost;
           }
 
           if (createdPost) {
+            api
+              .emitNotification({
+                event: 'COMMUNITY_POST',
+                postId: createdPost.id,
+              })
+              .catch(async () => {
+                await createNotificationInFirestore({
+                  id: `notif_ALL_post_${createdPost!.id}`,
+                  userId: 'ALL',
+                  actorUid: activeUserId,
+                  title: `${createdPost!.userName} shared a community update 💬`,
+                  message: `"${createdPost!.title}"`,
+                  type: 'COMMUNITY_POST',
+                  read: false,
+                  readBy: [activeUserId],
+                  createdAt: new Date().toISOString(),
+                  linkTab: 'connect',
+                  actionLabel: 'View Discussion',
+                  eventKey: `post_${createdPost!.id}`,
+                  metadata: { postId: createdPost!.id },
+                });
+              });
             input.onPostCreatedOptimistic?.(createdPost);
           }
           input.onCompletedRefresh?.();
@@ -444,6 +459,34 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
             throw new Error('Media must be uploaded to Cloudinary before saving.');
           }
 
+          let masterReg: MasterChallengeRegistration | null = null;
+          if (isChallengeSubmission && challenge) {
+            if (!isChallengeActive(challenge)) {
+              throw new Error(
+                isMasterChallenge(challenge)
+                  ? 'This Master Challenge has expired or is not currently active.'
+                  : 'This challenge is not currently active.'
+              );
+            }
+            if (isMasterChallenge(challenge)) {
+              try {
+                const regRes = await api.getMyMasterChallengeRegistrations(challenge.id);
+                masterReg =
+                  regRes.registration ||
+                  regRes.registrations?.find((r) => r.challengeId === challenge.id) ||
+                  null;
+              } catch {
+                const regs = await fetchMyMasterChallengeRegistrationsFromFirestore(activeUserId);
+                masterReg = regs.find((r) => r.challengeId === challenge.id) || null;
+              }
+              if (!masterReg) {
+                throw new Error(
+                  'You must register for this Master Challenge with a valid Secret Group ID before submitting.'
+                );
+              }
+            }
+          }
+
           updateTask(taskId, {
             stage: 'publishing',
             progress: 96,
@@ -471,7 +514,17 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
                 : {}),
             });
             if (res && res.submission) {
-              submissionRecord = { ...res.submission, userId: activeUserId };
+              submissionRecord = {
+                ...res.submission,
+                userId: activeUserId,
+                ...(masterReg
+                  ? {
+                      isMasterChallenge: true,
+                      masterGroupId: masterReg.groupRecordId,
+                      masterGroupName: masterReg.groupName,
+                    }
+                  : {}),
+              };
               if (res.message) successDetail = res.message;
               await createSubmissionInFirestore(submissionRecord).catch(() => {});
             }
@@ -480,7 +533,8 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
             if (
               msg === INELIGIBLE_CHALLENGE_MESSAGE ||
               msg.includes('eligible') ||
-              msg.includes('expired')
+              msg.includes('expired') ||
+              msg.includes('Secret Group ID')
             ) {
               throw apiErr;
             }
@@ -504,6 +558,13 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
                     challengeId: challenge.id,
                     challengeTitle: challenge.title,
                     originalChallengePoints: challenge.pointsReward,
+                    ...(masterReg
+                      ? {
+                          isMasterChallenge: true,
+                          masterGroupId: masterReg.groupRecordId,
+                          masterGroupName: masterReg.groupName,
+                        }
+                      : {}),
                     peerReviewEnabled: challenge.peerReviewEnabled === true,
                     peerReviewStatus: challenge.peerReviewEnabled === true
                       ? 'PENDING_REVIEWS'
@@ -590,6 +651,26 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
                 }
               }
             }
+            submissionRecord = newSubmission;
+          }
+
+          if (submissionRecord) {
+            void api
+              .recordFingerprint({
+                submissionId: submissionRecord.id,
+                mediaUrl: finalEvidenceUrl,
+                mediaType: evidenceType,
+                submissionCategory: submissionRecord.submissionCategory,
+                challengeId: submissionRecord.challengeId,
+                challengeTitle: submissionRecord.challengeTitle,
+                cloudinaryPublicId: uploadedCloudinaryPublicId,
+              })
+              .then((fpRes) => {
+                if (fpRes?.integrityFlag?.matchFound) {
+                  input.onCompletedRefresh?.();
+                }
+              })
+              .catch(() => {});
           }
 
           input.onCompletedRefresh?.();

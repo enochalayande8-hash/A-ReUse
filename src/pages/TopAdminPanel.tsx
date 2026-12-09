@@ -12,6 +12,7 @@ import {
   ProofSubmission,
   MembershipCategory,
   DEFAULT_ORGANIZATION_PROFILE,
+  MasterChallengeGroup,
 } from '../types';
 import { useAuth } from '../services/auth/AuthContext';
 import { api } from '../services/api';
@@ -26,7 +27,11 @@ import {
   isChallengeExpired,
   getChallengeRemainingLabel,
   formatEligibleCategoriesLabel,
+  isMasterChallenge,
+  formatDateTimeLocalValue,
+  parseDateTimeLocalToIso,
 } from '../utils/challengeUtils';
+import { classifySubmissionMonitoringState } from '../utils/peerReviewUtils';
 import {
   ShieldAlert,
   Award,
@@ -62,6 +67,10 @@ import {
   ToggleLeft,
   ToggleRight,
   ArrowRight,
+  KeyRound,
+  Pencil,
+  Copy,
+  Sparkles,
 } from 'lucide-react';
 import {
   saveOrgProfileToFirestore,
@@ -82,6 +91,7 @@ import {
   compressImageToDataUrl,
   fetchSystemStatsFromFirestore,
   createNotificationInFirestore,
+  fetchMasterChallengeGroupsFromFirestore,
 } from '../services/firebase/firestoreService';
 
 interface TopAdminPanelProps {
@@ -125,7 +135,16 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   // Submissions State for Top Admin Management
   const [submissions, setSubmissions] = useState<ProofSubmission[]>([]);
   const [submissionFilter, setSubmissionFilter] = useState<
-    'ALL' | 'PENDING' | 'PEER_REVIEW' | 'APPROVED' | 'REJECTED'
+    | 'ALL'
+    | 'PENDING'
+    | 'PEER_REVIEW'
+    | 'UNREVIEWED'
+    | 'PARTIAL'
+    | 'FULLY_REVIEWED'
+    | 'ESCALATION'
+    | 'INTEGRITY'
+    | 'APPROVED'
+    | 'REJECTED'
   >('ALL');
   const [selectedModalSubmission, setSelectedModalSubmission] = useState<ProofSubmission | null>(null);
   const [reviewingSubId, setReviewingSubId] = useState<string | null>(null);
@@ -150,6 +169,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
 
   // New challenge form state (7-day duration + eligibility + Top-Admin-only Peer Review toggle)
   const [showChallengeForm, setShowChallengeForm] = useState(false);
+  const [showMasterChallengeForm, setShowMasterChallengeForm] = useState(false);
   const [renewingChallengeId, setRenewingChallengeId] = useState<string | null>(null);
   const [togglingPeerChallengeId, setTogglingPeerChallengeId] = useState<string | null>(null);
   const [challengeForm, setChallengeForm] = useState<Partial<Challenge>>({
@@ -164,6 +184,58 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
     rules: ['Must use reusable bags during shopping', 'Photo must show bag in practical use'],
     requiredActions: ['Use reusable bag for grocery or retail trip', 'Submit clear photographic proof'],
   });
+
+  // Master Challenge Creation & Group ID Management State (integrated inside Challenges tab)
+  const defaultMasterStart = () => formatDateTimeLocalValue(Date.now());
+  const defaultMasterEnd = () => formatDateTimeLocalValue(Date.now() + 14 * 24 * 60 * 60 * 1000);
+  const generateClientGroupCode = (groupName: string) => {
+    const prefixRaw = groupName.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
+    const prefix = prefixRaw.length >= 2 ? prefixRaw : 'GRP';
+    const rand = Math.random().toString(36).substring(2, 6).toUpperCase() + Math.floor(1000 + Math.random() * 9000);
+    return `MC-${prefix}-${rand.slice(0, 6)}`;
+  };
+  const [isCreatingMasterChallenge, setIsCreatingMasterChallenge] = useState(false);
+  const [masterForm, setMasterForm] = useState({
+    title: '',
+    description: '',
+    startLocal: defaultMasterStart(),
+    endLocal: defaultMasterEnd(),
+    pointsReward: 50,
+    eligibleCategories: [...MEMBERSHIP_CATEGORIES] as MembershipCategory[],
+    eligibilityRequirements: 'Registered A-ReUse members holding an authorized Secret Group ID',
+    peerReviewEnabled: true,
+    requiredActionsText: 'Use a reusable bag or complete the institution challenge action\nUpload clear photo or video verification under your assigned group',
+    rulesText: 'Secret Group IDs are bound per Master Challenge and cannot be switched after registration\nPeer reviews within Master Challenges only pair participants across different groups',
+  });
+  const [masterDraftGroups, setMasterDraftGroups] = useState<Array<{ groupName: string; secretCode: string }>>([
+    { groupName: '', secretCode: '' },
+  ]);
+  const [masterGroupsByChallenge, setMasterGroupsByChallenge] = useState<Record<string, MasterChallengeGroup[]>>({});
+  const [expandedGroupsChallengeId, setExpandedGroupsChallengeId] = useState<string | null>(null);
+  const [loadingGroupsChallengeId, setLoadingGroupsChallengeId] = useState<string | null>(null);
+  const [newGroupDraft, setNewGroupDraft] = useState<{ groupName: string; secretCode: string }>({
+    groupName: '',
+    secretCode: '',
+  });
+  const [savingGroupActionId, setSavingGroupActionId] = useState<string | null>(null);
+  const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
+  const [editGroupValues, setEditGroupValues] = useState<{ groupName: string; secretCode: string }>({
+    groupName: '',
+    secretCode: '',
+  });
+  const [editingMasterId, setEditingMasterId] = useState<string | null>(null);
+  const [editMasterForm, setEditMasterForm] = useState({
+    title: '',
+    description: '',
+    startLocal: '',
+    endLocal: '',
+    pointsReward: 50,
+    eligibilityRequirements: '',
+    eligibleCategories: [...MEMBERSHIP_CATEGORIES] as MembershipCategory[],
+    peerReviewEnabled: true,
+    status: 'ACTIVE' as Challenge['status'],
+  });
+  const [isSavingMasterEdit, setIsSavingMasterEdit] = useState(false);
 
   // New prize form state
   const [showPrizeForm, setShowPrizeForm] = useState(false);
@@ -477,6 +549,246 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       loadAllAdminData();
     } catch (err: any) {
       showMsg('error', err.message || 'Failed to delete challenge.');
+    }
+  };
+
+  // Master Challenge & Secret Group ID Handlers
+  const loadGroupsForMasterChallenge = async (challengeId: string) => {
+    setLoadingGroupsChallengeId(challengeId);
+    try {
+      const res = await api.getMasterChallengeGroups(challengeId);
+      setMasterGroupsByChallenge((prev) => ({ ...prev, [challengeId]: res.groups || [] }));
+    } catch {
+      const fsGroups = await fetchMasterChallengeGroupsFromFirestore(challengeId).catch(() => []);
+      setMasterGroupsByChallenge((prev) => ({ ...prev, [challengeId]: fsGroups }));
+    } finally {
+      setLoadingGroupsChallengeId(null);
+    }
+  };
+
+  const handleToggleManageGroupsPanel = (challengeId: string) => {
+    if (expandedGroupsChallengeId === challengeId) {
+      setExpandedGroupsChallengeId(null);
+      setEditingGroupId(null);
+      return;
+    }
+    setExpandedGroupsChallengeId(challengeId);
+    setEditingMasterId(null);
+    setNewGroupDraft({ groupName: '', secretCode: '' });
+    void loadGroupsForMasterChallenge(challengeId);
+  };
+
+  const handleOpenEditMasterChallenge = (c: Challenge) => {
+    if (editingMasterId === c.id) {
+      setEditingMasterId(null);
+      return;
+    }
+    setEditingMasterId(c.id);
+    setExpandedGroupsChallengeId(null);
+    setEditMasterForm({
+      title: c.title || '',
+      description: c.description || '',
+      startLocal: formatDateTimeLocalValue(c.startAtMs || c.startDate),
+      endLocal: formatDateTimeLocalValue(c.endAtMs || c.endDate),
+      pointsReward: Number(c.pointsReward) || 50,
+      eligibilityRequirements: c.eligibilityRequirements || '',
+      eligibleCategories:
+        Array.isArray(c.eligibleCategories) && c.eligibleCategories.length > 0
+          ? c.eligibleCategories
+          : [...MEMBERSHIP_CATEGORIES],
+      peerReviewEnabled: c.peerReviewEnabled === true,
+      status: c.status || 'ACTIVE',
+    });
+  };
+
+  const handleCreateMasterChallenge = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const startIso = parseDateTimeLocalToIso(masterForm.startLocal);
+    const endIso = parseDateTimeLocalToIso(masterForm.endLocal);
+    if (!startIso || !endIso || Date.parse(endIso) <= Date.parse(startIso)) {
+      showMsg('error', 'Expiration date and time must be strictly after the start date and time.');
+      return;
+    }
+    const cleanedGroups = masterDraftGroups
+      .map((g) => ({
+        groupName: g.groupName.trim(),
+        secretCode: g.secretCode.trim().toUpperCase(),
+      }))
+      .filter((g) => g.groupName.length > 0);
+    if (cleanedGroups.length === 0) {
+      showMsg('error', 'Add at least one participating school, institution, or group.');
+      return;
+    }
+
+    setIsCreatingMasterChallenge(true);
+    try {
+      const res = await api.createMasterChallenge({
+        title: masterForm.title.trim(),
+        description: masterForm.description.trim(),
+        startDate: startIso,
+        endDate: endIso,
+        pointsReward: Number(masterForm.pointsReward) || 50,
+        eligibilityRequirements:
+          masterForm.eligibilityRequirements.trim() ||
+          formatEligibleCategoriesLabel(masterForm.eligibleCategories),
+        eligibleCategories: masterForm.eligibleCategories,
+        requiredActions: masterForm.requiredActionsText
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean),
+        rules: masterForm.rulesText
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean),
+        peerReviewEnabled: masterForm.peerReviewEnabled,
+        groups: cleanedGroups.map((g) => ({
+          groupName: g.groupName,
+          ...(g.secretCode ? { secretCode: g.secretCode } : {}),
+          status: 'ACTIVE',
+        })),
+      });
+
+      if (res?.challenge?.status === 'ACTIVE') {
+        await createNotificationInFirestore({
+          id: `notif_ALL_mc_${res.challenge.id}`,
+          userId: 'ALL',
+          title: `New Master Challenge: ${res.challenge.title} 🌱`,
+          message: `"${res.challenge.title}" is open! Enter your institution's Secret Group ID in Challenges to participate.`,
+          type: 'NEW_CHALLENGE',
+          read: false,
+          createdAt: new Date().toISOString(),
+          linkTab: 'challenges',
+          actionLabel: 'Join Challenge',
+          eventKey: `new_mc_${res.challenge.id}`,
+          metadata: { challengeId: res.challenge.id },
+        }).catch(() => {});
+      }
+
+      if (res?.challenge?.id && Array.isArray(res?.groups)) {
+        setMasterGroupsByChallenge((prev) => ({
+          ...prev,
+          [res.challenge.id]: res.groups,
+        }));
+        setExpandedGroupsChallengeId(res.challenge.id);
+      }
+
+      showMsg('success', `Master Challenge "${masterForm.title.trim()}" published with ${cleanedGroups.length} group(s).`);
+      setShowMasterChallengeForm(false);
+      setMasterForm({
+        title: '',
+        description: '',
+        startLocal: defaultMasterStart(),
+        endLocal: defaultMasterEnd(),
+        pointsReward: 50,
+        eligibleCategories: [...MEMBERSHIP_CATEGORIES],
+        eligibilityRequirements: 'Registered A-ReUse members holding an authorized Secret Group ID',
+        peerReviewEnabled: true,
+        requiredActionsText: 'Use a reusable bag or complete the institution challenge action\nUpload clear photo or video verification under your assigned group',
+        rulesText: 'Secret Group IDs are bound per Master Challenge and cannot be switched after registration\nPeer reviews within Master Challenges only pair participants across different groups',
+      });
+      setMasterDraftGroups([{ groupName: '', secretCode: '' }]);
+      onRefreshData();
+      loadAllAdminData();
+    } catch (err: any) {
+      showMsg('error', err?.message || 'Failed to create Master Challenge.');
+    } finally {
+      setIsCreatingMasterChallenge(false);
+    }
+  };
+
+  const handleSaveMasterChallengeEdit = async (challengeId: string) => {
+    const startIso = parseDateTimeLocalToIso(editMasterForm.startLocal);
+    const endIso = parseDateTimeLocalToIso(editMasterForm.endLocal);
+    if (!startIso || !endIso || Date.parse(endIso) <= Date.parse(startIso)) {
+      showMsg('error', 'Expiration date and time must be strictly after start date and time.');
+      return;
+    }
+    setIsSavingMasterEdit(true);
+    try {
+      await api.updateMasterChallenge({
+        challengeId,
+        title: editMasterForm.title.trim(),
+        description: editMasterForm.description.trim(),
+        startDate: startIso,
+        endDate: endIso,
+        pointsReward: Number(editMasterForm.pointsReward) || 50,
+        eligibilityRequirements: editMasterForm.eligibilityRequirements.trim(),
+        eligibleCategories: editMasterForm.eligibleCategories,
+        peerReviewEnabled: editMasterForm.peerReviewEnabled,
+        status: editMasterForm.status,
+      });
+      showMsg('success', 'Master Challenge schedule and details updated.');
+      setEditingMasterId(null);
+      onRefreshData();
+      loadAllAdminData();
+    } catch (err: any) {
+      showMsg('error', err?.message || 'Failed to update Master Challenge.');
+    } finally {
+      setIsSavingMasterEdit(false);
+    }
+  };
+
+  const handleAddGroupToMasterChallenge = async (challengeId: string) => {
+    if (!newGroupDraft.groupName.trim()) {
+      showMsg('error', 'Enter a school, organization, or group name.');
+      return;
+    }
+    setSavingGroupActionId(`add_${challengeId}`);
+    try {
+      await api.addMasterChallengeGroup({
+        challengeId,
+        groupName: newGroupDraft.groupName.trim(),
+        ...(newGroupDraft.secretCode.trim()
+          ? { secretCode: newGroupDraft.secretCode.trim().toUpperCase() }
+          : {}),
+      });
+      setNewGroupDraft({ groupName: '', secretCode: '' });
+      showMsg('success', 'Participating group added with unique Secret Group ID.');
+      await loadGroupsForMasterChallenge(challengeId);
+      onRefreshData();
+    } catch (err: any) {
+      showMsg('error', err?.message || 'Failed to add group.');
+    } finally {
+      setSavingGroupActionId(null);
+    }
+  };
+
+  const handleSaveGroupEdit = async (challengeId: string, groupId: string) => {
+    if (!editGroupValues.groupName.trim() || !editGroupValues.secretCode.trim()) {
+      showMsg('error', 'Group name and Secret Group ID cannot be empty.');
+      return;
+    }
+    setSavingGroupActionId(groupId);
+    try {
+      await api.updateMasterChallengeGroup({
+        challengeId,
+        groupId,
+        groupName: editGroupValues.groupName.trim(),
+        secretCode: editGroupValues.secretCode.trim().toUpperCase(),
+      });
+      setEditingGroupId(null);
+      showMsg('success', 'Group updated.');
+      await loadGroupsForMasterChallenge(challengeId);
+      onRefreshData();
+    } catch (err: any) {
+      showMsg('error', err?.message || 'Failed to update group.');
+    } finally {
+      setSavingGroupActionId(null);
+    }
+  };
+
+  const handleToggleGroupStatus = async (challengeId: string, group: MasterChallengeGroup) => {
+    const nextStatus = group.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE';
+    setSavingGroupActionId(group.id);
+    try {
+      await api.toggleMasterChallengeGroupStatus(challengeId, group.id, nextStatus);
+      showMsg('success', `Group "${group.groupName}" ${nextStatus === 'ACTIVE' ? 'activated' : 'deactivated'}.`);
+      await loadGroupsForMasterChallenge(challengeId);
+      onRefreshData();
+    } catch (err: any) {
+      showMsg('error', err?.message || 'Failed to update group status.');
+    } finally {
+      setSavingGroupActionId(null);
     }
   };
 
@@ -868,11 +1180,12 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
     }
   };
 
-  const handleOpenOverrideModal = (sub: ProofSubmission) => {
+  const handleOpenOverrideModal = (sub: ProofSubmission, initialDecision?: 'APPROVED' | 'REJECTED') => {
+    const resolvedDecision = initialDecision || (sub.status === 'APPROVED' ? 'REJECTED' : 'APPROVED');
     setOverrideModalSub(sub);
-    setOverrideStatus(sub.status === 'APPROVED' ? 'REJECTED' : 'APPROVED');
+    setOverrideStatus(resolvedDecision);
     setOverrideNote(
-      sub.status === 'APPROVED'
+      resolvedDecision === 'REJECTED'
         ? 'Top Admin override: submission invalidated upon inspection.'
         : 'Top Admin override: verified submission meets challenge rules.'
     );
@@ -881,12 +1194,16 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   const handleConfirmOverride = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!overrideModalSub) return;
+    if (!overrideNote.trim()) {
+      showMsg('error', 'An explanation note is required when overriding a submission.');
+      return;
+    }
     setIsProcessingOverride(true);
     try {
       await handleProcessQuickReview(
         overrideModalSub.id,
         overrideStatus,
-        overrideNote.trim() || undefined,
+        overrideNote.trim(),
         true
       );
       setOverrideModalSub(null);
@@ -1436,6 +1753,32 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
             </button>
           </div>
 
+          {/* Secondary Monitoring Filter Pills */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'UNREVIEWED', label: 'Unreviewed' },
+                { id: 'PARTIAL', label: 'Partially Reviewed' },
+                { id: 'FULLY_REVIEWED', label: 'Fully Reviewed' },
+                { id: 'ESCALATION', label: '6h+ / 12h Escalations' },
+                { id: 'INTEGRITY', label: 'Integrity Alerts' },
+              ] as const
+            ).map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => setSubmissionFilter(m.id)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
+                  submissionFilter === m.id
+                    ? 'bg-[#2C1810] text-[#D4AF37] border-[#D4AF37]'
+                    : 'bg-white text-[#5D4037] border-[#2C1810]/15 hover:border-[#D4AF37]'
+                }`}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+
           {/* Peer Review Reminder inside Submissions Tab */}
           {(() => {
             const peerNeedVotesCount = submissions.filter(
@@ -1471,12 +1814,24 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
 
           {/* Submissions List */}
           {(() => {
-            const filtered =
-              submissionFilter === 'ALL'
-                ? submissions
-                : submissionFilter === 'PEER_REVIEW'
-                ? submissions.filter((s) => Boolean(s.peerReviewEnabled))
-                : submissions.filter((s) => s.status === submissionFilter);
+            const filtered = submissions.filter((s) => {
+              if (submissionFilter === 'ALL') return true;
+              if (submissionFilter === 'PEER_REVIEW') return Boolean(s.peerReviewEnabled);
+              if (
+                submissionFilter === 'PENDING' ||
+                submissionFilter === 'APPROVED' ||
+                submissionFilter === 'REJECTED'
+              ) {
+                return s.status === submissionFilter;
+              }
+              const mon = classifySubmissionMonitoringState(s);
+              if (submissionFilter === 'UNREVIEWED') return mon.bucket === 'UNREVIEWED';
+              if (submissionFilter === 'PARTIAL') return mon.bucket === 'PARTIALLY_REVIEWED';
+              if (submissionFilter === 'FULLY_REVIEWED') return mon.bucket === 'FULLY_REVIEWED';
+              if (submissionFilter === 'ESCALATION') return mon.escalation !== 'NONE';
+              if (submissionFilter === 'INTEGRITY') return mon.hasIntegrityFlag;
+              return true;
+            });
 
             if (filtered.length === 0) {
               return (
@@ -1507,6 +1862,8 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                             <img
                               src={imgUrl}
                               alt="Submitted Evidence"
+                              loading="lazy"
+                              decoding="async"
                               onClick={() => setSelectedModalSubmission(sub)}
                               className="w-full h-full object-cover cursor-zoom-in transition-transform duration-300 group-hover:scale-105"
                             />
@@ -1553,6 +1910,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                           const votes = sub.peerReviewVotes || [];
                           const approveVotes = votes.filter((v) => v.decision === 'APPROVE').length;
                           const rejectVotes = votes.filter((v) => v.decision === 'REJECT').length;
+                          const mon = classifySubmissionMonitoringState(sub);
 
                           return (
                             <>
@@ -1578,6 +1936,40 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                                   </div>
                                 </div>
 
+                                {(mon.escalation !== 'NONE' || mon.hasIntegrityFlag || (sub.editCount || 0) > 0) && (
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {mon.escalation !== 'NONE' && (
+                                      <span
+                                        className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                                          mon.escalation === 'ESCALATION_12H'
+                                            ? 'bg-rose-100 text-rose-800 border-rose-300'
+                                            : 'bg-amber-100 text-amber-900 border-amber-300'
+                                        }`}
+                                      >
+                                        <Clock className="w-2.5 h-2.5" />
+                                        <span>
+                                          {mon.escalation === 'ESCALATION_12H'
+                                            ? `12h Escalation (${mon.elapsedLabel})`
+                                            : mon.escalation === 'ESCALATION_6_PLUS'
+                                            ? `6h+ Escalation (${mon.elapsedLabel})`
+                                            : `Late 6h (${mon.elapsedLabel})`}
+                                        </span>
+                                      </span>
+                                    )}
+                                    {mon.hasIntegrityFlag && (
+                                      <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-50 text-rose-800 border border-rose-200">
+                                        <AlertCircle className="w-2.5 h-2.5" />
+                                        <span>Integrity Match ({sub.integrityFlag?.similarityPercent || 95}%)</span>
+                                      </span>
+                                    )}
+                                    {(sub.editCount || 0) > 0 && (
+                                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-stone-100 text-stone-700 border border-stone-200">
+                                        Edited {sub.editCount}x
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+
                                 <p className="text-xs text-[#5D4037] line-clamp-2 bg-[#FDFBF7] p-2.5 rounded-xl border border-[#2C1810]/5">
                                   {sub.description || 'No contextual note provided by submitter.'}
                                 </p>
@@ -1589,7 +1981,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                                       <span className="flex items-center gap-1">
                                         <Scale className="w-3.5 h-3.5 text-[#D4AF37]" />
                                         <span>
-                                          Peer Review: {votes.length}/5 votes ({approveVotes} Approve /{' '}
+                                          Peer Review: {votes.length} vote(s) ({approveVotes} Approve /{' '}
                                           {rejectVotes} Reject)
                                         </span>
                                       </span>
@@ -1635,14 +2027,14 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                                     <ExternalLink className="w-3 h-3 text-[#D4AF37]" />
                                     <span>Photo</span>
                                   </button>
-                                  {sub.peerReviewEnabled && (
+                                  {(sub.peerReviewEnabled || (sub.editHistory && sub.editHistory.length > 0) || (sub.overrideHistory && sub.overrideHistory.length > 0)) && (
                                     <button
                                       type="button"
                                       onClick={() => handleOpenOverrideModal(sub)}
                                       className="px-2.5 py-1.5 rounded-xl bg-[#2C1810]/5 hover:bg-[#2C1810]/10 text-[#2C1810] text-xs font-bold flex items-center gap-1 cursor-pointer"
                                     >
                                       <Scale className="w-3 h-3 text-[#D4AF37]" />
-                                      <span>Votes / Override</span>
+                                      <span>Inspect / Override</span>
                                     </button>
                                   )}
                                 </div>
@@ -1651,7 +2043,11 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                                   <button
                                     type="button"
                                     disabled={isProcessingReview}
-                                    onClick={() => handleProcessQuickReview(sub.id, 'APPROVED')}
+                                    onClick={() =>
+                                      sub.peerReviewEnabled
+                                        ? handleOpenOverrideModal(sub, 'APPROVED')
+                                        : handleProcessQuickReview(sub.id, 'APPROVED')
+                                    }
                                     className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
                                   >
                                     <CheckCircle className="w-3 h-3" />
@@ -1667,7 +2063,11 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                                   <button
                                     type="button"
                                     disabled={isProcessingReview}
-                                    onClick={() => handleProcessQuickReview(sub.id, 'REJECTED')}
+                                    onClick={() =>
+                                      sub.peerReviewEnabled
+                                        ? handleOpenOverrideModal(sub, 'REJECTED')
+                                        : handleProcessQuickReview(sub.id, 'REJECTED')
+                                    }
                                     className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
                                   >
                                     <XCircle className="w-3 h-3" />
@@ -1688,24 +2088,40 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         </div>
       )}
 
-      {/* Tab 2: Challenge Management (Top Admin: Eligibility, 7-day Auto Expiration, Formatted Description & Exclusive Peer Review Toggle) */}
+      {/* Tab 2: Challenge Management (Standard 7-Day Challenges & Master Challenges with Group IDs) */}
       {activeTab === 'challenges' && (
         <div className="space-y-6">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
-              <h2 className="text-lg font-bold text-[#2C1810]">Environmental Campaigns & Challenges</h2>
+              <h2 className="text-lg font-bold text-[#2C1810]">Environmental Campaigns &amp; Challenges</h2>
               <p className="text-xs text-[#795548]">
-                Every challenge runs for a fixed 7-day cycle. Top Admin controls Peer Review activation per challenge.
+                Create standard 7-day campaigns or institution-scoped Master Challenges with Secret Group IDs. Top Admin controls Peer Review activation.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => setShowChallengeForm(!showChallengeForm)}
-              className="self-start sm:self-auto px-4 py-2 rounded-xl bg-[#2C1810] text-[#D4AF37] text-xs font-bold hover:bg-[#3E2723] transition-all border border-[#D4AF37]/50 flex items-center gap-1.5 cursor-pointer"
-            >
-              <PlusCircle className="w-4 h-4" />
-              <span>{showChallengeForm ? 'Cancel Form' : 'New 7-Day Challenge'}</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowChallengeForm(!showChallengeForm);
+                  setShowMasterChallengeForm(false);
+                }}
+                className="px-4 py-2 rounded-xl bg-[#2C1810] text-[#D4AF37] text-xs font-bold hover:bg-[#3E2723] transition-all border border-[#D4AF37]/50 flex items-center gap-1.5 cursor-pointer"
+              >
+                <PlusCircle className="w-4 h-4" />
+                <span>{showChallengeForm ? 'Cancel Form' : 'Create Challenge (+)'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowMasterChallengeForm(!showMasterChallengeForm);
+                  setShowChallengeForm(false);
+                }}
+                className="px-4 py-2 rounded-xl bg-[#FDFBF7] text-[#2C1810] text-xs font-bold hover:bg-[#F7F4EE] transition-all border border-[#D4AF37] flex items-center gap-1.5 cursor-pointer"
+              >
+                <KeyRound className="w-4 h-4 text-[#D4AF37]" />
+                <span>{showMasterChallengeForm ? 'Cancel Master Form' : 'Create Master Challenge (+)'}</span>
+              </button>
+            </div>
           </div>
 
           {showChallengeForm && (
@@ -1837,7 +2253,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
 
               <div>
                 <label className="block text-xs font-bold text-[#2C1810] mb-1">
-                  Description (Preserves headings, paragraphs, numbered lists & bullet points)
+                  Description (Preserves headings, paragraphs, numbered lists &amp; bullet points)
                 </label>
                 <textarea
                   rows={5}
@@ -1867,16 +2283,637 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
             </form>
           )}
 
+          {/* Create Master Challenge Form (inline inside Challenges tab) */}
+          {showMasterChallengeForm && (
+            <form onSubmit={handleCreateMasterChallenge} className="p-6 rounded-2xl bg-[#FDFBF7] border-2 border-[#D4AF37]/70 space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#2C1810]/10 pb-3">
+                <div>
+                  <h3 className="text-sm font-bold text-[#2C1810] uppercase flex items-center gap-1.5">
+                    <KeyRound className="w-4 h-4 text-[#D4AF37]" />
+                    <span>Create Master Challenge</span>
+                  </h3>
+                  <p className="text-[11px] text-[#795548]">
+                    Custom start/expiration date &amp; time, participating groups, Secret Group IDs, and cross-group peer review.
+                  </p>
+                </div>
+                <span className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-[#2C1810] text-[#D4AF37]">
+                  MASTER CHALLENGE
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                <div className="md:col-span-2">
+                  <label className="block text-xs font-bold text-[#2C1810] mb-1">Challenge Name</label>
+                  <input
+                    type="text"
+                    required
+                    value={masterForm.title}
+                    onChange={(e) => setMasterForm({ ...masterForm, title: e.target.value })}
+                    placeholder="e.g. Inter-Campus Zero-Plastic Cup 2026"
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-[#2C1810] mb-1">Points Reward</label>
+                  <input
+                    type="number"
+                    required
+                    min={1}
+                    max={10000}
+                    value={masterForm.pointsReward}
+                    onChange={(e) =>
+                      setMasterForm({ ...masterForm, pointsReward: parseInt(e.target.value, 10) || 50 })
+                    }
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-[#2C1810] mb-1">Eligibility Summary</label>
+                  <input
+                    type="text"
+                    value={masterForm.eligibilityRequirements}
+                    onChange={(e) =>
+                      setMasterForm({ ...masterForm, eligibilityRequirements: e.target.value })
+                    }
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-[#2C1810] mb-1">
+                    Start Date &amp; Time
+                  </label>
+                  <input
+                    type="datetime-local"
+                    required
+                    value={masterForm.startLocal}
+                    onChange={(e) => setMasterForm({ ...masterForm, startLocal: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-[#2C1810] mb-1">
+                    Expiration Date &amp; Time
+                  </label>
+                  <input
+                    type="datetime-local"
+                    required
+                    value={masterForm.endLocal}
+                    onChange={(e) => setMasterForm({ ...masterForm, endLocal: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-[#2C1810] mb-1.5">
+                  Qualifying Membership Categories
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {MEMBERSHIP_CATEGORIES.map((category) => {
+                    const selected = masterForm.eligibleCategories.includes(category);
+                    return (
+                      <button
+                        key={category}
+                        type="button"
+                        onClick={() => {
+                          const exists = masterForm.eligibleCategories.includes(category);
+                          const next = exists
+                            ? masterForm.eligibleCategories.filter((c) => c !== category)
+                            : [...masterForm.eligibleCategories, category];
+                          setMasterForm({
+                            ...masterForm,
+                            eligibleCategories: next.length > 0 ? next : [category],
+                          });
+                        }}
+                        className={`p-2.5 rounded-xl border text-left flex items-center justify-between text-xs font-bold transition-all cursor-pointer ${
+                          selected
+                            ? 'bg-white border-[#D4AF37] ring-1 ring-[#D4AF37] text-[#2C1810]'
+                            : 'bg-white/60 border-[#2C1810]/15 text-[#795548]'
+                        }`}
+                      >
+                        <MembershipBadgeIcon category={category} showLabel size="sm" />
+                        <span
+                          className={`w-4 h-4 rounded flex items-center justify-center text-[10px] ${
+                            selected ? 'bg-[#2C1810] text-[#D4AF37]' : 'border border-[#2C1810]/25'
+                          }`}
+                        >
+                          {selected ? '✓' : ''}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-white border border-[#D4AF37]/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <span className="text-xs font-extrabold text-[#2C1810] flex items-center gap-1.5">
+                    <Scale className="w-4 h-4 text-[#D4AF37]" />
+                    <span>Top Admin Control: Cross-Group Peer Review</span>
+                  </span>
+                  <p className="text-[11px] text-[#795548] mt-0.5">
+                    When ON, participants only review submissions from other participating groups — never from members of their own group.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setMasterForm((prev) => ({ ...prev, peerReviewEnabled: !prev.peerReviewEnabled }))
+                  }
+                  className={`px-3.5 py-2 rounded-xl text-xs font-extrabold flex items-center gap-2 transition-all cursor-pointer shrink-0 ${
+                    masterForm.peerReviewEnabled
+                      ? 'bg-[#2C1810] text-[#D4AF37] border border-[#D4AF37]'
+                      : 'bg-stone-100 text-[#5D4037] border border-[#2C1810]/15'
+                  }`}
+                >
+                  {masterForm.peerReviewEnabled ? (
+                    <>
+                      <ToggleRight className="w-4 h-4 text-[#D4AF37]" />
+                      <span>Peer Review: ON</span>
+                    </>
+                  ) : (
+                    <>
+                      <ToggleLeft className="w-4 h-4" />
+                      <span>Peer Review: OFF</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-[#2C1810] mb-1">
+                  Description &amp; Instructions
+                </label>
+                <textarea
+                  rows={4}
+                  required
+                  value={masterForm.description}
+                  onChange={(e) => setMasterForm({ ...masterForm, description: e.target.value })}
+                  placeholder={'# Master Challenge Instructions\nExplain objectives, group scoring, and proof requirements...'}
+                  className="w-full px-3 py-2 rounded-xl bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-[#2C1810] mb-1">
+                    Required Actions (one per line)
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={masterForm.requiredActionsText}
+                    onChange={(e) => setMasterForm({ ...masterForm, requiredActionsText: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-[#2C1810] mb-1">
+                    Rules &amp; Requirements (one per line)
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={masterForm.rulesText}
+                    onChange={(e) => setMasterForm({ ...masterForm, rulesText: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                  />
+                </div>
+              </div>
+
+              {/* Participating Groups & Secret Group IDs Builder */}
+              <div className="p-4 rounded-xl bg-white border border-[#D4AF37]/50 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-bold text-[#2C1810] uppercase flex items-center gap-1.5">
+                      <Users className="w-3.5 h-3.5 text-[#D4AF37]" />
+                      <span>Participating Schools / Institutions / Groups ({masterDraftGroups.length})</span>
+                    </h4>
+                    <p className="text-[11px] text-[#795548]">
+                      Enter a unique Secret Group ID per group or click Generate. Each ID binds strictly to one group in this Master Challenge.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setMasterDraftGroups((prev) => [...prev, { groupName: '', secretCode: '' }])
+                    }
+                    className="px-3 py-1.5 rounded-xl bg-[#2C1810] text-[#D4AF37] text-xs font-bold hover:bg-[#3E2723] flex items-center gap-1 cursor-pointer self-start sm:self-auto"
+                  >
+                    <PlusCircle className="w-3.5 h-3.5" />
+                    <span>Add Group</span>
+                  </button>
+                </div>
+
+                <div className="space-y-2">
+                  {masterDraftGroups.map((row, idx) => (
+                    <div
+                      key={idx}
+                      className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center p-2.5 rounded-xl bg-[#FDFBF7] border border-[#2C1810]/10"
+                    >
+                      <div className="sm:col-span-5">
+                        <input
+                          type="text"
+                          required
+                          value={row.groupName}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setMasterDraftGroups((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, groupName: val } : item))
+                            );
+                          }}
+                          placeholder="School, Organization, or Group Name"
+                          className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                        />
+                      </div>
+                      <div className="sm:col-span-5 flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={row.secretCode}
+                          onChange={(e) => {
+                            const val = e.target.value.toUpperCase();
+                            setMasterDraftGroups((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, secretCode: val } : item))
+                            );
+                          }}
+                          placeholder="Secret Group ID (leave blank to auto-generate)"
+                          className="flex-1 px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs font-mono font-bold text-[#2C1810] uppercase"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const code = generateClientGroupCode(row.groupName || `GRP${idx + 1}`);
+                            setMasterDraftGroups((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, secretCode: code } : item))
+                            );
+                          }}
+                          title="Generate unique Secret Group ID"
+                          className="px-2.5 py-1.5 rounded-lg bg-[#f4df9e]/70 hover:bg-[#f4df9e] text-[#2C1810] text-[11px] font-bold flex items-center gap-1 cursor-pointer shrink-0"
+                        >
+                          <Sparkles className="w-3 h-3 text-[#8b6508]" />
+                          <span>Generate</span>
+                        </button>
+                      </div>
+                      <div className="sm:col-span-2 flex justify-end">
+                        {masterDraftGroups.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setMasterDraftGroups((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 cursor-pointer"
+                            title="Remove group"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowMasterChallengeForm(false)}
+                  className="px-4 py-2 rounded-xl text-xs font-bold text-[#795548] cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isCreatingMasterChallenge}
+                  className="px-5 py-2 rounded-xl bg-[#2C1810] text-[#D4AF37] text-xs font-bold border border-[#D4AF37]/50 cursor-pointer disabled:opacity-50"
+                >
+                  {isCreatingMasterChallenge ? 'Publishing...' : 'Publish Master Challenge'}
+                </button>
+              </div>
+            </form>
+          )}
+
           {(() => {
             const activeAndUpcoming = challenges.filter((c) => !isChallengeExpired(c));
             const expiredHistory = challenges.filter((c) => isChallengeExpired(c));
+
+            const renderGroupManagementPanel = (c: Challenge) => {
+              if (expandedGroupsChallengeId !== c.id) return null;
+              const groups = masterGroupsByChallenge[c.id] || [];
+              const isBusyLoading = loadingGroupsChallengeId === c.id;
+              return (
+                <div className="p-4 rounded-xl bg-[#FDFBF7] border border-[#D4AF37]/50 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-xs font-bold text-[#2C1810] uppercase flex items-center gap-1.5">
+                      <KeyRound className="w-3.5 h-3.5 text-[#D4AF37]" />
+                      <span>Group ID Registry — {c.title}</span>
+                    </h4>
+                    <button
+                      type="button"
+                      onClick={() => loadGroupsForMasterChallenge(c.id)}
+                      className="text-[11px] font-bold text-[#5D4037] hover:text-[#2C1810] flex items-center gap-1 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${isBusyLoading ? 'animate-spin' : ''}`} />
+                      <span>Refresh</span>
+                    </button>
+                  </div>
+
+                  {isBusyLoading && groups.length === 0 ? (
+                    <p className="text-xs text-[#795548]">Loading Secret Group IDs...</p>
+                  ) : groups.length === 0 ? (
+                    <p className="text-xs text-[#795548]">No participating groups configured yet.</p>
+                  ) : (
+                    <div className="space-y-2">
+                      {groups.map((grp) => {
+                        const isEditingThis = editingGroupId === grp.id;
+                        const isSavingThis = savingGroupActionId === grp.id;
+                        return (
+                          <div
+                            key={grp.id}
+                            className="p-3 rounded-xl bg-white border border-[#2C1810]/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                          >
+                            {isEditingThis ? (
+                              <div className="flex-1 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                <input
+                                  type="text"
+                                  value={editGroupValues.groupName}
+                                  onChange={(e) =>
+                                    setEditGroupValues((v) => ({ ...v, groupName: e.target.value }))
+                                  }
+                                  className="px-2.5 py-1.5 rounded-lg border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                                />
+                                <input
+                                  type="text"
+                                  value={editGroupValues.secretCode}
+                                  onChange={(e) =>
+                                    setEditGroupValues((v) => ({
+                                      ...v,
+                                      secretCode: e.target.value.toUpperCase(),
+                                    }))
+                                  }
+                                  className="px-2.5 py-1.5 rounded-lg border border-[#2C1810]/20 text-xs font-mono font-bold text-[#2C1810] uppercase"
+                                />
+                              </div>
+                            ) : (
+                              <div className="space-y-1 min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-xs font-bold text-[#2C1810]">{grp.groupName}</span>
+                                  <span
+                                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                                      grp.status === 'ACTIVE'
+                                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                        : 'bg-stone-200 text-stone-700 border-stone-300'
+                                    }`}
+                                  >
+                                    {grp.status}
+                                  </span>
+                                  <span className="text-[10px] text-[#795548]">
+                                    {grp.registrationCount || 0} member(s) joined
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  <code className="px-2 py-0.5 rounded bg-[#FDFBF7] border border-[#D4AF37]/50 text-[11px] font-mono font-bold text-[#2C1810]">
+                                    {grp.secretCode}
+                                  </code>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      navigator.clipboard?.writeText(grp.secretCode);
+                                      showMsg('success', `Copied Group ID "${grp.secretCode}".`);
+                                    }}
+                                    className="p-1 rounded hover:bg-[#F7F4EE] text-[#5D4037] cursor-pointer"
+                                    title="Copy Group ID"
+                                  >
+                                    <Copy className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {isEditingThis ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={isSavingThis}
+                                    onClick={() => handleSaveGroupEdit(c.id, grp.id)}
+                                    className="px-2.5 py-1.5 rounded-lg bg-[#2C1810] text-[#D4AF37] text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                                  >
+                                    Save
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingGroupId(null)}
+                                    className="px-2.5 py-1.5 rounded-lg bg-stone-100 text-[#5D4037] text-[11px] font-bold cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingGroupId(grp.id);
+                                      setEditGroupValues({
+                                        groupName: grp.groupName,
+                                        secretCode: grp.secretCode,
+                                      });
+                                    }}
+                                    className="px-2.5 py-1.5 rounded-lg bg-[#F7F4EE] hover:bg-[#e8ce82]/40 text-[#2C1810] text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Pencil className="w-3 h-3" />
+                                    <span>Edit</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isSavingThis}
+                                    onClick={() => handleToggleGroupStatus(c.id, grp)}
+                                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer disabled:opacity-50 border ${
+                                      grp.status === 'ACTIVE'
+                                        ? 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                                        : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                                    }`}
+                                  >
+                                    {grp.status === 'ACTIVE' ? 'Deactivate' : 'Activate'}
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Add Another Group Inline */}
+                  <div className="pt-2 border-t border-[#2C1810]/10 grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                    <div className="sm:col-span-5">
+                      <input
+                        type="text"
+                        value={newGroupDraft.groupName}
+                        onChange={(e) =>
+                          setNewGroupDraft((d) => ({ ...d, groupName: e.target.value }))
+                        }
+                        placeholder="New Group / School Name"
+                        className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                      />
+                    </div>
+                    <div className="sm:col-span-5 flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={newGroupDraft.secretCode}
+                        onChange={(e) =>
+                          setNewGroupDraft((d) => ({ ...d, secretCode: e.target.value.toUpperCase() }))
+                        }
+                        placeholder="Secret Group ID (or Generate)"
+                        className="flex-1 px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs font-mono font-bold text-[#2C1810] uppercase"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setNewGroupDraft((d) => ({
+                            ...d,
+                            secretCode: generateClientGroupCode(d.groupName || 'GRP'),
+                          }))
+                        }
+                        className="px-2.5 py-1.5 rounded-lg bg-[#f4df9e]/70 text-[#2C1810] text-[11px] font-bold cursor-pointer shrink-0"
+                      >
+                        Generate
+                      </button>
+                    </div>
+                    <div className="sm:col-span-2 flex justify-end">
+                      <button
+                        type="button"
+                        disabled={savingGroupActionId === `add_${c.id}`}
+                        onClick={() => handleAddGroupToMasterChallenge(c.id)}
+                        className="w-full sm:w-auto px-3 py-1.5 rounded-lg bg-[#2C1810] text-[#D4AF37] text-xs font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        + Add
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            };
+
+            const renderEditMasterPanel = (c: Challenge) => {
+              if (editingMasterId !== c.id) return null;
+              return (
+                <div className="p-4 rounded-xl bg-[#FDFBF7] border border-[#D4AF37]/60 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-bold text-[#2C1810] uppercase">
+                      Edit Master Challenge Schedule &amp; Details
+                    </h4>
+                    <button
+                      type="button"
+                      onClick={() => setEditingMasterId(null)}
+                      className="text-xs font-bold text-[#795548] cursor-pointer"
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-bold text-[#2C1810] mb-1">Title</label>
+                      <input
+                        type="text"
+                        value={editMasterForm.title}
+                        onChange={(e) => setEditMasterForm((f) => ({ ...f, title: e.target.value }))}
+                        className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-[#2C1810] mb-1">Points</label>
+                      <input
+                        type="number"
+                        min={1}
+                        value={editMasterForm.pointsReward}
+                        onChange={(e) =>
+                          setEditMasterForm((f) => ({
+                            ...f,
+                            pointsReward: parseInt(e.target.value, 10) || 50,
+                          }))
+                        }
+                        className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-bold text-[#2C1810] mb-1">Start Date &amp; Time</label>
+                      <input
+                        type="datetime-local"
+                        value={editMasterForm.startLocal}
+                        onChange={(e) => setEditMasterForm((f) => ({ ...f, startLocal: e.target.value }))}
+                        className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-[#2C1810] mb-1">Expiration Date &amp; Time</label>
+                      <input
+                        type="datetime-local"
+                        value={editMasterForm.endLocal}
+                        onChange={(e) => setEditMasterForm((f) => ({ ...f, endLocal: e.target.value }))}
+                        className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-[#2C1810] mb-1">Status</label>
+                      <select
+                        value={editMasterForm.status}
+                        onChange={(e) =>
+                          setEditMasterForm((f) => ({
+                            ...f,
+                            status: e.target.value as Challenge['status'],
+                          }))
+                        }
+                        className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                      >
+                        <option value="ACTIVE">ACTIVE</option>
+                        <option value="UPCOMING">UPCOMING</option>
+                        <option value="INACTIVE">INACTIVE</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-[#2C1810] mb-1">Description</label>
+                    <textarea
+                      rows={3}
+                      value={editMasterForm.description}
+                      onChange={(e) =>
+                        setEditMasterForm((f) => ({ ...f, description: e.target.value }))
+                      }
+                      className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                    />
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditingMasterId(null)}
+                      className="px-3 py-1.5 rounded-lg text-xs font-bold text-[#795548] cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSavingMasterEdit}
+                      onClick={() => handleSaveMasterChallengeEdit(c.id)}
+                      className="px-4 py-1.5 rounded-lg bg-[#2C1810] text-[#D4AF37] text-xs font-bold cursor-pointer disabled:opacity-50"
+                    >
+                      {isSavingMasterEdit ? 'Saving...' : 'Save Master Challenge'}
+                    </button>
+                  </div>
+                </div>
+              );
+            };
 
             if (challenges.length === 0) {
               return (
                 <EmptyState
                   icon={Award}
                   title="No Challenges Created"
-                  description="Use the button above to publish your first 7-day challenge to motivate movement members."
+                  description="Use the buttons above to publish a 7-day challenge or a group-based Master Challenge."
                 />
               );
             }
@@ -1886,72 +2923,115 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                 {/* Active & Upcoming Challenges */}
                 <div className="space-y-3">
                   <h3 className="text-xs font-bold uppercase tracking-wider text-[#5D4037]">
-                    Active & Scheduled Challenges ({activeAndUpcoming.length})
+                    Active &amp; Scheduled Challenges ({activeAndUpcoming.length})
                   </h3>
                   {activeAndUpcoming.length === 0 ? (
                     <p className="text-xs text-[#8D6E63] p-4 rounded-xl bg-white border border-[#2C1810]/10">
-                      No currently active 7-day challenges. Create a new challenge or renew an expired challenge below.
+                      No currently active challenges. Create a new challenge above or review expired history below.
                     </p>
                   ) : (
-                    activeAndUpcoming.map((c) => (
-                      <div
-                        key={c.id}
-                        className="p-4 rounded-xl bg-white border border-[#2C1810]/10 space-y-3"
-                      >
-                        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                          <div className="space-y-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="text-sm font-bold text-[#2C1810]">{c.title}</span>
-                              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
-                                {getChallengeRemainingLabel(c)}
-                              </span>
-                              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#2C1810] text-[#D4AF37]">
-                                +{c.pointsReward} pts (Fixed)
-                              </span>
+                    activeAndUpcoming.map((c) => {
+                      const isMaster = isMasterChallenge(c);
+                      return (
+                        <div
+                          key={c.id}
+                          className="p-4 rounded-xl bg-white border border-[#2C1810]/10 space-y-3"
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-sm font-bold text-[#2C1810]">{c.title}</span>
+                                {isMaster && (
+                                  <span className="text-[10px] font-extrabold px-2 py-0.5 rounded bg-[#2C1810] text-[#D4AF37] border border-[#D4AF37]">
+                                    MASTER CHALLENGE
+                                  </span>
+                                )}
+                                <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                  {getChallengeRemainingLabel(c)}
+                                </span>
+                                <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#2C1810] text-[#D4AF37]">
+                                  +{c.pointsReward} pts (Fixed)
+                                </span>
+                                {isMaster && typeof c.masterGroupsCount === 'number' && (
+                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#FDFBF7] text-[#5D4037] border border-[#D4AF37]/40">
+                                    {c.masterGroupsCount} Group(s)
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-[#795548]">
+                                Eligible:{' '}
+                                <strong className="text-[#2C1810]">
+                                  {formatEligibleCategoriesLabel(c.eligibleCategories, c.eligibilityRequirements)}
+                                </strong>
+                                {isMaster && (
+                                  <>
+                                    {' • '}Window: {new Date(c.startAtMs || c.startDate).toLocaleString()} →{' '}
+                                    {new Date(c.endAtMs || c.endDate).toLocaleString()}
+                                  </>
+                                )}
+                              </p>
                             </div>
-                            <p className="text-[11px] text-[#795548]">
-                              Eligible:{' '}
-                              <strong className="text-[#2C1810]">
-                                {formatEligibleCategoriesLabel(c.eligibleCategories, c.eligibilityRequirements)}
-                              </strong>
-                            </p>
-                          </div>
 
-                          <div className="flex flex-wrap items-center gap-2 flex-shrink-0">
-                            <button
-                              type="button"
-                              disabled={togglingPeerChallengeId === c.id}
-                              onClick={() => handleTogglePeerReview(c)}
-                              className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold flex items-center gap-1.5 border transition-all cursor-pointer disabled:opacity-50 ${
-                                c.peerReviewEnabled
-                                  ? 'bg-[#2C1810] text-[#D4AF37] border-[#D4AF37]'
-                                  : 'bg-stone-100 text-[#5D4037] border-[#2C1810]/15 hover:bg-stone-200'
-                              }`}
-                            >
-                              {c.peerReviewEnabled ? (
-                                <ToggleRight className="w-3.5 h-3.5 text-[#D4AF37]" />
-                              ) : (
-                                <ToggleLeft className="w-3.5 h-3.5" />
+                            <div className="flex flex-wrap items-center gap-2 flex-shrink-0">
+                              {isMaster && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleManageGroupsPanel(c.id)}
+                                    className="px-3 py-1.5 rounded-xl bg-[#FDFBF7] text-[#2C1810] border border-[#D4AF37] text-[11px] font-bold hover:bg-[#f4df9e]/40 flex items-center gap-1.5 cursor-pointer"
+                                  >
+                                    <KeyRound className="w-3.5 h-3.5 text-[#D4AF37]" />
+                                    <span>{expandedGroupsChallengeId === c.id ? 'Hide Groups' : 'Manage Group IDs'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenEditMasterChallenge(c)}
+                                    className="px-3 py-1.5 rounded-xl bg-stone-100 text-[#2C1810] border border-[#2C1810]/15 text-[11px] font-bold hover:bg-stone-200 flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Pencil className="w-3 h-3" />
+                                    <span>Edit</span>
+                                  </button>
+                                </>
                               )}
-                              <span>Peer Review: {c.peerReviewEnabled ? 'ON' : 'OFF'}</span>
-                            </button>
 
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteChallenge(c.id)}
-                              className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 cursor-pointer"
-                              title="Delete Challenge"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
+                              <button
+                                type="button"
+                                disabled={togglingPeerChallengeId === c.id}
+                                onClick={() => handleTogglePeerReview(c)}
+                                className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold flex items-center gap-1.5 border transition-all cursor-pointer disabled:opacity-50 ${
+                                  c.peerReviewEnabled
+                                    ? 'bg-[#2C1810] text-[#D4AF37] border-[#D4AF37]'
+                                    : 'bg-stone-100 text-[#5D4037] border-[#2C1810]/15 hover:bg-stone-200'
+                                }`}
+                              >
+                                {c.peerReviewEnabled ? (
+                                  <ToggleRight className="w-3.5 h-3.5 text-[#D4AF37]" />
+                                ) : (
+                                  <ToggleLeft className="w-3.5 h-3.5" />
+                                )}
+                                <span>Peer Review: {c.peerReviewEnabled ? 'ON' : 'OFF'}</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteChallenge(c.id)}
+                                className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 cursor-pointer"
+                                title="Delete Challenge"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
                           </div>
-                        </div>
 
-                        <div className="p-3 rounded-xl bg-[#FDFBF7] border border-[#2C1810]/5">
-                          <FormattedDescription text={c.description} />
+                          <div className="p-3 rounded-xl bg-[#FDFBF7] border border-[#2C1810]/5">
+                            <FormattedDescription text={c.description} />
+                          </div>
+
+                          {isMaster && renderEditMasterPanel(c)}
+                          {isMaster && renderGroupManagementPanel(c)}
                         </div>
-                      </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
 
@@ -1963,53 +3043,85 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                         Preserved Challenge History — Expired ({expiredHistory.length})
                       </h3>
                       <span className="text-[11px] text-[#8D6E63]">
-                        Auto-archived after 7 days • Renew to launch a fresh 7-day cycle
+                        Standard challenges renew for 7 days • Master Challenges manage dates &amp; Group IDs directly
                       </span>
                     </div>
-                    {expiredHistory.map((c) => (
-                      <div
-                        key={c.id}
-                        className="p-4 rounded-xl bg-[#FDFBF7] border border-[#2C1810]/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                      >
-                        <div className="space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-xs font-bold text-[#2C1810]">{c.title}</span>
-                            <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-stone-200 text-stone-700">
-                              EXPIRED • +{c.pointsReward} pts
-                            </span>
-                            {c.renewalCount ? (
-                              <span className="text-[10px] font-semibold text-[#795548]">
-                                Renewed {c.renewalCount}x
-                              </span>
-                            ) : null}
-                          </div>
-                          <p className="text-[11px] text-[#795548]">
-                            Eligible: {formatEligibleCategoriesLabel(c.eligibleCategories, c.eligibilityRequirements)} •{' '}
-                            Peer Review: {c.peerReviewEnabled ? 'ON' : 'OFF'}
-                          </p>
-                        </div>
+                    {expiredHistory.map((c) => {
+                      const isMaster = isMasterChallenge(c);
+                      return (
+                        <div
+                          key={c.id}
+                          className="p-4 rounded-xl bg-[#FDFBF7] border border-[#2C1810]/10 space-y-3"
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-xs font-bold text-[#2C1810]">{c.title}</span>
+                                {isMaster && (
+                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#2C1810] text-[#D4AF37]">
+                                    MASTER CHALLENGE
+                                  </span>
+                                )}
+                                <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-stone-200 text-stone-700">
+                                  EXPIRED • +{c.pointsReward} pts
+                                </span>
+                                {c.renewalCount ? (
+                                  <span className="text-[10px] font-semibold text-[#795548]">
+                                    Renewed {c.renewalCount}x
+                                  </span>
+                                ) : null}
+                              </div>
+                              <p className="text-[11px] text-[#795548]">
+                                Eligible: {formatEligibleCategoriesLabel(c.eligibleCategories, c.eligibilityRequirements)} •{' '}
+                                Peer Review: {c.peerReviewEnabled ? 'ON' : 'OFF'}
+                              </p>
+                            </div>
 
-                        <div className="flex items-center gap-2 shrink-0">
-                          <button
-                            type="button"
-                            disabled={togglingPeerChallengeId === c.id}
-                            onClick={() => handleTogglePeerReview(c)}
-                            className="px-2.5 py-1.5 rounded-xl bg-white border border-[#2C1810]/15 text-[11px] font-bold text-[#5D4037] hover:border-[#D4AF37] cursor-pointer"
-                          >
-                            Peer: {c.peerReviewEnabled ? 'ON' : 'OFF'}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={renewingChallengeId === c.id}
-                            onClick={() => handleRenewChallenge(c)}
-                            className="px-3.5 py-1.5 rounded-xl bg-[#2C1810] text-[#D4AF37] text-xs font-bold hover:bg-[#3E2723] border border-[#D4AF37]/50 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                          >
-                            <RotateCcw className={`w-3.5 h-3.5 ${renewingChallengeId === c.id ? 'animate-spin' : ''}`} />
-                            <span>{renewingChallengeId === c.id ? 'Renewing...' : 'Renew (7 Days)'}</span>
-                          </button>
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                disabled={togglingPeerChallengeId === c.id}
+                                onClick={() => handleTogglePeerReview(c)}
+                                className="px-2.5 py-1.5 rounded-xl bg-white border border-[#2C1810]/15 text-[11px] font-bold text-[#5D4037] hover:border-[#D4AF37] cursor-pointer"
+                              >
+                                Peer: {c.peerReviewEnabled ? 'ON' : 'OFF'}
+                              </button>
+                              {isMaster ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleManageGroupsPanel(c.id)}
+                                    className="px-3 py-1.5 rounded-xl bg-white border border-[#D4AF37] text-[11px] font-bold text-[#2C1810] cursor-pointer"
+                                  >
+                                    Manage Group IDs
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenEditMasterChallenge(c)}
+                                    className="px-3 py-1.5 rounded-xl bg-[#2C1810] text-[#D4AF37] text-xs font-bold cursor-pointer"
+                                  >
+                                    Edit Dates
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={renewingChallengeId === c.id}
+                                  onClick={() => handleRenewChallenge(c)}
+                                  className="px-3.5 py-1.5 rounded-xl bg-[#2C1810] text-[#D4AF37] text-xs font-bold hover:bg-[#3E2723] border border-[#D4AF37]/50 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                >
+                                  <RotateCcw className={`w-3.5 h-3.5 ${renewingChallengeId === c.id ? 'animate-spin' : ''}`} />
+                                  <span>{renewingChallengeId === c.id ? 'Renewing...' : 'Renew (7 Days)'}</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {isMaster && renderEditMasterPanel(c)}
+                          {isMaster && renderGroupManagementPanel(c)}
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -2915,9 +4027,19 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                 )}
               </div>
 
+              {overrideModalSub.integrityFlag?.matchFound && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+                  <strong className="flex items-center gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 text-amber-700" />
+                    <span>Integrity Match ({overrideModalSub.integrityFlag.similarityPercent || 95}%)</span>
+                  </strong>
+                  <p className="text-[11px]">{overrideModalSub.integrityFlag.message}</p>
+                </div>
+              )}
+
               <div className="space-y-2">
                 <h4 className="text-[11px] font-bold uppercase text-[#5D4037]">
-                  Recorded Peer Votes ({(overrideModalSub.peerReviewVotes || []).length}/5)
+                  Recorded Peer Votes ({(overrideModalSub.peerReviewVotes || []).length})
                 </h4>
                 {(overrideModalSub.peerReviewVotes || []).length === 0 ? (
                   <p className="text-xs text-[#8D6E63] italic">No peer votes cast yet.</p>
@@ -2947,6 +4069,24 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                 )}
               </div>
 
+              {overrideModalSub.editHistory && overrideModalSub.editHistory.length > 0 && (
+                <div className="space-y-1.5">
+                  <h4 className="text-[11px] font-bold uppercase text-[#5D4037]">
+                    Submission Edit History ({overrideModalSub.editHistory.length})
+                  </h4>
+                  <div className="space-y-1 max-h-28 overflow-y-auto">
+                    {overrideModalSub.editHistory.map((eh, idx) => (
+                      <div
+                        key={idx}
+                        className="p-2 rounded-lg bg-white border border-[#2C1810]/10 text-[11px] text-[#5D4037]"
+                      >
+                        <strong>{new Date(eh.editedAt).toLocaleString()}</strong>: Prior status {eh.previousStatus} ({eh.previousPoints || 0} pts, {eh.resetReviewsCount || 0} votes reset)
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {overrideModalSub.overrideHistory && overrideModalSub.overrideHistory.length > 0 && (
                 <div className="space-y-1.5">
                   <h4 className="text-[11px] font-bold uppercase text-[#5D4037]">Override History</h4>
@@ -2956,7 +4096,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                         key={idx}
                         className="p-2 rounded-lg bg-amber-50/70 border border-amber-200 text-[11px] text-[#5D4037]"
                       >
-                        <strong>{h.adminEmail}</strong>: {h.previousStatus} → {h.newStatus} ({h.previousPoints} →{' '}
+                        <strong>{h.adminEmail}</strong>{h.adminRole ? ` (${h.adminRole})` : ''}: {h.previousStatus} → {h.newStatus} ({h.previousPoints} →{' '}
                         {h.newPoints} pts) — {h.note}
                       </div>
                     ))}

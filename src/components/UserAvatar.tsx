@@ -32,6 +32,8 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
       <img
         src={cleanSrc}
         alt={alt}
+        loading="lazy"
+        decoding="async"
         referrerPolicy="no-referrer"
         onError={() => setHasError(true)}
         className={imgClassName}

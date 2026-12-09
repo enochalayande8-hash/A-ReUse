@@ -1,4 +1,4 @@
-import { Challenge, MembershipCategory, User } from '../types';
+import { Challenge, MembershipCategory, ProofSubmission, User } from '../types';
 
 export const CHALLENGE_DURATION_DAYS = 7;
 export const SEVEN_DAYS_MS = CHALLENGE_DURATION_DAYS * 24 * 60 * 60 * 1000;
@@ -17,15 +17,37 @@ export function computeSevenDayEndDate(startDate: string): string {
   return new Date(startMs + SEVEN_DAYS_MS).toISOString();
 }
 
+export function isMasterChallenge(challenge?: Pick<Challenge, 'isMasterChallenge' | 'challengeType'> | null): boolean {
+  return Boolean(challenge && (challenge.isMasterChallenge === true || challenge.challengeType === 'MASTER'));
+}
+
+export function getChallengeStartMs(challenge: Pick<Challenge, 'startDate' | 'createdAt' | 'startAtMs'>): number {
+  if (typeof challenge.startAtMs === 'number' && Number.isFinite(challenge.startAtMs) && challenge.startAtMs > 0) {
+    return challenge.startAtMs;
+  }
+  return parseStartTimestamp(challenge.startDate || challenge.createdAt);
+}
+
 export function getChallengeExpirationMs(challenge: Challenge): number {
-  const startMs = parseStartTimestamp(challenge.startDate || challenge.createdAt);
-  // Every challenge strictly has a duration of seven days from its configured start date
+  const startMs = getChallengeStartMs(challenge);
+  if (isMasterChallenge(challenge)) {
+    if (typeof challenge.endAtMs === 'number' && Number.isFinite(challenge.endAtMs) && challenge.endAtMs > startMs) {
+      return challenge.endAtMs;
+    }
+    if (challenge.endDate) {
+      const parsedEnd = Date.parse(challenge.endDate);
+      if (!Number.isNaN(parsedEnd) && parsedEnd > startMs) {
+        return parsedEnd;
+      }
+    }
+  }
+  // Standard challenges strictly have a duration of seven days from their configured start date
   return startMs + SEVEN_DAYS_MS;
 }
 
 export function isChallengeUpcoming(challenge: Challenge, nowMs: number = Date.now()): boolean {
-  if (!challenge.startDate) return false;
-  const startMs = parseStartTimestamp(challenge.startDate);
+  if (!challenge.startDate && !challenge.startAtMs) return false;
+  const startMs = getChallengeStartMs(challenge);
   return nowMs < startMs && challenge.status !== 'COMPLETED' && challenge.status !== 'INACTIVE';
 }
 
@@ -50,9 +72,18 @@ export function isChallengeExpiringSoon(challenge: Challenge, nowMs: number = Da
 export function getChallengeRemainingLabel(challenge: Challenge, nowMs: number = Date.now()): string {
   if (isChallengeExpired(challenge, nowMs)) return 'Expired';
   if (isChallengeUpcoming(challenge, nowMs)) {
-    const startMs = parseStartTimestamp(challenge.startDate);
-    const daysUntil = Math.ceil((startMs - nowMs) / (24 * 60 * 60 * 1000));
-    return `Starts in ${daysUntil}d`;
+    const startMs = getChallengeStartMs(challenge);
+    const diffMs = Math.max(0, startMs - nowMs);
+    const hoursUntil = Math.floor(diffMs / (60 * 60 * 1000));
+    if (hoursUntil >= 24) {
+      const daysUntil = Math.ceil(diffMs / (24 * 60 * 60 * 1000));
+      return `Starts in ${daysUntil}d`;
+    }
+    if (hoursUntil >= 1) {
+      return `Starts in ${hoursUntil}h`;
+    }
+    const minsUntil = Math.max(1, Math.ceil(diffMs / 60000));
+    return `Starts in ${minsUntil}m`;
   }
   const expMs = getChallengeExpirationMs(challenge);
   const remainingMs = Math.max(0, expMs - nowMs);
@@ -62,6 +93,22 @@ export function getChallengeRemainingLabel(challenge: Challenge, nowMs: number =
   if (hours >= 1) return `${hours}h left`;
   const mins = Math.max(1, Math.floor(remainingMs / 60000));
   return `${mins}m left`;
+}
+
+export function formatDateTimeLocalValue(isoOrDate?: string | number): string {
+  if (!isoOrDate) return '';
+  const d = new Date(isoOrDate);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function parseDateTimeLocalToIso(localValue: string): string {
+  const trimmed = (localValue || '').trim();
+  if (!trimmed) return '';
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) return '';
+  return parsed.toISOString();
 }
 
 /**
@@ -89,3 +136,104 @@ export function formatEligibleCategoriesLabel(categories?: MembershipCategory[],
   }
   return fallbackText || 'Open to all registered members';
 }
+
+export type ChallengeButtonAction =
+  | 'START'
+  | 'CONTINUE_PROOF'
+  | 'VIEW_STATUS'
+  | 'COMPLETE_REVIEWS'
+  | 'EXPIRED';
+
+export interface ChallengeButtonState {
+  label: string;
+  action: ChallengeButtonAction;
+  disabled: boolean;
+  helperText?: string;
+}
+
+export function getChallengeButtonState(
+  challenge: Challenge | null | undefined,
+  user: Pick<User, 'id' | 'verifiedActionsCount' | 'verifiedReusableBagUses'> | null | undefined,
+  userSubmissions: ProofSubmission[] = [],
+  obligations: Record<string, { completed: number; required: number }> = {}
+): ChallengeButtonState {
+  if (!challenge) {
+    return { label: 'Start Challenge', action: 'START', disabled: false };
+  }
+  if (isChallengeExpired(challenge)) {
+    return { label: 'Expired', action: 'EXPIRED', disabled: true };
+  }
+  if (!user?.id) {
+    return { label: 'Start Challenge', action: 'START', disabled: false };
+  }
+
+  const allSubs = Array.isArray(userSubmissions) ? userSubmissions : [];
+  const challengeSubs = allSubs.filter((s) => s.challengeId === challenge.id);
+
+  if (challengeSubs.length === 0) {
+    const isBrandNewMember =
+      (user.verifiedActionsCount || 0) === 0 &&
+      (user.verifiedReusableBagUses || 0) === 0 &&
+      allSubs.length === 0;
+    return {
+      label: isBrandNewMember ? 'Your First Trip' : 'Start Challenge',
+      action: 'START',
+      disabled: false,
+    };
+  }
+
+  const heldForObligation = challengeSubs.find(
+    (s) => s.pointsEntitlementStatus === 'PENDING_OBLIGATION'
+  );
+  if (heldForObligation) {
+    const completed = obligations[challenge.id]?.completed || 0;
+    const required = obligations[challenge.id]?.required || 5;
+    if (completed < required) {
+      return {
+        label: 'Complete Reviews to Collect Points',
+        action: 'COMPLETE_REVIEWS',
+        disabled: false,
+        helperText: `${completed}/${required} peer reviews completed`,
+      };
+    }
+  }
+
+  const pendingSub = challengeSubs.find((s) => s.status === 'PENDING');
+  if (pendingSub) {
+    return {
+      label: 'View Submission Status',
+      action: 'VIEW_STATUS',
+      disabled: false,
+      helperText:
+        pendingSub.peerReviewEnabled && (pendingSub.peerReviewCompletedCount || 0) > 0
+          ? `${pendingSub.peerReviewCompletedCount} peer vote(s) recorded`
+          : 'Awaiting verification',
+    };
+  }
+
+  const approvedSubs = challengeSubs.filter((s) => s.status === 'APPROVED');
+  if (approvedSubs.length === 1) {
+    return {
+      label: 'Your Next Trip',
+      action: 'CONTINUE_PROOF',
+      disabled: false,
+      helperText: 'First challenge proof verified — keep the momentum going!',
+    };
+  }
+  if (approvedSubs.length >= 2) {
+    return {
+      label: `Trip ${approvedSubs.length + 1} — Keep Going`,
+      action: 'CONTINUE_PROOF',
+      disabled: false,
+      helperText: `${approvedSubs.length} verified trips in this challenge`,
+    };
+  }
+
+  return {
+    label: 'Resubmit / Try Again',
+    action: 'CONTINUE_PROOF',
+    disabled: false,
+    helperText: 'Update or submit fresh evidence',
+  };
+}
+

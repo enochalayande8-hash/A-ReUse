@@ -9,6 +9,7 @@ import { initializeApp as initAdminApp, getApps as getAdminApps } from 'firebase
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { getMessaging as getAdminMessaging } from 'firebase-admin/messaging';
 import { v2 as cloudinary } from 'cloudinary';
+import { hasServiceAccountCredentials } from './api/_lib/firebaseAdmin.js';
 
 dotenv.config();
 
@@ -426,6 +427,8 @@ interface DbSchema {
     overrideHistory?: Array<{
       adminId: string;
       adminEmail: string;
+      adminName?: string;
+      adminRole?: string;
       previousStatus: string;
       newStatus: string;
       previousPoints: number;
@@ -433,6 +436,15 @@ interface DbSchema {
       note?: string;
       timestamp: string;
     }>;
+    editedAt?: string;
+    lastSubmittedAt?: string;
+    editCount?: number;
+    editHistory?: Array<Record<string, any>>;
+    integrityFlag?: Record<string, any>;
+    evidenceFingerprintId?: string;
+    isMasterChallenge?: boolean;
+    masterGroupId?: string;
+    masterGroupName?: string;
   }>;
   challenges: Array<{
     id: string;
@@ -453,6 +465,35 @@ interface DbSchema {
     renewedAt?: string;
     renewedBy?: string;
     renewalCount?: number;
+    isMasterChallenge?: boolean;
+    challengeType?: 'STANDARD' | 'MASTER';
+    startAtMs?: number;
+    endAtMs?: number;
+    masterGroupsCount?: number;
+    masterGroupsSummary?: Array<{ id: string; groupName: string; status: 'ACTIVE' | 'INACTIVE' }>;
+  }>;
+  masterChallengeGroups?: Array<{
+    id: string;
+    challengeId: string;
+    groupName: string;
+    secretCode: string;
+    normalizedCode: string;
+    status: 'ACTIVE' | 'INACTIVE';
+    registrationCount?: number;
+    createdAt: string;
+    updatedAt?: string;
+    createdBy?: string;
+  }>;
+  masterChallengeRegistrations?: Array<{
+    id: string;
+    challengeId: string;
+    userId: string;
+    userEmail?: string;
+    userName?: string;
+    groupRecordId: string;
+    groupName: string;
+    registeredAt: string;
+    locked: boolean;
   }>;
   prizes: Array<{
     id: string;
@@ -608,6 +649,8 @@ function loadDatabase(): DbSchema {
       if (!data.communityPosts) data.communityPosts = [];
       if (!data.peerReviews) data.peerReviews = [];
       if (!data.pointsLedger) data.pointsLedger = [];
+      if (!data.masterChallengeGroups) data.masterChallengeGroups = [];
+      if (!data.masterChallengeRegistrations) data.masterChallengeRegistrations = [];
       if (!data.pushTokens) data.pushTokens = {};
       if (!data.notifications || data.notifications.length === 0) {
         data.notifications = [...DEFAULT_NOTIFICATIONS];
@@ -623,6 +666,8 @@ function loadDatabase(): DbSchema {
     sessions: [],
     submissions: [],
     challenges: [],
+    masterChallengeGroups: [],
+    masterChallengeRegistrations: [],
     prizes: [],
     admins: [],
     auditLogs: [],
@@ -775,22 +820,29 @@ function sweepChallengeExpirations() {
   let changed = false;
 
   for (const ch of db.challenges) {
-    const startMs = new Date(ch.startDate).getTime();
-    const sevenDayEndMs = Number.isNaN(startMs)
-      ? new Date(ch.endDate).getTime()
+    const isMaster = ch.isMasterChallenge === true || ch.challengeType === 'MASTER';
+    const startMs = typeof ch.startAtMs === 'number' ? ch.startAtMs : new Date(ch.startDate).getTime();
+    const customEndMs = typeof ch.endAtMs === 'number' ? ch.endAtMs : new Date(ch.endDate).getTime();
+    const effectiveEndMs = isMaster && !Number.isNaN(customEndMs)
+      ? customEndMs
+      : Number.isNaN(startMs)
+      ? customEndMs
       : startMs + SEVEN_DAYS_MS;
-    const canonicalEndDate = Number.isNaN(startMs)
-      ? ch.endDate
-      : new Date(sevenDayEndMs).toISOString();
 
-    if (ch.endDate !== canonicalEndDate) {
-      ch.endDate = canonicalEndDate;
-      changed = true;
+    if (!isMaster) {
+      const canonicalEndDate = Number.isNaN(startMs)
+        ? ch.endDate
+        : new Date(effectiveEndMs).toISOString();
+
+      if (ch.endDate !== canonicalEndDate) {
+        ch.endDate = canonicalEndDate;
+        changed = true;
+      }
     }
 
     if (ch.status === 'INACTIVE') continue;
 
-    if (!Number.isNaN(sevenDayEndMs) && now >= sevenDayEndMs) {
+    if (!Number.isNaN(effectiveEndMs) && now >= effectiveEndMs) {
       if (ch.status !== 'COMPLETED') {
         ch.status = 'COMPLETED';
         ch.expiredAt = new Date(now).toISOString();
@@ -799,7 +851,9 @@ function sweepChallengeExpirations() {
         dispatchNotification(
           'ALL',
           `Challenge Ended: ${ch.title}`,
-          `The 7-day challenge "${ch.title}" has ended and is preserved in challenge history.`,
+          isMaster
+            ? `The Master Challenge "${ch.title}" has ended and is preserved in challenge history.`
+            : `The 7-day challenge "${ch.title}" has ended and is preserved in challenge history.`,
           'CHALLENGE_EXPIRED',
           'challenges',
           'View Challenges',
@@ -813,8 +867,8 @@ function sweepChallengeExpirations() {
         changed = true;
       }
 
-      if (ch.status === 'ACTIVE' && sevenDayEndMs - now <= EXPIRING_SOON_WINDOW_MS) {
-        const hoursLeft = Math.max(1, Math.ceil((sevenDayEndMs - now) / (60 * 60 * 1000)));
+      if (ch.status === 'ACTIVE' && effectiveEndMs - now <= EXPIRING_SOON_WINDOW_MS) {
+        const hoursLeft = Math.max(1, Math.ceil((effectiveEndMs - now) / (60 * 60 * 1000)));
         dispatchNotification(
           'ALL',
           `Challenge Ending Soon: ${ch.title} ⏳`,
@@ -2000,6 +2054,7 @@ async function startServer() {
 
       const isChallengeSubmission = submissionCategory === 'CHALLENGE' || Boolean(challengeId);
       let linkedChallenge: DbSchema['challenges'][0] | undefined;
+      let masterRegistration: NonNullable<DbSchema['masterChallengeRegistrations']>[0] | undefined;
 
       if (isChallengeSubmission) {
         if (!challengeId) {
@@ -2010,10 +2065,23 @@ async function startServer() {
           return res.status(404).json({ error: 'Selected challenge not found.' });
         }
         const now = Date.now();
-        const startMs = new Date(linkedChallenge.startDate).getTime();
-        const endMs = startMs + SEVEN_DAYS_MS;
+        const isMaster = linkedChallenge.isMasterChallenge === true || linkedChallenge.challengeType === 'MASTER';
+        const startMs =
+          typeof linkedChallenge.startAtMs === 'number'
+            ? linkedChallenge.startAtMs
+            : new Date(linkedChallenge.startDate).getTime();
+        const customEndMs =
+          typeof linkedChallenge.endAtMs === 'number'
+            ? linkedChallenge.endAtMs
+            : new Date(linkedChallenge.endDate).getTime();
+        const endMs = isMaster && !Number.isNaN(customEndMs) ? customEndMs : startMs + SEVEN_DAYS_MS;
+
         if (linkedChallenge.status === 'COMPLETED' || linkedChallenge.status === 'INACTIVE' || now >= endMs) {
-          return res.status(400).json({ error: 'This 7-day challenge has expired and is no longer accepting submissions.' });
+          return res.status(400).json({
+            error: isMaster
+              ? 'This Master Challenge has expired and is no longer accepting submissions.'
+              : 'This 7-day challenge has expired and is no longer accepting submissions.',
+          });
         }
         if (startMs > now || linkedChallenge.status === 'UPCOMING') {
           return res.status(400).json({ error: 'This challenge has not started yet.' });
@@ -2024,6 +2092,16 @@ async function startServer() {
           if (!user.membershipCategory || !allowedCategories.includes(user.membershipCategory)) {
             return res.status(403).json({
               error: 'You are not eligible to participate in this challenge.',
+            });
+          }
+        }
+        if (isMaster) {
+          masterRegistration = (db.masterChallengeRegistrations || []).find(
+            (r) => r.challengeId === linkedChallenge!.id && (r.userId === user.id || (user.firebaseUid && r.userId === user.firebaseUid))
+          );
+          if (!masterRegistration) {
+            return res.status(403).json({
+              error: 'You must register for this Master Challenge with a valid Secret Group ID before submitting.',
             });
           }
         }
@@ -2093,6 +2171,13 @@ async function startServer() {
               challengeId: linkedChallenge.id,
               challengeTitle: challengeTitle || linkedChallenge.title,
               originalChallengePoints: linkedChallenge.pointsReward,
+              ...(masterRegistration
+                ? {
+                    isMasterChallenge: true,
+                    masterGroupId: masterRegistration.groupRecordId,
+                    masterGroupName: masterRegistration.groupName,
+                  }
+                : {}),
               peerReviewEnabled: peerEnabled,
               peerReviewStatus: peerEnabled ? 'PENDING_REVIEWS' : 'NOT_APPLICABLE',
               peerReviewVotes: [],
@@ -2269,6 +2354,8 @@ async function startServer() {
         {
           adminId: admin.id,
           adminEmail: admin.email,
+          adminName: admin.fullName || admin.email,
+          adminRole: admin.role || 'ADMIN',
           previousStatus: submission.status,
           newStatus: status,
           previousPoints: prevCreditedPoints,
@@ -2437,7 +2524,10 @@ async function startServer() {
         return res.status(404).json({ error: 'Submission not found.' });
       }
 
-      const cleanNote = reviewNote ? String(reviewNote).trim() : 'Administrative override applied';
+      const cleanNote = reviewNote ? String(reviewNote).trim() : '';
+      if (!cleanNote) {
+        return res.status(400).json({ error: 'An explanation note is required when overriding a submission.' });
+      }
       const result = applyAdminSubmissionDecision(submission, status, admin, cleanNote, true);
 
       res.json({
@@ -2505,7 +2595,17 @@ async function startServer() {
           const ch = challengeMap.get(s.challengeId || '');
           if (!s.peerReviewEnabled || !s.challengeId || ch?.peerReviewEnabled !== true) return false;
           if (challengeIdFilter && s.challengeId !== challengeIdFilter) return false;
-          if (completed >= 5) return false;
+          const isMaster = ch?.isMasterChallenge === true || ch?.challengeType === 'MASTER' || s.isMasterChallenge === true;
+          if (isMaster) {
+            const reviewerReg = (db.masterChallengeRegistrations || []).find(
+              (r) =>
+                r.challengeId === s.challengeId &&
+                (r.userId === user.id || (user.firebaseUid && r.userId === user.firebaseUid))
+            );
+            if (!reviewerReg || !s.masterGroupId || reviewerReg.groupRecordId === s.masterGroupId) {
+              return false;
+            }
+          }
         }
         const alreadyVoted = (s.peerReviewVotes || []).some((v) => v.reviewerId === user.id);
         return !alreadyVoted;
@@ -2513,6 +2613,9 @@ async function startServer() {
       .sort((a, b) => {
         const countA = a.peerReviewCompletedCount ?? (a.peerReviewVotes?.length || 0);
         const countB = b.peerReviewCompletedCount ?? (b.peerReviewVotes?.length || 0);
+        const under5A = countA < 5 ? 0 : 1;
+        const under5B = countB < 5 ? 0 : 1;
+        if (under5A !== under5B) return under5A - under5B;
         if (countA !== countB) return countA - countB;
         return new Date(a.submittedAt).getTime() - new Date(b.submittedAt).getTime();
       })
@@ -2564,6 +2667,27 @@ async function startServer() {
         if (!submission.peerReviewEnabled || !submission.challengeId || linkedCh?.peerReviewEnabled === false) {
           return res.status(400).json({ error: 'Peer review is not enabled for this submission.' });
         }
+        const isMaster =
+          linkedCh?.isMasterChallenge === true ||
+          linkedCh?.challengeType === 'MASTER' ||
+          submission.isMasterChallenge === true;
+        if (isMaster) {
+          const reviewerReg = (db.masterChallengeRegistrations || []).find(
+            (r) =>
+              r.challengeId === submission.challengeId &&
+              (r.userId === reviewer.id || (reviewer.firebaseUid && r.userId === reviewer.firebaseUid))
+          );
+          if (!reviewerReg) {
+            return res.status(403).json({
+              error: 'You must register with a Secret Group ID in this Master Challenge to review submissions.',
+            });
+          }
+          if (!submission.masterGroupId || reviewerReg.groupRecordId === submission.masterGroupId) {
+            return res.status(403).json({
+              error: 'You cannot review submissions from members of your own group.',
+            });
+          }
+        }
       }
       if (isSamePersonForSubmission(submission, reviewer)) {
         return res.status(403).json({ error: 'You cannot review your own submission.' });
@@ -2580,8 +2704,6 @@ async function startServer() {
         if (submission.status !== 'PENDING' || currentVotes.length >= 1) {
           return res.status(409).json({ error: 'This personal activity submission has already been peer-reviewed.' });
         }
-      } else if (currentVotes.length >= 5) {
-        return res.status(409).json({ error: 'This submission has reached the maximum of 5 peer reviews.' });
       }
 
       const nowIso = new Date().toISOString();
@@ -2754,9 +2876,9 @@ async function startServer() {
             );
             dispatchNotification(
               submission.userId,
-              completedCount === 5 && hadInitial ? 'Peer Review Score Updated' : 'Challenge Points Awarded! 🎉',
-              completedCount === 5 && hadInitial
-                ? `${reviewerName} (with ${reviewerNamesFormatted}) reviewed your submission (${approvals}/5 approvals), adjusting your score to ${submission.calculatedPeerPoints} pts.`
+              completedCount >= 5 && hadInitial ? 'Peer Review Score Updated' : 'Challenge Points Awarded! 🎉',
+              completedCount >= 5 && hadInitial
+                ? `${reviewerName} (with ${reviewerNamesFormatted}) reviewed your submission (${approvals}/${completedCount} approvals), adjusting your score to ${submission.calculatedPeerPoints} pts.`
                 : `${reviewerNamesFormatted} reviewed your challenge submission (${approvals}/${completedCount} approvals) and earned ${submission.calculatedPeerPoints} points!`,
               'POINTS_AWARDED',
               'rank',
@@ -2934,7 +3056,7 @@ async function startServer() {
     }
   });
 
-  // ADMIN & TOP ADMIN: Update challenge (peerReviewEnabled toggle strictly protected for Top Admin only)
+  // ADMIN & TOP ADMIN: Update challenge (peerReviewEnabled & Master Challenges strictly protected for Top Admin only)
   app.put('/api/admin/challenges/:id', requireAdmin, (req, res) => {
     const admin = (req as any).user as DbSchema['users'][0];
     const { id } = req.params;
@@ -2944,10 +3066,16 @@ async function startServer() {
       return res.status(404).json({ error: 'Challenge not found.' });
     }
 
+    const isMaster = challenge.isMasterChallenge === true || challenge.challengeType === 'MASTER';
+    if (isMaster && admin.role !== 'TOP_ADMIN') {
+      return res.status(403).json({ error: 'Only Top Admins can modify Master Challenges.' });
+    }
+
     const {
       title,
       description,
       startDate,
+      endDate,
       rules,
       requiredActions,
       pointsReward,
@@ -2961,7 +3089,19 @@ async function startServer() {
     if (description) challenge.description = String(description);
     if (startDate) {
       challenge.startDate = new Date(startDate).toISOString();
-      challenge.endDate = new Date(new Date(challenge.startDate).getTime() + SEVEN_DAYS_MS).toISOString();
+      challenge.startAtMs = new Date(challenge.startDate).getTime();
+      if (!isMaster) {
+        challenge.endDate = new Date(challenge.startAtMs + SEVEN_DAYS_MS).toISOString();
+      }
+    }
+    if (isMaster && endDate) {
+      const nextEndMs = new Date(endDate).getTime();
+      const refStartMs = challenge.startAtMs ?? new Date(challenge.startDate).getTime();
+      if (Number.isNaN(nextEndMs) || nextEndMs <= refStartMs) {
+        return res.status(400).json({ error: 'Master Challenge expiration must be strictly after start date and time.' });
+      }
+      challenge.endDate = new Date(nextEndMs).toISOString();
+      challenge.endAtMs = nextEndMs;
     }
     if (rules !== undefined) challenge.rules = Array.isArray(rules) ? rules : String(rules).split('\n').filter(Boolean);
     if (requiredActions !== undefined) challenge.requiredActions = Array.isArray(requiredActions) ? requiredActions : String(requiredActions).split('\n').filter(Boolean);
@@ -3011,7 +3151,7 @@ async function startServer() {
     res.json({ challenge, message: 'Challenge updated.' });
   });
 
-  // ADMIN & TOP ADMIN: Renew Challenge for another 7-day window (Feature 5)
+  // ADMIN & TOP ADMIN: Renew Challenge for another 7-day window (Standard challenges only)
   app.post('/api/admin/challenges/:id/renew', requireAdmin, (req, res) => {
     const admin = (req as any).user as DbSchema['users'][0];
     const { id } = req.params;
@@ -3019,6 +3159,12 @@ async function startServer() {
 
     if (!challenge) {
       return res.status(404).json({ error: 'Challenge not found.' });
+    }
+
+    if (challenge.isMasterChallenge === true || challenge.challengeType === 'MASTER') {
+      return res.status(400).json({
+        error: 'Master Challenges use configured start and expiration dates rather than 7-day renewals. Edit the Master Challenge schedule instead.',
+      });
     }
 
     const nowIso = new Date().toISOString();
@@ -3737,7 +3883,7 @@ async function startServer() {
 
   app.post('/api/community/posts', requireAuth, (req, res) => {
     const user = (req as any).user as DbSchema['users'][0];
-    const { title, content, category, imageUrl, videoUrl, mediaType, userMembershipCategory } = req.body;
+    const { title, content, category, imageUrl, videoUrl, mediaType, userMembershipCategory, achievementKey } = req.body;
 
     if (!title || !content) {
       return res.status(400).json({ error: 'Title and content are required.' });
@@ -3750,6 +3896,15 @@ async function startServer() {
       return res.status(400).json({
         error: 'Uploaded images and videos must be stored via Cloudinary URL rather than inline data URIs.',
       });
+    }
+
+    if (achievementKey && typeof achievementKey === 'string') {
+      const existingAch = db.communityPosts.find(
+        (p: any) => p.userId === user.id && p.achievementKey === achievementKey
+      );
+      if (existingAch) {
+        return res.status(200).json({ post: existingAch, message: 'Achievement card already shared!' });
+      }
     }
 
     const resolvedMediaType = mediaType || (videoUrl ? 'video' : imageUrl ? 'image' : undefined);
@@ -3771,6 +3926,7 @@ async function startServer() {
       reactions: {},
       ...(imageUrl ? { imageUrl } : {}),
       ...(videoUrl ? { videoUrl } : {}),
+      ...(achievementKey ? { achievementKey: String(achievementKey).trim() } : {}),
       mediaType: resolvedMediaType,
     };
 
@@ -3984,6 +4140,721 @@ async function startServer() {
       success: true,
       serverFcmReady: fcmStatus.available,
       ...(fcmStatus.reason ? { serverFcmReason: fcmStatus.reason } : {}),
+    });
+  });
+
+  // Event-driven verified notification emitter (delegates to Firebase Admin handler when configured, with local fallback)
+  app.post('/api/notifications/emit', async (req, res) => {
+    try {
+      const { hasServiceAccountCredentials } = await import('./api/_lib/firebaseAdmin.js');
+      if (hasServiceAccountCredentials()) {
+        const { default: emitHandler } = await import('./api/notifications/emit.js');
+        await emitHandler(req as any, res as any);
+        return;
+      }
+    } catch (err) {
+      console.warn('[Server] Delegating /api/notifications/emit note:', err);
+    }
+
+    const user = await getAuthUser(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const body = req.body || {};
+    const event = String(body.event || '').trim().toUpperCase();
+    const actorUid = user.firebaseUid || user.id;
+    const actorName = user.fullName || user.email?.split('@')[0] || 'Member';
+    let emitted = 0;
+
+    if (event === 'COMMUNITY_REACTION' && body.postId && body.emoji) {
+      const post = db.communityPosts.find((p) => p.id === body.postId);
+      if (post && post.userId && post.userId !== actorUid) {
+        const created = dispatchNotification(
+          post.userId,
+          `${actorName} reacted ${body.emoji} to your post`,
+          `On "${String(post.title || 'Community update').slice(0, 120)}"`,
+          'COMMUNITY_REACTION',
+          'connect',
+          'View Discussion',
+          { postId: post.id, emoji: body.emoji },
+          `react_${post.id}_${actorUid}_${String(body.emoji)}`
+        );
+        if (created) emitted += 1;
+      }
+    } else if (event === 'COMMUNITY_POST' && body.postId) {
+      const post = db.communityPosts.find((p) => p.id === body.postId);
+      if (post && post.userId === actorUid) {
+        const created = dispatchNotification(
+          'ALL',
+          `${actorName} shared a community update 💬`,
+          `"${String(post.title || 'Community discussion').slice(0, 180)}"`,
+          'COMMUNITY_POST',
+          'connect',
+          'View Discussion',
+          { postId: post.id },
+          `post_${post.id}`
+        );
+        if (created) emitted += 1;
+      }
+    } else if (event === 'BADGE_UNLOCKED' && body.badgeId && body.badgeTitle) {
+      const created = dispatchNotification(
+        actorUid,
+        `Badge Unlocked: ${body.badgeTitle} 🏅`,
+        body.badgeDescription || `Congratulations! You earned ${body.badgeTitle}.`,
+        'BADGE_UNLOCKED',
+        'profile',
+        'View Badges',
+        { badgeId: body.badgeId, qualifyingRecordId: body.qualifyingRecordId || body.badgeId },
+        `badge_${body.badgeId}`
+      );
+      if (created) emitted += 1;
+    } else if ((event === 'CHALLENGE_COMPLETED' || event === 'CHALLENGE_MILESTONE') && body.challengeId) {
+      const targetUid = body.targetUserId || actorUid;
+      const created = dispatchNotification(
+        targetUid,
+        body.title || 'Challenge Progress Updated ✨',
+        body.message || 'Your challenge milestone has been recorded.',
+        event,
+        body.linkTab || 'challenge',
+        'View Challenge',
+        { challengeId: body.challengeId, submissionId: body.submissionId },
+        `${event.toLowerCase()}_${body.challengeId}_${body.submissionId || 'progress'}`
+      );
+      if (created) emitted += 1;
+    } else if (event === 'ACHIEVEMENT_SHARED' && body.postId) {
+      const created = dispatchNotification(
+        actorUid,
+        'Achievement Card Shared! ✨',
+        'Your verified impact card is live in Community Connect.',
+        'ACHIEVEMENT_SHARED',
+        'connect',
+        'View in Connect',
+        { postId: body.postId },
+        `ach_shared_${body.postId}`
+      );
+      if (created) emitted += 1;
+    }
+
+    return res.json({ success: true, emittedCount: emitted, sentPushCount: 0, results: [] });
+  });
+
+  // Edit Submission (supports Admin SDK transaction + local db.json fallback)
+  app.post('/api/proof/edit', async (req, res, next) => {
+    try {
+      if (hasServiceAccountCredentials()) {
+        const mod = await import('./api/proof/edit.js');
+        await mod.default(req as any, res as any);
+        return;
+      }
+    } catch (err) {
+      return next(err);
+    }
+
+    const authUser = await getAuthUser(req);
+    if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
+
+    const { submissionId, actionType, description, evidenceUrl, proofImageUrl, videoUrl, mediaType, cloudinaryPublicId } = req.body || {};
+    const sub = db.submissions.find((s) => s.id === submissionId);
+    if (!sub) return res.status(404).json({ error: 'Submission not found.' });
+    if (sub.userId !== authUser.id && (!authUser.firebaseUid || sub.userId !== authUser.firebaseUid)) {
+      return res.status(403).json({ error: 'Forbidden. You can only edit your own submissions.' });
+    }
+    const cleanDesc = String(description || '').trim();
+    if (!cleanDesc) return res.status(400).json({ error: 'Description is required.' });
+
+    const nowIso = new Date().toISOString();
+    const prevCredited = Number(sub.creditedPoints ?? (sub.status === 'APPROVED' ? sub.pointsAwarded || 0 : 0));
+    const prevActions = Number(sub.actionCredited ?? (sub.status === 'APPROVED' ? 1 : 0));
+    const prevBags = Number(sub.bagsCountCredited ?? (sub.status === 'APPROVED' ? sub.bagsAvoided || 0 : 0));
+    const prevReusable = Number(sub.reusableUsesCredited ?? 0);
+    const prevCo2Min = Number(sub.co2eMinCredited ?? 0);
+    const prevCo2Max = Number(sub.co2eMaxCredited ?? 0);
+
+    sub.editHistory = [
+      ...(sub.editHistory || []),
+      {
+        editedAt: nowIso,
+        editorId: authUser.id,
+        previousDescription: sub.description,
+        previousActionType: sub.actionType,
+        previousEvidenceUrl: sub.evidenceUrl,
+        previousProofImageUrl: sub.proofImageUrl,
+        previousVideoUrl: sub.videoUrl,
+        previousMediaType: sub.mediaType,
+        previousStatus: sub.status,
+        previousPoints: prevCredited,
+        resetReviewsCount: sub.peerReviewCompletedCount || 0,
+        note: 'Edited by submitter; prior reviews and awarded points reset for re-verification.',
+      },
+    ];
+
+    if (actionType) sub.actionType = actionType;
+    sub.description = cleanDesc;
+    if (evidenceUrl) sub.evidenceUrl = evidenceUrl;
+    if (mediaType) sub.mediaType = mediaType;
+    if (proofImageUrl !== undefined) sub.proofImageUrl = proofImageUrl;
+    if (videoUrl !== undefined) sub.videoUrl = videoUrl;
+    if (cloudinaryPublicId !== undefined) sub.cloudinaryPublicId = cloudinaryPublicId;
+
+    sub.status = 'PENDING';
+    delete sub.reviewedBy;
+    delete sub.reviewerEmail;
+    delete sub.reviewedAt;
+    delete sub.reviewNote;
+    sub.peerReviewVotes = [];
+    sub.peerReviewCompletedCount = 0;
+    sub.peerReviewApprovalCount = 0;
+    sub.peerReviewRejectionCount = 0;
+    sub.calculatedPeerPoints = 0;
+    sub.peerReviewStatus = sub.peerReviewEnabled ? 'PENDING_REVIEWS' : 'NOT_APPLICABLE';
+    sub.pointsEntitlementStatus = 'NONE';
+    sub.creditedPoints = 0;
+    sub.currentPointsEntitlement = 0;
+    sub.pointsAwarded = 0;
+    sub.bagsAvoided = 0;
+    sub.co2eGramsMin = 0;
+    sub.co2eGramsMax = 0;
+    sub.actionCredited = 0;
+    sub.bagsCountCredited = 0;
+    sub.reusableUsesCredited = 0;
+    sub.co2eMinCredited = 0;
+    sub.co2eMaxCredited = 0;
+    if (prevCredited > 0) sub.deductedPoints = Number(((sub.deductedPoints || 0) + prevCredited).toFixed(2));
+    sub.editedAt = nowIso;
+    sub.lastSubmittedAt = nowIso;
+    sub.editCount = (sub.editCount || 0) + 1;
+
+    db.peerReviews = (db.peerReviews || []).filter((v) => v.submissionId !== submissionId);
+
+    const owner = db.users.find((u) => u.id === sub.userId);
+    if (owner && (prevCredited > 0 || prevActions > 0)) {
+      const prevBal = Number(owner.verifiedPoints) || 0;
+      const nextBal = Math.max(0, Number((prevBal - prevCredited).toFixed(2)));
+      owner.verifiedPoints = nextBal;
+      owner.verifiedActionsCount = Math.max(0, (owner.verifiedActionsCount || 0) - prevActions);
+      owner.verifiedBagsAvoided = Math.max(0, (owner.verifiedBagsAvoided || 0) - prevBags);
+      owner.verifiedReusableBagUses = Math.max(0, (owner.verifiedReusableBagUses || 0) - prevReusable);
+      owner.verifiedCo2eAvoidedGramsMin = Math.max(0, (owner.verifiedCo2eAvoidedGramsMin || 0) - prevCo2Min);
+      owner.verifiedCo2eAvoidedGramsMax = Math.max(0, (owner.verifiedCo2eAvoidedGramsMax || 0) - prevCo2Max);
+      if (prevCredited > 0) {
+        if (!db.pointsLedger) db.pointsLedger = [];
+        db.pointsLedger.unshift({
+          id: 'tx_edit_' + crypto.randomUUID(),
+          userId: owner.id,
+          submissionId: sub.id,
+          type: 'REVERSAL',
+          pointsDelta: -prevCredited,
+          balanceBefore: prevBal,
+          balanceAfter: nextBal,
+          reason: 'Submission edited by owner; prior points reversed pending re-verification.',
+          actorId: authUser.id,
+          actorEmail: authUser.email,
+          createdAt: nowIso,
+        });
+      }
+    }
+
+    saveDatabase(db);
+    res.json({
+      success: true,
+      submission: sub,
+      reversedPoints: prevCredited,
+      message: prevCredited > 0
+        ? `Submission updated and re-queued (${prevCredited} previous points reversed).`
+        : 'Submission updated and re-queued for verification.',
+    });
+  });
+
+  // Check Peer Review Availability Wait & 6-Hour Fallback Scoring
+  app.post('/api/peer-reviews/check-fallback', async (req, res, next) => {
+    try {
+      if (hasServiceAccountCredentials()) {
+        const mod = await import('./api/peer-reviews/check-fallback.js');
+        await mod.default(req as any, res as any);
+        return;
+      }
+    } catch (err) {
+      return next(err);
+    }
+
+    const authUser = await getAuthUser(req);
+    if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
+
+    res.json({
+      success: true,
+      releasedSubmissionIds: [],
+      fallbackFinalizedIds: [],
+      waitStartedSubmissionIds: [],
+    });
+  });
+
+  // Master Challenge Management & Secret Group ID Registration
+  app.all('/api/master-challenges/manage', async (req, res, next) => {
+    try {
+      if (hasServiceAccountCredentials()) {
+        const mod = await import('./api/master-challenges/manage.js');
+        await mod.default(req as any, res as any);
+        return;
+      }
+    } catch (err) {
+      return next(err);
+    }
+
+    const authUser = await getAuthUser(req);
+    if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
+
+    if (!db.masterChallengeGroups) db.masterChallengeGroups = [];
+    if (!db.masterChallengeRegistrations) db.masterChallengeRegistrations = [];
+
+    const method = req.method.toUpperCase();
+    const normCode = (raw: unknown) => (typeof raw === 'string' ? raw.trim().toUpperCase() : '');
+    const codeRegex = /^[A-Z0-9_-]{4,64}$/;
+    const makeCode = (name: string) => {
+      const p = name.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
+      return `MC-${p.length >= 2 ? p : 'GRP'}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    };
+
+    const syncLocalSummary = (challengeId: string) => {
+      const ch = db.challenges.find((c) => c.id === challengeId);
+      if (!ch) return;
+      const summary = (db.masterChallengeGroups || [])
+        .filter((g) => g.challengeId === challengeId)
+        .map((g) => ({ id: g.id, groupName: g.groupName, status: g.status }))
+        .sort((a, b) => a.groupName.localeCompare(b.groupName));
+      ch.masterGroupsCount = summary.length;
+      ch.masterGroupsSummary = summary;
+    };
+
+    if (method === 'GET') {
+      const action = String(req.query.action || 'my-registrations');
+      if (action === 'my-registrations') {
+        const challengeId = typeof req.query.challengeId === 'string' ? req.query.challengeId : '';
+        const mine = db.masterChallengeRegistrations.filter(
+          (r) => r.userId === authUser.id && (!challengeId || r.challengeId === challengeId)
+        );
+        return res.json({
+          success: true,
+          registration: challengeId ? mine[0] || null : null,
+          registrations: mine,
+        });
+      }
+      if (action === 'admin-groups') {
+        if (authUser.role !== 'TOP_ADMIN') {
+          return res.status(403).json({ error: 'Forbidden. Only Top Admins can view secret Group IDs.' });
+        }
+        const challengeId = typeof req.query.challengeId === 'string' ? req.query.challengeId : '';
+        const groups = db.masterChallengeGroups.filter((g) => !challengeId || g.challengeId === challengeId);
+        return res.json({ success: true, groups });
+      }
+      return res.status(400).json({ error: 'Unsupported GET action.' });
+    }
+
+    if (method !== 'POST') {
+      return res.status(405).json({ error: `Method ${method} not allowed.` });
+    }
+
+    const body = req.body || {};
+    const action = String(body.action || '');
+
+    if (action === 'register') {
+      const challengeId = String(body.challengeId || '').trim();
+      const code = normCode(body.groupCode);
+      const ch = db.challenges.find((c) => c.id === challengeId);
+      if (!ch || (!ch.isMasterChallenge && ch.challengeType !== 'MASTER')) {
+        return res.status(404).json({ error: 'Master Challenge not found.' });
+      }
+      if (ch.status === 'INACTIVE') {
+        return res.status(403).json({ error: 'This Master Challenge is currently inactive.' });
+      }
+      const nowMs = Date.now();
+      const startMs = ch.startAtMs ?? new Date(ch.startDate).getTime();
+      const endMs = ch.endAtMs ?? new Date(ch.endDate).getTime();
+      if (startMs > nowMs) {
+        return res.status(403).json({ error: 'This Master Challenge has not started yet.' });
+      }
+      if (ch.status === 'COMPLETED' || nowMs >= endMs) {
+        return res.status(403).json({ error: 'This Master Challenge has expired and is no longer accepting registrations.' });
+      }
+      if (Array.isArray(ch.eligibleCategories) && ch.eligibleCategories.length > 0) {
+        if (!authUser.membershipCategory || !ch.eligibleCategories.includes(authUser.membershipCategory)) {
+          return res.status(403).json({ error: 'You are not eligible to participate in this challenge.' });
+        }
+      }
+      const existingReg = db.masterChallengeRegistrations.find(
+        (r) => r.challengeId === challengeId && r.userId === authUser.id
+      );
+      if (existingReg) {
+        return res.status(409).json({
+          error: `You are already registered under "${existingReg.groupName}". Your group cannot be changed once registered.`,
+        });
+      }
+      const grp = db.masterChallengeGroups.find((g) => g.normalizedCode === code);
+      if (!grp) {
+        return res.status(404).json({ error: 'Invalid Group ID. Please verify the secret Group ID.' });
+      }
+      if (grp.challengeId !== challengeId) {
+        return res.status(403).json({ error: 'This Group ID belongs to a different Master Challenge.' });
+      }
+      if (grp.status !== 'ACTIVE') {
+        return res.status(403).json({ error: 'This Group ID has been deactivated.' });
+      }
+      const nowIso = new Date().toISOString();
+      const reg = {
+        id: `${challengeId}_${authUser.id}`,
+        challengeId,
+        userId: authUser.id,
+        userEmail: authUser.email,
+        userName: authUser.fullName,
+        groupRecordId: grp.id,
+        groupName: grp.groupName,
+        registeredAt: nowIso,
+        locked: true,
+      };
+      db.masterChallengeRegistrations.push(reg);
+      grp.registrationCount = (grp.registrationCount || 0) + 1;
+      grp.updatedAt = nowIso;
+      saveDatabase(db);
+      return res.json({ success: true, registration: reg });
+    }
+
+    if (authUser.role !== 'TOP_ADMIN') {
+      return res.status(403).json({ error: 'Forbidden. Only Top Admins can manage Master Challenges.' });
+    }
+
+    if (action === 'create-master-challenge') {
+      const title = String(body.title || '').trim();
+      const description = String(body.description || '').trim();
+      const startMs = new Date(body.startDate).getTime();
+      const endMs = new Date(body.endDate).getTime();
+      const pointsReward = Number(body.pointsReward) || 50;
+      const rawGroups = Array.isArray(body.groups) ? body.groups : [];
+      if (!title || !description || Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs || rawGroups.length === 0) {
+        return res.status(400).json({ error: 'Valid Master Challenge details, dates, and at least one group are required.' });
+      }
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const challengeId = `mc_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const seenCodes = new Set<string>();
+      const createdGroups: NonNullable<DbSchema['masterChallengeGroups']> = [];
+
+      for (const item of rawGroups) {
+        const gName = String(item?.groupName || '').trim();
+        const code = normCode(item?.secretCode) || makeCode(gName);
+        if (gName.length < 2 || !codeRegex.test(code)) {
+          return res.status(400).json({ error: 'Each group needs a valid name and 4–64 character Group ID.' });
+        }
+        if (seenCodes.has(code) || db.masterChallengeGroups.some((g) => g.normalizedCode === code)) {
+          return res.status(409).json({ error: `Group ID "${code}" is already in use.` });
+        }
+        seenCodes.add(code);
+        createdGroups.push({
+          id: `mcg_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+          challengeId,
+          groupName: gName,
+          secretCode: code,
+          normalizedCode: code,
+          status: item?.status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
+          registrationCount: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          createdBy: authUser.id,
+        });
+      }
+
+      const challenge: DbSchema['challenges'][0] = {
+        id: challengeId,
+        title,
+        description,
+        startDate: new Date(startMs).toISOString(),
+        endDate: new Date(endMs).toISOString(),
+        startAtMs: startMs,
+        endAtMs: endMs,
+        rules: Array.isArray(body.rules) ? body.rules : [],
+        requiredActions: Array.isArray(body.requiredActions) && body.requiredActions.length > 0
+          ? body.requiredActions
+          : ['Submit verified eco-action proof under your registered group'],
+        pointsReward,
+        eligibilityRequirements: String(body.eligibilityRequirements || 'Registered members holding a valid Group ID'),
+        eligibleCategories: Array.isArray(body.eligibleCategories) ? body.eligibleCategories : [],
+        peerReviewEnabled: Boolean(body.peerReviewEnabled),
+        isMasterChallenge: true,
+        challengeType: 'MASTER',
+        masterGroupsCount: createdGroups.length,
+        masterGroupsSummary: createdGroups.map((g) => ({ id: g.id, groupName: g.groupName, status: g.status })),
+        status: nowMs >= endMs ? 'COMPLETED' : nowMs < startMs ? 'UPCOMING' : 'ACTIVE',
+        createdAt: nowIso,
+        createdBy: authUser.id,
+      };
+
+      db.challenges.unshift(challenge);
+      db.masterChallengeGroups.push(...createdGroups);
+      logAudit(authUser.id, authUser.email, 'MASTER_CHALLENGE_CREATED', `Created Master Challenge "${title}"`, challengeId, 'CHALLENGE');
+      saveDatabase(db);
+      return res.json({ success: true, challenge, groups: createdGroups });
+    }
+
+    if (action === 'update-master-challenge') {
+      const challengeId = String(body.challengeId || '').trim();
+      const ch = db.challenges.find((c) => c.id === challengeId && (c.isMasterChallenge || c.challengeType === 'MASTER'));
+      if (!ch) return res.status(404).json({ error: 'Master Challenge not found.' });
+      const startMs = body.startDate ? new Date(body.startDate).getTime() : (ch.startAtMs ?? new Date(ch.startDate).getTime());
+      const endMs = body.endDate ? new Date(body.endDate).getTime() : (ch.endAtMs ?? new Date(ch.endDate).getTime());
+      if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs) {
+        return res.status(400).json({ error: 'Expiration must be after start date and time.' });
+      }
+      if (body.title) ch.title = String(body.title).trim();
+      if (body.description) ch.description = String(body.description).trim();
+      ch.startDate = new Date(startMs).toISOString();
+      ch.endDate = new Date(endMs).toISOString();
+      ch.startAtMs = startMs;
+      ch.endAtMs = endMs;
+      if (body.pointsReward !== undefined) ch.pointsReward = Number(body.pointsReward);
+      if (body.eligibilityRequirements !== undefined) ch.eligibilityRequirements = String(body.eligibilityRequirements);
+      if (Array.isArray(body.eligibleCategories)) ch.eligibleCategories = body.eligibleCategories;
+      if (Array.isArray(body.rules)) ch.rules = body.rules;
+      if (Array.isArray(body.requiredActions)) ch.requiredActions = body.requiredActions;
+      if (typeof body.peerReviewEnabled === 'boolean') ch.peerReviewEnabled = body.peerReviewEnabled;
+      ch.status = body.status === 'INACTIVE' ? 'INACTIVE' : Date.now() >= endMs ? 'COMPLETED' : Date.now() < startMs ? 'UPCOMING' : 'ACTIVE';
+      saveDatabase(db);
+      return res.json({ success: true, challenge: ch });
+    }
+
+    if (action === 'add-group') {
+      const challengeId = String(body.challengeId || '').trim();
+      const groupName = String(body.groupName || '').trim();
+      const code = normCode(body.secretCode) || makeCode(groupName);
+      if (!codeRegex.test(code) || groupName.length < 2) {
+        return res.status(400).json({ error: 'Valid group name and secret Group ID required.' });
+      }
+      if (db.masterChallengeGroups.some((g) => g.normalizedCode === code)) {
+        return res.status(409).json({ error: `Group ID "${code}" is already assigned.` });
+      }
+      const nowIso = new Date().toISOString();
+      const grp = {
+        id: `mcg_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        challengeId,
+        groupName,
+        secretCode: code,
+        normalizedCode: code,
+        status: 'ACTIVE' as const,
+        registrationCount: 0,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        createdBy: authUser.id,
+      };
+      db.masterChallengeGroups.push(grp);
+      syncLocalSummary(challengeId);
+      saveDatabase(db);
+      return res.json({ success: true, group: grp });
+    }
+
+    if (action === 'update-group') {
+      const challengeId = String(body.challengeId || '').trim();
+      const groupId = String(body.groupId || '').trim();
+      const grp = db.masterChallengeGroups.find((g) => g.id === groupId && g.challengeId === challengeId);
+      if (!grp) return res.status(404).json({ error: 'Group not found.' });
+      const nextName = body.groupName !== undefined ? String(body.groupName).trim() : grp.groupName;
+      const nextCode = body.secretCode !== undefined ? normCode(body.secretCode) : grp.normalizedCode;
+      if (!codeRegex.test(nextCode) || nextName.length < 2) {
+        return res.status(400).json({ error: 'Valid group name and Group ID required.' });
+      }
+      if (db.masterChallengeGroups.some((g) => g.id !== groupId && g.normalizedCode === nextCode)) {
+        return res.status(409).json({ error: `Group ID "${nextCode}" is already assigned.` });
+      }
+      grp.groupName = nextName;
+      grp.secretCode = nextCode;
+      grp.normalizedCode = nextCode;
+      if (body.status === 'ACTIVE' || body.status === 'INACTIVE') grp.status = body.status;
+      grp.updatedAt = new Date().toISOString();
+      db.masterChallengeRegistrations.forEach((r) => {
+        if (r.groupRecordId === groupId) r.groupName = nextName;
+      });
+      syncLocalSummary(challengeId);
+      saveDatabase(db);
+      return res.json({ success: true, group: grp });
+    }
+
+    if (action === 'toggle-group-status') {
+      const challengeId = String(body.challengeId || '').trim();
+      const groupId = String(body.groupId || '').trim();
+      const grp = db.masterChallengeGroups.find((g) => g.id === groupId && g.challengeId === challengeId);
+      if (!grp) return res.status(404).json({ error: 'Group not found.' });
+      grp.status = body.status === 'ACTIVE' || body.status === 'INACTIVE' ? body.status : grp.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE';
+      grp.updatedAt = new Date().toISOString();
+      syncLocalSummary(challengeId);
+      saveDatabase(db);
+      return res.json({ success: true, group: grp });
+    }
+
+    return res.status(400).json({ error: 'Unsupported POST action.' });
+  });
+
+  // Analyze / Record Evidence Media Fingerprints (exact SHA-256 + perceptual dHash/aHash)
+  app.post('/api/proof/analyze-evidence', async (req, res, next) => {
+    try {
+      if (hasServiceAccountCredentials()) {
+        const mod = await import('./api/proof/analyze-evidence.js');
+        await mod.default(req as any, res as any);
+        return;
+      }
+    } catch (err) {
+      return next(err);
+    }
+
+    const authUser = await getAuthUser(req);
+    if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
+
+    const { mediaUrl, mediaType, submissionId, submissionCategory } = req.body || {};
+    if (!mediaUrl || typeof mediaUrl !== 'string') {
+      return res.status(400).json({ error: 'Valid mediaUrl is required.' });
+    }
+    const existing = db.submissions.find(
+      (s) =>
+        s.id !== submissionId &&
+        (s.evidenceUrl === mediaUrl || s.proofImageUrl === mediaUrl || s.videoUrl === mediaUrl)
+    );
+    const context = submissionCategory === 'PERSONAL' ? 'PERSONAL' : 'ENVIRONMENTAL';
+    res.json({
+      success: true,
+      integrityFlag: {
+        mediaType: mediaType === 'video' ? 'video' : 'image',
+        matchFound: Boolean(existing),
+        ...(existing
+          ? {
+              matchType: 'EXACT',
+              similarityPercent: 100,
+              matchedSubmissionId: existing.id,
+              matchedChallengeId: existing.challengeId,
+              matchedChallengeTitle: existing.challengeTitle,
+              matchedAt: existing.submittedAt,
+              matchedUserId: existing.userId,
+              sameUser: existing.userId === authUser.id,
+              severity: 'WARNING',
+              message:
+                context === 'PERSONAL'
+                  ? 'Achievement Reused! Previously submitted media detected on A-ReUse.'
+                  : 'Previously Submitted Evidence Detected: Reviewers can verify context.',
+            }
+          : {}),
+        context,
+        analyzedAt: new Date().toISOString(),
+      },
+    });
+  });
+
+  app.post('/api/proof/record-fingerprint', async (req, res, next) => {
+    try {
+      if (hasServiceAccountCredentials()) {
+        const mod = await import('./api/proof/record-fingerprint.js');
+        await mod.default(req as any, res as any);
+        return;
+      }
+    } catch (err) {
+      return next(err);
+    }
+
+    const authUser = await getAuthUser(req);
+    if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
+
+    const { submissionId, mediaUrl, mediaType, submissionCategory } = req.body || {};
+    const sub = db.submissions.find((s) => s.id === submissionId);
+    if (!sub) return res.status(404).json({ error: 'Submission not found.' });
+    if (sub.userId !== authUser.id && authUser.role === 'REGISTERED_USER') {
+      return res.status(403).json({ error: 'Forbidden.' });
+    }
+    const existing = db.submissions.find(
+      (s) =>
+        s.id !== submissionId &&
+        (s.evidenceUrl === mediaUrl || s.proofImageUrl === mediaUrl || s.videoUrl === mediaUrl)
+    );
+    const context =
+      (submissionCategory || sub.submissionCategory) === 'PERSONAL' ? 'PERSONAL' : 'ENVIRONMENTAL';
+    const integrityFlag = {
+      mediaType: mediaType === 'video' ? 'video' : 'image',
+      matchFound: Boolean(existing),
+      ...(existing
+        ? {
+            matchType: 'EXACT' as const,
+            similarityPercent: 100,
+            matchedSubmissionId: existing.id,
+            matchedChallengeId: existing.challengeId,
+            matchedChallengeTitle: existing.challengeTitle,
+            matchedAt: existing.submittedAt,
+            matchedUserId: existing.userId,
+            sameUser: existing.userId === authUser.id,
+            severity: 'WARNING' as const,
+            message:
+              context === 'PERSONAL'
+                ? 'Achievement Reused! Previously submitted media detected on A-ReUse.'
+                : 'Previously Submitted Evidence Detected: Reviewers can verify context.',
+          }
+        : {}),
+      context,
+      analyzedAt: new Date().toISOString(),
+    };
+    (sub as any).evidenceFingerprintId = `fp_${sub.id}`;
+    (sub as any).integrityFlag = integrityFlag;
+    saveDatabase(db);
+    res.json({ success: true, evidenceFingerprintId: `fp_${sub.id}`, integrityFlag });
+  });
+
+  // Sync earned badges & action streak cleanly
+  app.post('/api/badges/sync', async (req, res, next) => {
+    try {
+      if (hasServiceAccountCredentials()) {
+        const mod = await import('./api/badges/sync.js');
+        await mod.default(req as any, res as any);
+        return;
+      }
+    } catch (err) {
+      return next(err);
+    }
+
+    const authUser = await getAuthUser(req);
+    if (!authUser) return res.status(401).json({ error: 'Authentication required.' });
+
+    const { evaluateMissingBadges } = await import('./api/_lib/badgeEvaluator.js');
+    const peerReviewCount = (db.peerReviews || []).filter((v) => v.reviewerId === authUser.id).length;
+    const communityPostsCount = db.communityPosts.filter((p) => p.userId === authUser.id).length;
+    const approvedCount = db.submissions.filter(
+      (s) => s.userId === authUser.id && s.status === 'APPROVED'
+    ).length;
+    const streakCount = Math.max(
+      Number((authUser as any).streakCount || 0),
+      approvedCount,
+      Number(authUser.verifiedActionsCount || 0)
+    );
+
+    const { mergedBadges, newlyUnlocked } = evaluateMissingBadges({
+      user: authUser,
+      peerReviewCount,
+      communityPostsCount,
+      streakCount,
+    });
+    (authUser as any).earnedBadges = mergedBadges;
+    (authUser as any).streakCount = streakCount;
+
+    newlyUnlocked.forEach((b) => {
+      dispatchNotification(
+        authUser.id,
+        `Badge Unlocked: ${b.title} 🏅`,
+        b.description,
+        'BADGE_UNLOCKED',
+        'profile',
+        'View Badges',
+        { badgeId: b.badgeId },
+        `badge_${b.badgeId}`
+      );
+    });
+
+    saveDatabase(db);
+    res.json({
+      success: true,
+      earnedBadges: mergedBadges,
+      newlyUnlocked,
+      peerReviewCount,
+      communityPostsCount,
+      streakCount,
     });
   });
 

@@ -31,6 +31,20 @@ export interface User {
   verifiedBagsAvoided: number;
   verifiedCo2eAvoidedGramsMin: number;
   verifiedCo2eAvoidedGramsMax: number;
+  earnedBadges?: EarnedBadgeRecord[];
+  streakCount?: number;
+  lastVerifiedActionDate?: string;
+}
+
+export interface EarnedBadgeRecord {
+  id: string;
+  badgeId: string;
+  title: string;
+  tier?: string;
+  category?: 'PEER_REVIEW' | 'ACTION' | 'STREAK' | 'COMMUNITY';
+  description?: string;
+  unlockedAt: string;
+  qualifyingRecordId?: string;
 }
 
 export type ActionType =
@@ -72,6 +86,7 @@ export interface PeerReviewQueueItem {
   challengeTitle: string;
   completedReviews: number;
   maxReviews: number;
+  targetReviews?: number;
 }
 
 export interface AdminOverrideRecord {
@@ -79,12 +94,47 @@ export interface AdminOverrideRecord {
   adminId: string;
   adminEmail: string;
   adminName?: string;
+  adminRole?: 'TOP_ADMIN' | 'ADMIN' | string;
   previousStatus?: string;
   newStatus?: string;
   previousPoints?: number;
   newPoints?: number;
   note?: string;
   timestamp: string;
+}
+
+export interface SubmissionEditRecord {
+  editedAt: string;
+  editorId: string;
+  previousDescription: string;
+  previousActionType?: ActionType;
+  previousEvidenceUrl?: string;
+  previousProofImageUrl?: string;
+  previousVideoUrl?: string;
+  previousMediaType?: 'image' | 'video';
+  previousStatus?: SubmissionStatus;
+  previousPoints?: number;
+  resetReviewsCount?: number;
+  note?: string;
+}
+
+export interface EvidenceIntegrityFlag {
+  sha256?: string;
+  perceptualHashes?: string[];
+  mediaType?: 'image' | 'video';
+  matchFound: boolean;
+  matchType?: 'EXACT' | 'SIMILAR';
+  similarityPercent?: number;
+  matchedSubmissionId?: string;
+  matchedChallengeId?: string;
+  matchedChallengeTitle?: string;
+  matchedAt?: string;
+  matchedUserId?: string;
+  sameUser?: boolean;
+  context?: 'PERSONAL' | 'ENVIRONMENTAL';
+  message?: string;
+  severity?: 'INFO' | 'WARNING';
+  analyzedAt?: string;
 }
 
 export interface PointsTransaction {
@@ -141,6 +191,17 @@ export interface ProofSubmission {
   peerReviewApprovalCount?: number;
   peerReviewRejectionCount?: number;
   calculatedPeerPoints?: number;
+  peerReviewAvailabilityWaitStartedAt?: string;
+  peerReviewAvailabilityReleasedAt?: string;
+  peerReviewFallbackApplied?: boolean;
+  peerReviewFallbackAppliedAt?: string;
+  // Submission editing & media integrity
+  editedAt?: string;
+  editCount?: number;
+  editHistory?: SubmissionEditRecord[];
+  lastSubmittedAt?: string;
+  integrityFlag?: EvidenceIntegrityFlag;
+  evidenceFingerprintId?: string;
   // Admin override tracking
   overriddenBy?: string;
   overriddenAt?: string;
@@ -158,9 +219,46 @@ export interface ProofSubmission {
   co2eMaxCredited?: number;
   actionCredited?: number;
   ledgerHistory?: PointsTransaction[];
+  // Master Challenge group binding
+  isMasterChallenge?: boolean;
+  masterGroupId?: string;
+  masterGroupName?: string;
 }
 
 export type ChallengeStatus = 'ACTIVE' | 'UPCOMING' | 'COMPLETED' | 'INACTIVE';
+
+export type MasterChallengeGroupStatus = 'ACTIVE' | 'INACTIVE';
+
+export interface MasterChallengeGroupSummary {
+  id: string;
+  groupName: string;
+  status: MasterChallengeGroupStatus;
+}
+
+export interface MasterChallengeGroup {
+  id: string;
+  challengeId: string;
+  groupName: string;
+  secretCode: string;
+  normalizedCode?: string;
+  status: MasterChallengeGroupStatus;
+  registrationCount?: number;
+  createdAt: string;
+  updatedAt?: string;
+  createdBy?: string;
+}
+
+export interface MasterChallengeRegistration {
+  id: string;
+  challengeId: string;
+  userId: string;
+  userEmail?: string;
+  userName?: string;
+  groupRecordId: string;
+  groupName: string;
+  registeredAt: string;
+  locked: boolean;
+}
 
 export interface Challenge {
   id: string;
@@ -183,6 +281,13 @@ export interface Challenge {
   status: ChallengeStatus;
   createdAt: string;
   createdBy: string;
+  // Master Challenge configuration
+  isMasterChallenge?: boolean;
+  challengeType?: 'STANDARD' | 'MASTER';
+  startAtMs?: number;
+  endAtMs?: number;
+  masterGroupsCount?: number;
+  masterGroupsSummary?: MasterChallengeGroupSummary[];
 }
 
 export type PrizeStatus = 'ACTIVE' | 'UPCOMING' | 'CONCLUDED' | 'INACTIVE';
@@ -311,13 +416,30 @@ export interface CommunityPost {
   category: 'CAMPAIGN' | 'DISCUSSION' | 'ACHIEVEMENT' | 'INITIATIVE';
   createdAt: string;
   likesCount: number;
+  commentCount?: number;
   imageUrl?: string;
   videoUrl?: string;
   mediaType?: 'image' | 'video';
+  cloudinaryPublicId?: string;
   isPinned?: boolean;
   pinnedAt?: string;
   pinnedBy?: string;
+  achievementKey?: string;
   reactions?: Record<string, string[]>;
+}
+
+export interface ConnectComment {
+  id: string;
+  postId: string;
+  parentCommentId?: string | null;
+  authorId: string;
+  authorName: string;
+  authorRole?: 'TOP_ADMIN' | 'ADMIN' | 'REGISTERED_USER';
+  authorMembershipCategory?: MembershipCategory;
+  authorProfileImageUrl?: string;
+  content: string;
+  createdAt: string;
+  updatedAt?: string;
 }
 
 export type NotificationType =
@@ -329,14 +451,21 @@ export type NotificationType =
   | 'POINTS_RESTORED'
   | 'BADGE_UNLOCKED'
   | 'COMMUNITY_POST'
+  | 'COMMUNITY_COMMENT'
+  | 'COMMUNITY_REPLY'
+  | 'COMMUNITY_REACTION'
+  | 'ACHIEVEMENT_SHARED'
   | 'NEW_CHALLENGE'
   | 'CHALLENGE_EXPIRING_SOON'
   | 'CHALLENGE_EXPIRED'
   | 'CHALLENGE_RENEWED'
+  | 'CHALLENGE_COMPLETED'
+  | 'CHALLENGE_MILESTONE'
   | 'MEMBERSHIP_COMPLETED'
   | 'TERMS_UPDATED'
   | 'PEER_REVIEW_ASSIGNED'
   | 'PEER_REVIEW_OBLIGATION'
+  | 'PEER_REVIEW_REMINDER'
   | 'ADMIN_OVERRIDE'
   | 'ADMIN_ALERT'
   | 'SYSTEM_ANNOUNCEMENT';
@@ -344,6 +473,7 @@ export type NotificationType =
 export interface AppNotification {
   id: string;
   userId: string; // Specific user UID, 'ADMINS', or 'ALL' for community broadcasts
+  actorUid?: string;
   title: string;
   message: string;
   type: NotificationType;

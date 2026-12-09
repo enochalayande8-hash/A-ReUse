@@ -1,4 +1,5 @@
 import { MembershipCategory, User } from '../../types';
+import { FirestoreServiceErrorState } from '../../utils/firestoreErrors';
 
 export interface AuthState {
   user: User | null;
@@ -7,6 +8,7 @@ export interface AuthState {
   isAuthenticated: boolean;
   isTopAdmin: boolean;
   isAdmin: boolean;
+  serviceError: FirestoreServiceErrorState | null;
 }
 
 export interface ProfileUpdatePayload {
@@ -36,10 +38,10 @@ export interface AuthContextValue extends AuthState {
   forgotPassword: (email: string) => Promise<string>;
   claimTopAdmin: (bootstrapKey: string) => Promise<void>;
   refreshUser: () => Promise<void>;
+  clearServiceError: () => void;
   updateProfile: (
     fullNameOrUpdates?: string | ProfileUpdatePayload,
     profileImageUrl?: string,
     bio?: string
   ) => Promise<void>;
 }
-

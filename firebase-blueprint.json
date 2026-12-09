@@ -26,7 +26,11 @@
         "profileImageUrl": { "type": "string", "maxLength": 5000000 },
         "avatarUrl": { "type": "string", "maxLength": 5000000 },
         "bio": { "type": "string", "maxLength": 1000 },
-        "lastReleasedSubmissionId": { "type": "string", "maxLength": 128 }
+        "lastReleasedSubmissionId": { "type": "string", "maxLength": 128 },
+        "lastEditedSubmissionId": { "type": "string", "maxLength": 128 },
+        "earnedBadges": { "type": "array" },
+        "streakCount": { "type": "number" },
+        "lastVerifiedActionDate": { "type": "string", "maxLength": 64 }
       },
       "required": ["fullName", "email", "role", "accountStatus", "createdAt"]
     },
@@ -65,7 +69,20 @@
         "pointsAwarded": { "type": "number" },
         "bagsAvoided": { "type": "number" },
         "co2eGramsMin": { "type": "number" },
-        "co2eGramsMax": { "type": "number" }
+        "co2eGramsMax": { "type": "number" },
+        "peerReviewAvailabilityWaitStartedAt": { "type": "string", "maxLength": 64 },
+        "peerReviewAvailabilityReleasedAt": { "type": "string", "maxLength": 64 },
+        "peerReviewFallbackApplied": { "type": "boolean" },
+        "peerReviewFallbackAppliedAt": { "type": "string", "maxLength": 64 },
+        "editedAt": { "type": "string", "maxLength": 64 },
+        "editCount": { "type": "number" },
+        "editHistory": { "type": "array" },
+        "lastSubmittedAt": { "type": "string", "maxLength": 64 },
+        "integrityFlag": { "type": "object" },
+        "evidenceFingerprintId": { "type": "string", "maxLength": 128 },
+        "isMasterChallenge": { "type": "boolean" },
+        "masterGroupId": { "type": "string", "maxLength": 128 },
+        "masterGroupName": { "type": "string", "maxLength": 120 }
       },
       "required": ["userId", "actionType", "description", "submittedAt", "status"]
     },
@@ -89,6 +106,12 @@
         "pointsReward": { "type": "number" },
         "eligibilityRequirements": { "type": "string", "maxLength": 1000 },
         "status": { "type": "string", "enum": ["ACTIVE", "UPCOMING", "COMPLETED", "INACTIVE"] },
+        "isMasterChallenge": { "type": "boolean" },
+        "challengeType": { "type": "string", "enum": ["STANDARD", "MASTER"] },
+        "startAtMs": { "type": "number" },
+        "endAtMs": { "type": "number" },
+        "masterGroupsCount": { "type": "number" },
+        "masterGroupsSummary": { "type": "array" },
         "createdAt": { "type": "string", "maxLength": 64 },
         "createdBy": { "type": "string", "maxLength": 128 }
       },
@@ -222,15 +245,87 @@
         "category": { "type": "string", "enum": ["CAMPAIGN", "DISCUSSION", "ACHIEVEMENT", "INITIATIVE"] },
         "createdAt": { "type": "string", "maxLength": 64 },
         "likesCount": { "type": "number" },
+        "commentCount": { "type": "number" },
         "imageUrl": { "type": "string", "maxLength": 5000000 },
         "videoUrl": { "type": "string", "maxLength": 5000000 },
         "mediaType": { "type": "string", "enum": ["image", "video"] },
         "cloudinaryPublicId": { "type": "string", "maxLength": 256 },
         "isPinned": { "type": "boolean" },
         "pinnedAt": { "type": "string", "maxLength": 64 },
-        "pinnedBy": { "type": "string", "maxLength": 120 }
+        "pinnedBy": { "type": "string", "maxLength": 120 },
+        "achievementKey": { "type": "string", "maxLength": 200 }
       },
       "required": ["userId", "title", "content", "category", "createdAt"]
+    },
+    "ConnectComment": {
+      "title": "ConnectComment",
+      "description": "Comment or nested reply on a community post inside communityPosts/{postId}/comments.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "postId": { "type": "string", "maxLength": 128 },
+        "parentCommentId": { "type": "string", "maxLength": 128 },
+        "authorId": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "maxLength": 100 },
+        "authorRole": { "type": "string", "enum": ["TOP_ADMIN", "ADMIN", "REGISTERED_USER"] },
+        "authorMembershipCategory": { "type": "string", "enum": ["High School Student", "College Student", "Community Individual"] },
+        "authorProfileImageUrl": { "type": "string", "maxLength": 5000000 },
+        "content": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["postId", "authorId", "authorName", "content", "createdAt"]
+    },
+    "MediaFingerprint": {
+      "title": "MediaFingerprint",
+      "description": "Server-indexed SHA-256 and perceptual dHash64/aHash64 signatures for submitted media duplicate detection.",
+      "type": "object",
+      "properties": {
+        "submissionId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "challengeId": { "type": "string", "maxLength": 128 },
+        "mediaType": { "type": "string", "enum": ["image", "video"] },
+        "sha256": { "type": "string", "maxLength": 128 },
+        "perceptualHashes": { "type": "array" },
+        "dHash64": { "type": "string", "maxLength": 32 },
+        "aHash64": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["submissionId", "userId", "mediaType", "createdAt"]
+    },
+    "MasterChallengeGroup": {
+      "title": "MasterChallengeGroup",
+      "description": "Top-Admin-managed participating group/institution and globally unique Secret Group ID scoped strictly to one Master Challenge.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "challengeId": { "type": "string", "maxLength": 128 },
+        "groupName": { "type": "string", "maxLength": 120 },
+        "secretCode": { "type": "string", "maxLength": 64 },
+        "normalizedCode": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE"] },
+        "registrationCount": { "type": "number" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "createdBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["challengeId", "groupName", "secretCode", "normalizedCode", "status", "createdAt"]
+    },
+    "MasterChallengeRegistration": {
+      "title": "MasterChallengeRegistration",
+      "description": "Immutable participant-to-group registration record keyed by challengeId_userId enforcing one locked group per user per Master Challenge.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 256 },
+        "challengeId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userEmail": { "type": "string", "maxLength": 120 },
+        "userName": { "type": "string", "maxLength": 100 },
+        "groupRecordId": { "type": "string", "maxLength": 128 },
+        "groupName": { "type": "string", "maxLength": 120 },
+        "registeredAt": { "type": "string", "maxLength": 64 },
+        "locked": { "type": "boolean" }
+      },
+      "required": ["challengeId", "userId", "groupRecordId", "groupName", "registeredAt", "locked"]
     }
   },
   "firestore": {
@@ -244,7 +339,15 @@
     },
     "/challenges/{challengeId}": {
       "schema": "Challenge",
-      "description": "7-day environmental campaign challenges with eligibility and peer review configuration."
+      "description": "7-day environmental campaign challenges and custom-scheduled group Master Challenges."
+    },
+    "/masterChallengeGroups/{groupId}": {
+      "schema": "MasterChallengeGroup",
+      "description": "Top-Admin-only secret Group ID registry scoped to individual Master Challenges."
+    },
+    "/masterChallengeRegistrations/{regId}": {
+      "schema": "MasterChallengeRegistration",
+      "description": "Locked user-to-group registrations keyed by challengeId_userId for Master Challenges and cross-group peer review enforcement."
     },
     "/peerReviews/{voteId}": {
       "schema": "PeerReviewVote",
@@ -276,7 +379,15 @@
     },
     "/communityPosts/{postId}": {
       "schema": "CommunityPost",
-      "description": "Community discourse, member tips, photo uploads, and peer reactions."
+      "description": "Community discourse, member tips, photo uploads, achievement shares, and peer reactions."
+    },
+    "/communityPosts/{postId}/comments/{commentId}": {
+      "schema": "ConnectComment",
+      "description": "Member comments and nested replies under community posts."
+    },
+    "/mediaFingerprints/{fingerprintId}": {
+      "schema": "MediaFingerprint",
+      "description": "Server-managed cryptographic and perceptual media hashes for duplicate submission checks."
     },
     "/auth_handoffs/{handoffId}": {
       "description": "Temporary Android APK / Chrome Google OAuth communication records."

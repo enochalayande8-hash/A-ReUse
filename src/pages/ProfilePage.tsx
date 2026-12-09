@@ -1,8 +1,10 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useAuth } from '../services/auth/AuthContext';
 import { useBackgroundTasks } from '../services/background/BackgroundTasksContext';
+import { api } from '../services/api';
 import { EmptyState } from '../components/EmptyState';
-import { getUserBadges, MovementBadge } from '../utils/badgeUtils';
+import { AchievementCardModal } from '../components/AchievementCardModal';
+import { BadgeEvaluationStats, getUserBadges, MovementBadge } from '../utils/badgeUtils';
 import { MembershipBadgeIcon } from '../components/MembershipBadgeIcon';
 import { UserAvatar } from '../components/UserAvatar';
 import {
@@ -25,6 +27,7 @@ import {
   Flame,
   Crown,
   Lock,
+  Share2,
 } from 'lucide-react';
 
 interface ProfilePageProps {
@@ -40,7 +43,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   onNavigateToAuth,
   onProfileUpdated,
 }) => {
-  const { user, isAuthenticated, isTopAdmin, isAdmin, logout, updateProfile } = useAuth();
+  const { user, isAuthenticated, isTopAdmin, isAdmin, logout, updateProfile, refreshUser } = useAuth();
   const { tasks: bgTasks, startProfilePhotoUpload } = useBackgroundTasks();
   const isUploadingPhoto = bgTasks.some(
     (t) =>
@@ -55,15 +58,41 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [badgeStats, setBadgeStats] = useState<BadgeEvaluationStats>({
+    streakCount: user?.streakCount || user?.verifiedActionsCount || 0,
+  });
+  const [achievementModalOpen, setAchievementModalOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (user && !isEditing) {
       setFullName(user.fullName || '');
       setBio(user.bio || '');
-      setProfileImageUrl(user.profileImageUrl || user.avatarUrl || '');
+      setProfileImageUrl(user.profileImageUrl || user?.avatarUrl || '');
     }
   }, [user?.fullName, user?.bio, user?.profileImageUrl, user?.avatarUrl, isEditing]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !user?.id) return;
+    let cancelled = false;
+    api
+      .syncBadges()
+      .then((res) => {
+        if (cancelled || !res?.success) return;
+        setBadgeStats({
+          peerReviewCount: res.peerReviewCount,
+          communityPostsCount: res.communityPostsCount,
+          streakCount: res.streakCount,
+        });
+        if ((res.newlyUnlocked?.length || 0) > 0) {
+          void refreshUser();
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated, user?.id, user?.verifiedActionsCount, user?.verifiedBagsAvoided]);
 
   if (!isAuthenticated || !user) {
     return (
@@ -149,7 +178,8 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   };
 
   const hasVerifiedActivity = (user.verifiedPoints || 0) > 0 || (user.verifiedActionsCount || 0) > 0;
-  const { earned, locked } = getUserBadges(user);
+  const activeStreak = Math.max(badgeStats.streakCount || 0, user.streakCount || 0, user.verifiedActionsCount || 0);
+  const { earned, locked } = getUserBadges(user, badgeStats);
 
   const renderBadgeIcon = (iconType: MovementBadge['iconType']) => {
     switch (iconType) {
@@ -281,6 +311,15 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 self-stretch sm:self-auto justify-end pt-2 sm:pt-0">
+            <button
+              type="button"
+              onClick={() => setAchievementModalOpen(true)}
+              className="px-3.5 py-2 rounded-xl border border-[#e8ce82] bg-[#f4df9e]/50 hover:bg-[#f4df9e]/80 text-xs font-bold text-[#40281d] flex items-center gap-1.5 transition-all cursor-pointer shadow-2xs"
+            >
+              <Share2 className="w-3.5 h-3.5 text-[#8b6508]" />
+              <span>Achievement Card</span>
+            </button>
+
             <button
               onClick={() => {
                 setIsEditing(!isEditing);
@@ -424,9 +463,17 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
       {/* Verified Environmental Impact Record */}
       <div className="space-y-3">
-        <h2 className="font-serif-heading text-lg font-bold text-[#40281d]">
-          Verified Environmental Record
-        </h2>
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <h2 className="font-serif-heading text-lg font-bold text-[#40281d]">
+            Verified Environmental Record
+          </h2>
+          {activeStreak >= 2 && (
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#f4df9e]/80 text-[#694c03] text-[11px] font-bold border border-[#e8ce82]">
+              <Flame className="w-3.5 h-3.5 text-[#8b6508]" />
+              <span>{activeStreak}-Action Streak</span>
+            </span>
+          )}
+        </div>
 
         {hasVerifiedActivity ? (
           <div className="grid grid-cols-2 gap-3">
@@ -527,7 +574,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {locked.map((badge) => {
-                const prog = badge.getProgress(user);
+                const prog = badge.getProgress(user, badgeStats);
                 return (
                   <div
                     key={badge.id}
@@ -552,6 +599,23 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
           </div>
         )}
       </div>
+
+      <AchievementCardModal
+        isOpen={achievementModalOpen}
+        onClose={() => setAchievementModalOpen(false)}
+        user={user}
+        headline={
+          earned.length > 0
+            ? `${earned[earned.length - 1].name} • ${user.verifiedPoints || 0} Points`
+            : `Making Progress on A-ReUse`
+        }
+        subtitle={`Logged ${user.verifiedActionsCount || 0} verified action(s) and avoided ${user.verifiedBagsAvoided || 0} plastic bags.`}
+        achievementKey={`profile_${user.verifiedPoints || 0}_${earned.length}`}
+        highlightBadge={earned.length > 0 ? earned[earned.length - 1].name : undefined}
+        earnedBadgesCount={earned.length}
+        streakCount={activeStreak}
+        onSharedToConnect={() => onProfileUpdated?.()}
+      />
     </div>
   );
 };

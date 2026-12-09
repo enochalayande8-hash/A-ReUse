@@ -191,3 +191,47 @@ export function isAndroidAppOrWebView(): boolean {
   );
 }
 
+export function writeSafeJson(key: string, value: unknown): void {
+  try {
+    const serialized = JSON.stringify(value);
+    memoryStore[key] = serialized;
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(key, serialized);
+    }
+  } catch {
+    // Fallback already stored in memoryStore
+  }
+}
+
+export function readSafeJson<T>(key: string): T | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(key);
+      if (raw) {
+        return JSON.parse(raw) as T;
+      }
+    }
+  } catch {
+    // Fallback to memoryStore below
+  }
+  const mem = memoryStore[key];
+  if (mem) {
+    try {
+      return JSON.parse(mem) as T;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function removeSafeKey(key: string): void {
+  delete memoryStore[key];
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // ignore
+  }
+}

@@ -1,24 +1,42 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Challenge, PeerReviewDecision, PeerReviewQueueItem, ProofSubmission } from '../types';
+import {
+  Challenge,
+  MasterChallengeRegistration,
+  PeerReviewDecision,
+  PeerReviewQueueItem,
+  ProofSubmission,
+} from '../types';
 import { useAuth } from '../services/auth/AuthContext';
 import { api } from '../services/api';
 import {
+  fetchMyMasterChallengeRegistrationsFromFirestore,
   fetchPeerReviewQueueFromFirestore,
+  fetchUserSubmissionsFromFirestore,
   submitPeerReviewInFirestore,
 } from '../services/firebase/firestoreService';
 import { EmptyState } from '../components/EmptyState';
 import { FormattedDescription } from '../components/FormattedDescription';
 import { ImageModal } from '../components/ImageModal';
 import { StartChallengeNoticeModal } from '../components/StartChallengeNoticeModal';
+import { AchievementCardModal } from '../components/AchievementCardModal';
 import { UserAvatar } from '../components/UserAvatar';
 import {
   INELIGIBLE_CHALLENGE_MESSAGE,
   isChallengeActive,
   isChallengeExpiringSoon,
   getChallengeRemainingLabel,
+  getChallengeStartMs,
+  getChallengeExpirationMs,
+  isMasterChallenge,
   isUserEligibleForChallenge,
   formatEligibleCategoriesLabel,
+  getChallengeButtonState,
 } from '../utils/challengeUtils';
+import { getDailyEnvironmentalFact } from '../utils/environmentalEducation';
+import {
+  computeReviewerAvailabilityWaitInfo,
+  ReviewerAvailabilityWaitInfo,
+} from '../utils/peerReviewUtils';
 import {
   Award,
   CheckCircle,
@@ -34,10 +52,15 @@ import {
   Film,
   CheckCircle2,
   Lock,
+  Leaf,
+  Share2,
+  KeyRound,
+  ShieldCheck,
 } from 'lucide-react';
 
 interface ChallengePageProps {
   challenges?: Challenge[];
+  userSubmissions?: ProofSubmission[];
   isActive?: boolean;
   onNavigateToProof: () => void;
   onSelectChallengeForProof?: (challengeId: string) => void;
@@ -49,6 +72,7 @@ interface ChallengePageProps {
 
 export const ChallengePage: React.FC<ChallengePageProps> = ({
   challenges = [],
+  userSubmissions = [],
   isActive = true,
   onNavigateToProof,
   onSelectChallengeForProof,
@@ -74,14 +98,58 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
   const [obligations, setObligations] = useState<
     Record<string, { completed: number; required: number; challengeTitle: string }>
   >({});
+  const [availabilityWaits, setAvailabilityWaits] = useState<
+    Record<string, ReviewerAvailabilityWaitInfo>
+  >({});
   const [isLoadingQueue, setIsLoadingQueue] = useState(false);
   const [submittingVoteId, setSubmittingVoteId] = useState<string | null>(null);
   const [peerComments, setPeerComments] = useState<Record<string, string>>({});
   const [peerFeedback, setPeerFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [previewSubmission, setPreviewSubmission] = useState<ProofSubmission | null>(null);
+  const [achievementModalChallenge, setAchievementModalChallenge] = useState<Challenge | null>(null);
+
+  // Master Challenge group registration state
+  const [masterRegs, setMasterRegs] = useState<MasterChallengeRegistration[]>([]);
+  const [groupCodeInput, setGroupCodeInput] = useState('');
+  const [isJoiningGroup, setIsJoiningGroup] = useState(false);
+  const [groupJoinError, setGroupJoinError] = useState<string | null>(null);
+  const [groupJoinSuccess, setGroupJoinSuccess] = useState<string | null>(null);
+  const groupCodeInputRef = useRef<HTMLInputElement | null>(null);
 
   const selectedChallenge =
     activeChallenges.find((c) => c.id === selectedChallengeId) || activeChallenges[0] || null;
+  const isSelectedMaster = isMasterChallenge(selectedChallenge);
+  const selectedMasterReg =
+    isSelectedMaster && selectedChallenge
+      ? masterRegs.find((r) => r.challengeId === selectedChallenge.id) || null
+      : null;
+  const selectedChallengeCta = getChallengeButtonState(
+    selectedChallenge,
+    user,
+    userSubmissions,
+    obligations
+  );
+  const hasApprovedForSelectedChallenge = Boolean(
+    selectedChallenge &&
+      userSubmissions.some(
+        (s) => s.challengeId === selectedChallenge.id && s.status === 'APPROVED'
+      )
+  );
+  const dailyFact = getDailyEnvironmentalFact(2);
+
+  const loadMasterRegistrations = useCallback(async () => {
+    if (!isAuthenticated || !user?.id) {
+      setMasterRegs([]);
+      return;
+    }
+    try {
+      const res = await api.getMyMasterChallengeRegistrations();
+      setMasterRegs(res?.registrations || []);
+    } catch {
+      const fsRegs = await fetchMyMasterChallengeRegistrationsFromFirestore(user.id).catch(() => []);
+      setMasterRegs(fsRegs);
+    }
+  }, [isAuthenticated, user?.id]);
 
   const loadPeerReviewQueue = useCallback(async () => {
     if (!isAuthenticated || !user?.id) {
@@ -92,9 +160,10 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
 
     setIsLoadingQueue(true);
     try {
-      const [apiRes, fsRes] = await Promise.all([
+      const [apiRes, fsRes, mySubs] = await Promise.all([
         api.getPeerReviewQueue().catch(() => null),
         fetchPeerReviewQueueFromFirestore(user.id, undefined, user.email).catch(() => null),
+        fetchUserSubmissionsFromFirestore(user.id).catch(() => [] as ProofSubmission[]),
       ]);
 
       const challengeById = new Map<string, Challenge>();
@@ -152,6 +221,9 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
       }
 
       const sortedMerged = Array.from(mergedBySubId.values()).sort((a, b) => {
+        const under5A = a.completedReviews < 5 ? 0 : 1;
+        const under5B = b.completedReviews < 5 ? 0 : 1;
+        if (under5A !== under5B) return under5A - under5B;
         if (a.completedReviews !== b.completedReviews) {
           return a.completedReviews - b.completedReviews;
         }
@@ -161,20 +233,53 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
         );
       });
 
+      const waitMap: Record<string, ReviewerAvailabilityWaitInfo> = {};
+      for (const [cId, ob] of Object.entries(mergedObligations)) {
+        const availableForChallenge = sortedMerged.filter(
+          (item) => item.submission.challengeId === cId
+        ).length;
+        const heldForChallenge = mySubs.filter((s) => s.challengeId === cId);
+        waitMap[cId] = computeReviewerAvailabilityWaitInfo(
+          cId,
+          ob.challengeTitle,
+          ob.completed,
+          availableForChallenge,
+          heldForChallenge
+        );
+      }
+
+      // Trigger background 6-hour wait start / release / fallback evaluation if user has challenge obligations
+      if (Object.keys(mergedObligations).length > 0 || mySubs.some((s) => s.peerReviewEnabled)) {
+        api
+          .checkPeerReviewFallback()
+          .then((fbRes) => {
+            if (
+              (fbRes?.releasedSubmissionIds?.length || 0) > 0 ||
+              (fbRes?.fallbackFinalizedIds?.length || 0) > 0
+            ) {
+              void refreshUser();
+              onChallengeDataUpdated?.();
+            }
+          })
+          .catch(() => {});
+      }
+
       setQueueItems(sortedMerged);
       setObligations(mergedObligations);
+      setAvailabilityWaits(waitMap);
     } catch (err) {
       console.warn('[ChallengePage] Unable to load peer review queue:', err);
     } finally {
       setIsLoadingQueue(false);
     }
-  }, [isAuthenticated, user?.id, user?.email, safeChallenges]);
+  }, [isAuthenticated, user?.id, user?.email, safeChallenges, refreshUser, onChallengeDataUpdated]);
 
   useEffect(() => {
     if (isActive) {
       loadPeerReviewQueue();
+      loadMasterRegistrations();
     }
-  }, [isActive, loadPeerReviewQueue]);
+  }, [isActive, loadPeerReviewQueue, loadMasterRegistrations]);
 
   const scrollToPeerReview = useCallback(() => {
     peerReviewSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -194,13 +299,78 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
   const handleSelectChallenge = (id: string) => {
     setSelectedChallengeId(id);
     setEligibilityError(null);
+    setGroupJoinError(null);
+    setGroupJoinSuccess(null);
+    setGroupCodeInput('');
+  };
+
+  const handleJoinMasterChallenge = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!selectedChallenge || !isMasterChallenge(selectedChallenge)) return;
+    setEligibilityError(null);
+    setGroupJoinError(null);
+    setGroupJoinSuccess(null);
+
+    if (!isAuthenticated || !user) {
+      setGroupJoinError('Please sign in to register with a Secret Group ID.');
+      return;
+    }
+    if (!isUserEligibleForChallenge(user, selectedChallenge)) {
+      setEligibilityError(INELIGIBLE_CHALLENGE_MESSAGE);
+      return;
+    }
+    const trimmedCode = groupCodeInput.trim();
+    if (!trimmedCode) {
+      setGroupJoinError('Please enter your group or institution Secret Group ID.');
+      return;
+    }
+
+    setIsJoiningGroup(true);
+    try {
+      const res = await api.registerForMasterChallenge(selectedChallenge.id, trimmedCode);
+      if (res?.registration) {
+        setMasterRegs((prev) => [
+          ...prev.filter((r) => r.challengeId !== res.registration.challengeId),
+          res.registration,
+        ]);
+        setGroupCodeInput('');
+        setGroupJoinSuccess(
+          `Registered to "${res.registration.groupName}". Your group membership is locked for this Master Challenge.`
+        );
+        await loadPeerReviewQueue();
+        onChallengeDataUpdated?.();
+      }
+    } catch (err: any) {
+      setGroupJoinError(err?.message || 'Unable to verify Secret Group ID.');
+    } finally {
+      setIsJoiningGroup(false);
+    }
   };
 
   const handleStartChallenge = (challenge: Challenge) => {
     setEligibilityError(null);
+    setGroupJoinError(null);
+    if (selectedChallengeCta.action === 'VIEW_STATUS') {
+      onNavigateToProof();
+      return;
+    }
+    if (selectedChallengeCta.action === 'COMPLETE_REVIEWS') {
+      scrollToPeerReview();
+      return;
+    }
     if (isAuthenticated && user && !isUserEligibleForChallenge(user, challenge)) {
       setEligibilityError(INELIGIBLE_CHALLENGE_MESSAGE);
       return;
+    }
+    if (isMasterChallenge(challenge) && isAuthenticated && user) {
+      const existingReg = masterRegs.find((r) => r.challengeId === challenge.id);
+      if (!existingReg) {
+        setGroupJoinError(
+          'Enter and verify your Secret Group ID above before joining or submitting to this Master Challenge.'
+        );
+        groupCodeInputRef.current?.focus();
+        return;
+      }
     }
     if (challenge.peerReviewEnabled === true) {
       setPendingNoticeChallenge(challenge);
@@ -266,6 +436,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
         });
         await loadPeerReviewQueue();
         await refreshUser();
+        void api.syncBadges().catch(() => {});
         onChallengeDataUpdated?.();
       }
     } catch (err: any) {
@@ -295,7 +466,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
               Movement Challenges
             </h1>
             <p className="text-xs sm:text-sm text-[#78675e] mt-1 max-w-xl leading-relaxed">
-              Structured 7-day collective initiatives focused on replacing single-use plastic bags. Complete the actions, submit photo evidence, and earn verified points.
+              Structured 7-day collective initiatives and group-based Master Challenges focused on replacing single-use plastic bags. Complete actions, submit evidence, and earn verified points.
             </p>
           </div>
 
@@ -331,7 +502,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
         <EmptyState
           icon={Award}
           title="No Active Challenges Right Now"
-          description="There are currently no active 7-day movement challenges running. New campaigns are launched regularly by authorized administrators."
+          description="There are currently no active movement challenges running. New campaigns are launched regularly by authorized administrators."
           actionLabel="Submit Personal Reusable Bag Proof"
           onAction={onNavigateToProof}
           secondaryLabel={isTopAdmin ? 'Create Challenge in Admin Panel' : undefined}
@@ -342,12 +513,14 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
           {/* Challenge Selector List */}
           <div className="space-y-2">
             <h3 className="text-xs font-bold text-[#40281d] uppercase tracking-wider">
-              Active 7-Day Campaigns ({activeChallenges.length})
+              Active Campaigns ({activeChallenges.length})
             </h3>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {activeChallenges.map((c) => {
                 const isSelected = selectedChallenge?.id === c.id;
                 const expiringSoon = isChallengeExpiringSoon(c);
+                const isMaster = isMasterChallenge(c);
+                const cardReg = isMaster ? masterRegs.find((r) => r.challengeId === c.id) : null;
                 return (
                   <div
                     key={c.id || Math.random().toString()}
@@ -360,6 +533,17 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                   >
                     <div className="flex items-center justify-between gap-2 mb-1.5">
                       <div className="flex items-center gap-1.5 flex-wrap">
+                        {isMaster && (
+                          <span
+                            className={`text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-full ${
+                              isSelected
+                                ? 'bg-[#e2a72e] text-[#40281d]'
+                                : 'bg-[#40281d] text-[#e2a72e]'
+                            }`}
+                          >
+                            Master Challenge
+                          </span>
+                        )}
                         <span
                           className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full ${
                             isSelected
@@ -380,6 +564,18 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                             }`}
                           >
                             Peer Review
+                          </span>
+                        )}
+                        {cardReg && (
+                          <span
+                            className={`text-[10px] font-bold px-2 py-0.5 rounded-full inline-flex items-center gap-1 ${
+                              isSelected
+                                ? 'bg-[#46705b] text-white'
+                                : 'bg-[#dce8d8] text-[#365646] border border-[#c4d9bf]'
+                            }`}
+                          >
+                            <Lock className="w-2.5 h-2.5" />
+                            <span>{cardReg.groupName}</span>
                           </span>
                         )}
                       </div>
@@ -404,8 +600,22 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                   <div className="flex flex-wrap items-center gap-1.5">
+                    {isSelectedMaster && (
+                      <span className="px-2.5 py-0.5 rounded-full text-xs font-extrabold uppercase tracking-wider bg-[#40281d] text-[#e2a72e]">
+                        Master Challenge
+                      </span>
+                    )}
                     <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-[#f4df9e]/70 text-[#5c463b] border border-[#e8ce82]">
-                      {getChallengeRemainingLabel(selectedChallenge)} (7-Day Window)
+                      {isSelectedMaster
+                        ? `${getChallengeRemainingLabel(selectedChallenge)} • Closes ${new Date(
+                            getChallengeExpirationMs(selectedChallenge)
+                          ).toLocaleString([], {
+                            month: 'short',
+                            day: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}`
+                        : `${getChallengeRemainingLabel(selectedChallenge)} (7-Day Window)`}
                     </span>
                     {selectedChallenge.peerReviewEnabled === true && (
                       <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-[#dce8d8] text-[#365646] border border-[#c4d9bf]">
@@ -488,6 +698,115 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                 </div>
               </div>
 
+              {/* Master Challenge Schedule & Secret Group ID Registration */}
+              {isSelectedMaster && (
+                <div className="space-y-3 pt-2 border-t border-[#eadfce]">
+                  <div className="text-[11px] text-[#5c463b] flex flex-wrap items-center gap-x-4 gap-y-1">
+                    <span>
+                      <strong className="text-[#40281d]">Schedule:</strong>{' '}
+                      {new Date(getChallengeStartMs(selectedChallenge)).toLocaleString([], {
+                        month: 'short',
+                        day: 'numeric',
+                        year: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}{' '}
+                      →{' '}
+                      {new Date(getChallengeExpirationMs(selectedChallenge)).toLocaleString([], {
+                        month: 'short',
+                        day: 'numeric',
+                        year: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </span>
+                    {typeof selectedChallenge.masterGroupsCount === 'number' &&
+                      selectedChallenge.masterGroupsCount > 0 && (
+                        <span>
+                          <strong className="text-[#40281d]">Participating Groups:</strong>{' '}
+                          {selectedChallenge.masterGroupsCount}
+                        </span>
+                      )}
+                  </div>
+
+                  {selectedMasterReg ? (
+                    <div className="p-3.5 rounded-2xl bg-[#dce8d8]/50 border border-[#c4d9bf] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="flex items-center gap-2.5">
+                        <ShieldCheck className="w-4 h-4 text-[#365646] shrink-0" />
+                        <div className="text-xs text-[#365646]">
+                          <div className="font-bold">
+                            Registered Group: {selectedMasterReg.groupName}
+                          </div>
+                          <div className="text-[11px] text-[#46705b]">
+                            Locked for this Master Challenge — cannot be switched. Cross-group peer reviews apply automatically.
+                          </div>
+                        </div>
+                      </div>
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#46705b] text-white text-[10px] font-bold uppercase tracking-wider self-start sm:self-center">
+                        <Lock className="w-3 h-3" />
+                        <span>Locked</span>
+                      </span>
+                    </div>
+                  ) : !isAuthenticated || !user ? (
+                    <div className="p-3.5 rounded-2xl bg-[#fbf7ed] border border-[#e8ce82] text-xs text-[#5c463b] flex items-center gap-2.5">
+                      <KeyRound className="w-4 h-4 text-[#8b6508] shrink-0" />
+                      <span>
+                        Sign in first, then enter your school, institution, or group{' '}
+                        <strong className="text-[#40281d]">Secret Group ID</strong> to register and participate.
+                      </span>
+                    </div>
+                  ) : (
+                    <form
+                      onSubmit={handleJoinMasterChallenge}
+                      className="p-4 rounded-2xl bg-[#fbf7ed] border border-[#e8ce82] space-y-2.5"
+                    >
+                      <div className="flex items-start gap-2">
+                        <KeyRound className="w-4 h-4 text-[#8b6508] shrink-0 mt-0.5" />
+                        <div>
+                          <div className="text-xs font-bold text-[#40281d]">
+                            Secret Group ID Required to Join
+                          </div>
+                          <p className="text-[11px] text-[#5c463b] mt-0.5 leading-relaxed">
+                            Enter the Secret Group ID assigned to your school, organization, or group for this Master Challenge. Once verified, your group cannot be changed.
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          ref={groupCodeInputRef}
+                          type="text"
+                          value={groupCodeInput}
+                          onChange={(e) => setGroupCodeInput(e.target.value.toUpperCase())}
+                          placeholder="Enter Secret Group ID (e.g. GRP-UNI-4921)"
+                          disabled={isJoiningGroup}
+                          className="flex-1 px-3 py-2 rounded-xl bg-white border border-[#eadfce] text-xs font-mono font-bold uppercase tracking-wider text-[#40281d] placeholder-[#a69888] focus:border-[#e2a72e] focus:outline-hidden"
+                        />
+                        <button
+                          type="submit"
+                          disabled={isJoiningGroup || !groupCodeInput.trim()}
+                          className="px-4 py-2 rounded-xl bg-[#40281d] text-[#fffdf8] text-xs font-bold hover:bg-[#523325] disabled:opacity-50 transition-all cursor-pointer shrink-0"
+                        >
+                          {isJoiningGroup ? 'Verifying...' : 'Join with Group ID'}
+                        </button>
+                      </div>
+                      {groupJoinError && (
+                        <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-[11px] font-semibold flex items-center gap-1.5">
+                          <AlertCircle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                          <span>{groupJoinError}</span>
+                        </div>
+                      )}
+                    </form>
+                  )}
+
+                  {groupJoinSuccess && (
+                    <div className="p-2.5 rounded-xl bg-[#dce8d8] border border-[#c4d9bf] text-[#365646] text-[11px] font-semibold flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#46705b] shrink-0" />
+                      <span>{groupJoinSuccess}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {eligibilityError && (
                 <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-semibold flex items-center gap-2">
                   <AlertCircle className="w-4 h-4 flex-shrink-0 text-red-600" />
@@ -498,18 +817,59 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
               {/* Action Call to action */}
               <div className="pt-4 border-t border-[#eadfce] flex flex-col sm:flex-row items-center justify-between gap-3">
                 <div className="text-xs text-[#78675e]">
-                  Submissions require photo or video evidence showing your reusable bag in use.
+                  {isSelectedMaster && isAuthenticated && !selectedMasterReg && selectedChallengeCta.action === 'START' ? (
+                    <span className="font-semibold text-[#8b6508]">
+                      Enter and verify your Secret Group ID above to unlock this Master Challenge.
+                    </span>
+                  ) : selectedChallengeCta.helperText ? (
+                    <span className="font-semibold text-[#8b6508]">
+                      {selectedChallengeCta.helperText}
+                    </span>
+                  ) : (
+                    <span>
+                      Submissions require photo or video evidence showing your reusable bag in use.
+                    </span>
+                  )}
                 </div>
-                <button
-                  onClick={() => handleStartChallenge(selectedChallenge)}
-                  className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-[#40281d] text-[#fffdf8] text-xs font-bold hover:bg-[#523325] transition-all flex items-center justify-center gap-2 shadow-xs cursor-pointer active:scale-98"
-                >
-                  <span>Start Challenge</span>
-                  <ArrowRight className="w-3.5 h-3.5 text-[#e2a72e]" />
-                </button>
+                <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
+                  {hasApprovedForSelectedChallenge && user && (
+                    <button
+                      type="button"
+                      onClick={() => setAchievementModalChallenge(selectedChallenge)}
+                      className="px-3.5 py-2.5 rounded-xl border border-[#e8ce82] bg-[#f4df9e]/50 hover:bg-[#f4df9e]/80 text-xs font-bold text-[#40281d] flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Share2 className="w-3.5 h-3.5 text-[#8b6508]" />
+                      <span>Achievement Card</span>
+                    </button>
+                  )}
+                  <button
+                    disabled={selectedChallengeCta.disabled}
+                    onClick={() => handleStartChallenge(selectedChallenge)}
+                    className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-[#40281d] text-[#fffdf8] text-xs font-bold hover:bg-[#523325] disabled:opacity-50 transition-all flex items-center justify-center gap-2 shadow-xs cursor-pointer active:scale-98"
+                  >
+                    <span>
+                      {isSelectedMaster &&
+                      isAuthenticated &&
+                      !selectedMasterReg &&
+                      selectedChallengeCta.action === 'START'
+                        ? 'Enter Group ID Above'
+                        : selectedChallengeCta.label}
+                    </span>
+                    <ArrowRight className="w-3.5 h-3.5 text-[#e2a72e]" />
+                  </button>
+                </div>
               </div>
             </div>
           )}
+
+          {/* Cited Environmental Insight */}
+          <div className="p-3.5 rounded-2xl bg-[#fbf7ed] border border-[#eadfce] flex items-start gap-2.5 text-xs text-[#5c463b]">
+            <Leaf className="w-4 h-4 text-[#46705b] shrink-0 mt-0.5" />
+            <div>
+              <strong className="text-[#40281d]">Stay Aware ({dailyFact.source}):</strong>{' '}
+              <span>{dailyFact.fact}</span>
+            </div>
+          </div>
         </div>
       )}
 
@@ -530,7 +890,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                 Community Peer Review Queue
               </h2>
               <p className="text-xs text-[#78675e]">
-                Review fellow participants&apos; submissions fairly. Decisions are final once submitted and cannot be edited.
+                Review fellow participants&apos; submissions fairly. Decisions are final once submitted and cannot be edited. In Master Challenges, submissions from your own group are excluded.
               </p>
             </div>
           </div>
@@ -559,11 +919,12 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                 const completed = Math.min(ob.completed, ob.required);
                 const pct = Math.min(100, Math.round((completed / ob.required) * 100));
                 const fulfilled = ob.completed >= ob.required;
+                const waitInfo = availabilityWaits[cId];
                 return (
                   <div
                     key={cId}
                     className={`p-3.5 rounded-2xl border ${
-                      fulfilled
+                      fulfilled || waitInfo?.alreadyReleased
                         ? 'bg-[#dce8d8]/60 border-[#c4d9bf]'
                         : 'bg-[#fbf7ed] border-[#e8ce82]'
                     }`}
@@ -574,18 +935,19 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                       </span>
                       <span
                         className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full shrink-0 ${
-                          fulfilled
+                          fulfilled || waitInfo?.alreadyReleased
                             ? 'bg-[#46705b] text-white'
                             : 'bg-[#f4df9e] text-[#694c03]'
                         }`}
                       >
                         {ob.completed} / {ob.required} Reviews
+                        {ob.completed > ob.required ? ' (+Extra!)' : ''}
                       </span>
                     </div>
                     <div className="w-full h-2 rounded-full bg-white border border-[#eadfce] overflow-hidden">
                       <div
                         className={`h-full transition-all ${
-                          fulfilled ? 'bg-[#46705b]' : 'bg-[#e2a72e]'
+                          fulfilled || waitInfo?.alreadyReleased ? 'bg-[#46705b]' : 'bg-[#e2a72e]'
                         }`}
                         style={{ width: `${pct}%` }}
                       />
@@ -594,7 +956,12 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                       {fulfilled ? (
                         <>
                           <CheckCircle2 className="w-3.5 h-3.5 text-[#46705b]" />
-                          <span>Requirement met! Your earned challenge points unlock automatically once 4+ peer reviews are in.</span>
+                          <span>Requirement met! Earned challenge points unlock automatically, and extra peer reviews earn Community Reviewer badges.</span>
+                        </>
+                      ) : waitInfo?.alreadyReleased ? (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5 text-[#46705b]" />
+                          <span>6-hour availability wait elapsed with no remaining submissions — held points have been released!</span>
                         </>
                       ) : (
                         <>
@@ -605,6 +972,17 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                         </>
                       )}
                     </p>
+                    {!fulfilled && !waitInfo?.alreadyReleased && waitInfo?.isConstrained && (
+                      <div className="mt-2 p-2 rounded-xl bg-white/80 border border-[#e8ce82] text-[10px] text-[#694c03] flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5 text-[#8b6508] shrink-0" />
+                        <span>
+                          Only {waitInfo.availableSubmissionsCount} peer submission(s) currently available.{' '}
+                          {waitInfo.waitStartedAt
+                            ? `If none become available within ${waitInfo.waitRemainingLabel} (6-hour wait), held points release automatically.`
+                            : '6-hour availability grace timer starts automatically if queue remains empty.'}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -651,17 +1029,25 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                   >
                     <div className="space-y-2">
                       <div className="flex items-center justify-between gap-2">
-                        <span
-                          className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border truncate ${
-                            isPersonal
-                              ? 'bg-[#dce8d8]/80 text-[#365646] border-[#c4d9bf]'
-                              : 'bg-[#f4df9e]/70 text-[#694c03] border-[#e8ce82]'
-                          }`}
-                        >
-                          {isPersonal ? 'Personal Activity (1 Peer Review)' : challengeTitle}
-                        </span>
+                        <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                          <span
+                            className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border truncate ${
+                              isPersonal
+                                ? 'bg-[#dce8d8]/80 text-[#365646] border-[#c4d9bf]'
+                                : 'bg-[#f4df9e]/70 text-[#694c03] border-[#e8ce82]'
+                            }`}
+                          >
+                            {isPersonal ? 'Personal Activity (1 Peer Review)' : challengeTitle}
+                          </span>
+                          {sub.isMasterChallenge && sub.masterGroupName && (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#40281d] text-[#e2a72e] truncate">
+                              Group: {sub.masterGroupName}
+                            </span>
+                          )}
+                        </div>
                         <span className="text-[10px] font-bold text-[#78675e] shrink-0">
                           {completedReviews} / {maxReviews} review{maxReviews === 1 ? '' : 's'}
+                          {!isPersonal && completedReviews >= maxReviews ? ' • Extra Review' : ''}
                         </span>
                       </div>
 
@@ -685,6 +1071,16 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                       <p className="text-xs text-[#5c463b] leading-relaxed">
                         {sub.description}
                       </p>
+
+                      {sub.integrityFlag?.matchFound && (
+                        <div className="p-2 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 flex items-start gap-1.5">
+                          <AlertCircle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
+                          <span>
+                            {sub.integrityFlag.message ||
+                              `Similarity notice (${sub.integrityFlag.similarityPercent || 95}% match with an earlier submission). Inspect evidence carefully.`}
+                          </span>
+                        </div>
+                      )}
 
                       {(sub.proofImageUrl || sub.evidenceUrl || sub.videoUrl) && (
                         <button
@@ -762,6 +1158,24 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
         onConfirm={handleConfirmChallengeNotice}
         onCancel={() => setPendingNoticeChallenge(null)}
       />
+
+      {achievementModalChallenge && user && (
+        <AchievementCardModal
+          isOpen={!!achievementModalChallenge}
+          onClose={() => setAchievementModalChallenge(null)}
+          user={user}
+          headline={`Challenge Verified: ${achievementModalChallenge.title}`}
+          subtitle={`Participated in A-ReUse's ${
+            isMasterChallenge(achievementModalChallenge)
+              ? 'Master Challenge'
+              : '7-day movement challenge'
+          } (+${achievementModalChallenge.pointsReward} pts reward pool).`}
+          achievementKey={`challenge_${achievementModalChallenge.id}`}
+          challengeTitle={achievementModalChallenge.title}
+          streakCount={user.streakCount || user.verifiedActionsCount}
+          onSharedToConnect={() => onChallengeDataUpdated?.()}
+        />
+      )}
     </div>
   );
 };

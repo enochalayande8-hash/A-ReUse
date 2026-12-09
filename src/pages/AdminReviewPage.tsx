@@ -22,6 +22,7 @@ import {
   getChallengeRemainingLabel,
   formatEligibleCategoriesLabel,
 } from '../utils/challengeUtils';
+import { classifySubmissionMonitoringState } from '../utils/peerReviewUtils';
 import {
   ShieldCheck,
   CheckCircle,
@@ -60,7 +61,18 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
   const [peerPendingSubmissionsCount, setPeerPendingSubmissionsCount] = useState<number>(0);
   const [peerHeldObligationCount, setPeerHeldObligationCount] = useState<number>(0);
   const [challengesList, setChallengesList] = useState<Challenge[]>(propChallenges);
-  const [filter, setFilter] = useState<'ALL' | 'PENDING' | 'PEER_REVIEW' | 'APPROVED' | 'REJECTED'>('PENDING');
+  const [filter, setFilter] = useState<
+    | 'ALL'
+    | 'PENDING'
+    | 'PEER_REVIEW'
+    | 'UNREVIEWED'
+    | 'PARTIAL'
+    | 'FULLY_REVIEWED'
+    | 'ESCALATION'
+    | 'INTEGRITY'
+    | 'APPROVED'
+    | 'REJECTED'
+  >('PENDING');
   const [isLoading, setIsLoading] = useState(true);
   const [defaultPersonalPoints, setDefaultPersonalPoints] = useState<number>(10);
 
@@ -100,7 +112,8 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
 
   const fetchSubmissions = async () => {
     setIsLoading(true);
-    const filterArg = filter === 'ALL' || filter === 'PEER_REVIEW' ? undefined : filter;
+    const isStatusFilter = filter === 'PENDING' || filter === 'APPROVED' || filter === 'REJECTED';
+    const filterArg = isStatusFilter ? filter : undefined;
     try {
       const mergedMap = new Map<string, ProofSubmission>();
 
@@ -169,12 +182,18 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
       setPeerPendingSubmissionsCount(peerAwaiting.length);
       setPeerHeldObligationCount(peerHeld.length);
 
-      const finalFiltered =
-        filter === 'PEER_REVIEW'
-          ? combined.filter((s) => isActivePeerChallengeSub(s))
-          : filterArg
-          ? combined.filter((s) => s.status === filterArg)
-          : combined;
+      const finalFiltered = combined.filter((s) => {
+        if (filter === 'ALL') return true;
+        if (filter === 'PEER_REVIEW') return isActivePeerChallengeSub(s);
+        if (filterArg) return s.status === filterArg;
+        const mon = classifySubmissionMonitoringState(s);
+        if (filter === 'UNREVIEWED') return mon.bucket === 'UNREVIEWED';
+        if (filter === 'PARTIAL') return mon.bucket === 'PARTIALLY_REVIEWED';
+        if (filter === 'FULLY_REVIEWED') return mon.bucket === 'FULLY_REVIEWED';
+        if (filter === 'ESCALATION') return mon.escalation !== 'NONE';
+        if (filter === 'INTEGRITY') return mon.hasIntegrityFlag;
+        return true;
+      });
 
       setSubmissions(finalFiltered);
     } catch (err) {
@@ -285,8 +304,14 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
       return;
     }
 
-    if (reviewStatus === 'REJECTED' && !reviewNote.trim()) {
-      setFeedback({ type: 'error', text: 'Please provide a review note explaining the rejection reason.' });
+    const requiresOverrideReason = isOverrideMode || isChallengePeerReviewActive(selectedSubmission);
+    if ((reviewStatus === 'REJECTED' || requiresOverrideReason) && !reviewNote.trim()) {
+      setFeedback({
+        type: 'error',
+        text: requiresOverrideReason
+          ? 'Please enter an explanation note for overriding a peer-reviewed submission.'
+          : 'Please provide a review note explaining the rejection reason.',
+      });
       return;
     }
 
@@ -643,31 +668,58 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
 
       {adminTab === 'reviews' ? (
         <div className="space-y-5">
-          {/* Status Filter Controls */}
-          <div className="flex items-center justify-between flex-wrap gap-2">
-            <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-white border border-[#2C1810]/15">
-              {(['PENDING', 'PEER_REVIEW', 'APPROVED', 'REJECTED', 'ALL'] as const).map((status) => (
+          {/* Status & Monitoring Filter Controls */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-white border border-[#2C1810]/15">
+                {(['PENDING', 'PEER_REVIEW', 'APPROVED', 'REJECTED', 'ALL'] as const).map((status) => (
+                  <button
+                    key={status}
+                    onClick={() => setFilter(status)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                      filter === status
+                        ? 'bg-[#2C1810] text-[#FDFBF7]'
+                        : 'text-[#795548] hover:text-[#2C1810]'
+                    }`}
+                  >
+                    {status === 'PEER_REVIEW' ? 'PEER REVIEW' : status}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={fetchSubmissions}
+                className="px-3 py-1.5 rounded-xl bg-white border border-[#2C1810]/15 text-xs font-bold text-[#2C1810] flex items-center gap-1.5 cursor-pointer hover:bg-[#FDFBF7]"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+                <span>Refresh Queue</span>
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'UNREVIEWED', label: 'Unreviewed' },
+                  { id: 'PARTIAL', label: 'Partially Reviewed' },
+                  { id: 'FULLY_REVIEWED', label: 'Fully Reviewed' },
+                  { id: 'ESCALATION', label: '6h+ / 12h Escalations' },
+                  { id: 'INTEGRITY', label: 'Integrity Alerts' },
+                ] as const
+              ).map((m) => (
                 <button
-                  key={status}
-                  onClick={() => setFilter(status)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                    filter === status
-                      ? 'bg-[#2C1810] text-[#FDFBF7]'
-                      : 'text-[#795548] hover:text-[#2C1810]'
+                  key={m.id}
+                  type="button"
+                  onClick={() => setFilter(m.id)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                    filter === m.id
+                      ? 'bg-[#40281d] text-[#e2a72e] border-[#40281d]'
+                      : 'bg-white text-[#5D4037] border-[#2C1810]/15 hover:border-[#D4AF37]'
                   }`}
                 >
-                  {status === 'PEER_REVIEW' ? 'PEER REVIEW' : status}
+                  {m.label}
                 </button>
               ))}
             </div>
-            <button
-              type="button"
-              onClick={fetchSubmissions}
-              className="px-3 py-1.5 rounded-xl bg-white border border-[#2C1810]/15 text-xs font-bold text-[#2C1810] flex items-center gap-1.5 cursor-pointer hover:bg-[#FDFBF7]"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-              <span>Refresh Queue</span>
-            </button>
           </div>
 
           {/* Review / Override Drawer */}
@@ -714,7 +766,17 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
                     </p>
                   </div>
 
-                  {/* Peer Review Breakdown & Override History Inspector (Feature 10) */}
+                  {/* Peer Review Breakdown, Integrity Notice & Edit History Inspector */}
+                  {selectedSubmission.integrityFlag?.matchFound && (
+                    <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+                      <strong className="flex items-center gap-1.5">
+                        <AlertCircle className="w-3.5 h-3.5 text-amber-700" />
+                        <span>Evidence Integrity Alert ({selectedSubmission.integrityFlag.similarityPercent || 95}% match)</span>
+                      </strong>
+                      <p className="text-[11px]">{selectedSubmission.integrityFlag.message}</p>
+                    </div>
+                  )}
+
                   {selectedSubmission.peerReviewEnabled && (
                     <div className="p-3.5 rounded-xl bg-white border border-[#2C1810]/15 space-y-2">
                       <div className="flex items-center justify-between">
@@ -723,7 +785,7 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
                           <span>Peer Review Record</span>
                         </span>
                         <span className="text-[11px] font-bold text-[#795548]">
-                          {selectedSubmission.peerReviewCompletedCount || 0}/5 completed
+                          {selectedSubmission.peerReviewCompletedCount || 0} vote(s)
                         </span>
                       </div>
                       <div className="grid grid-cols-3 gap-2 text-center text-[11px]">
@@ -759,6 +821,21 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
                           ))}
                         </div>
                       )}
+                    </div>
+                  )}
+
+                  {selectedSubmission.editHistory && selectedSubmission.editHistory.length > 0 && (
+                    <div className="p-3 rounded-xl bg-white border border-[#2C1810]/15 space-y-1.5">
+                      <span className="text-[11px] font-bold uppercase text-[#5D4037] block">
+                        Submission Edit History ({selectedSubmission.editHistory.length})
+                      </span>
+                      <div className="space-y-1 max-h-28 overflow-y-auto">
+                        {selectedSubmission.editHistory.map((eh, idx) => (
+                          <div key={idx} className="text-[11px] text-[#5D4037] p-1.5 rounded-lg bg-[#FDFBF7] border border-[#2C1810]/10">
+                            <strong>{new Date(eh.editedAt).toLocaleString()}</strong> — Prior status: {eh.previousStatus} ({eh.previousPoints || 0} pts, {eh.resetReviewsCount || 0} reviews reset)
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   )}
 
@@ -823,6 +900,8 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
                                       selectedSubmission.evidenceUrl
                                     }
                                     alt="Submitted Proof"
+                                    loading="lazy"
+                                    decoding="async"
                                     onError={() => setImageLoadError(true)}
                                     onClick={() => setModalImageSubmission(selectedSubmission)}
                                     className="w-full h-60 object-cover cursor-zoom-in transition-transform duration-200 hover:scale-102"
@@ -900,17 +979,19 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
 
                   <div>
                     <label className="block text-xs font-bold text-[#2C1810] uppercase mb-1">
-                      Review Note / Feedback to Submitter
+                      {isOverrideMode ? 'Override Justification Note (Required)' : 'Review Note / Feedback to Submitter'}
                     </label>
                     <textarea
                       rows={3}
-                      required={reviewStatus === 'REJECTED'}
+                      required={reviewStatus === 'REJECTED' || isOverrideMode}
                       value={reviewNote}
                       onChange={(e) => setReviewNote(e.target.value)}
                       placeholder={
-                        reviewStatus === 'REJECTED'
+                        isOverrideMode
+                          ? 'Required explanation for overriding peer consensus...'
+                          : reviewStatus === 'REJECTED'
                           ? 'Explain why this submission was rejected...'
-                          : 'Optional verification or override note...'
+                          : 'Optional verification note...'
                       }
                       className="w-full px-3 py-2 rounded-xl bg-white border border-[#2C1810]/20 text-xs text-[#2C1810] focus:ring-2 focus:ring-[#D4AF37] resize-none"
                     />
@@ -963,6 +1044,7 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
                 const fixedPts = getFixedSubmissionPoints(sub);
                 const isChallengeSub =
                   sub.submissionCategory === 'CHALLENGE' || Boolean(sub.challengeId);
+                const mon = classifySubmissionMonitoringState(sub);
                 return (
                   <div
                     key={sub.id}
@@ -1008,6 +1090,35 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
                             <span>Peer Reviewed ({sub.peerReviewCompletedCount || 0}/1)</span>
                           </span>
                         ) : null}
+                        {mon.escalation !== 'NONE' && (
+                          <span
+                            className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                              mon.escalation === 'ESCALATION_12H'
+                                ? 'bg-rose-100 text-rose-800 border-rose-300'
+                                : 'bg-amber-100 text-amber-900 border-amber-300'
+                            }`}
+                          >
+                            <Clock className="w-2.5 h-2.5" />
+                            <span>
+                              {mon.escalation === 'ESCALATION_12H'
+                                ? `12h Escalation (${mon.elapsedLabel})`
+                                : mon.escalation === 'ESCALATION_6_PLUS'
+                                ? `6h+ Escalation (${mon.elapsedLabel})`
+                                : `Late 6h (${mon.elapsedLabel})`}
+                            </span>
+                          </span>
+                        )}
+                        {mon.hasIntegrityFlag && (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-50 text-rose-800 border border-rose-200">
+                            <AlertCircle className="w-2.5 h-2.5" />
+                            <span>Integrity Match ({sub.integrityFlag?.similarityPercent || 95}%)</span>
+                          </span>
+                        )}
+                        {(sub.editCount || 0) > 0 && (
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-stone-100 text-stone-700 border border-stone-200">
+                            Edited {sub.editCount}x
+                          </span>
+                        )}
                         {sub.status === 'REJECTED' && (sub.deductedPoints || 0) > 0 && (
                           <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200">
                             <RotateCcw className="w-2.5 h-2.5" />
@@ -1330,6 +1441,11 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
                   <div className="space-y-1 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-xs font-bold text-[#2C1810]">{c.title}</span>
+                      {(c.isMasterChallenge === true || c.challengeType === 'MASTER') && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#2C1810] text-[#D4AF37]">
+                          MASTER CHALLENGE
+                        </span>
+                      )}
                       <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-stone-200 text-stone-700">
                         EXPIRED
                       </span>
@@ -1341,17 +1457,23 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
                       Eligible: {formatEligibleCategoriesLabel(c.eligibleCategories, c.eligibilityRequirements)} • Ended {new Date(c.endDate).toLocaleDateString()}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    disabled={renewingChallengeId === c.id}
-                    onClick={() => handleRenewChallenge(c)}
-                    className="px-3.5 py-2 rounded-xl bg-[#2C1810] text-[#D4AF37] text-xs font-bold hover:bg-[#3E2723] flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
-                  >
-                    <RefreshCw
-                      className={`w-3.5 h-3.5 ${renewingChallengeId === c.id ? 'animate-spin' : ''}`}
-                    />
-                    <span>{renewingChallengeId === c.id ? 'Renewing...' : 'Renew (7 Days)'}</span>
-                  </button>
+                  {c.isMasterChallenge === true || c.challengeType === 'MASTER' ? (
+                    <span className="px-3 py-1.5 rounded-xl bg-stone-100 border border-[#2C1810]/10 text-[11px] font-bold text-[#5D4037] shrink-0">
+                      Top Admin Schedule
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={renewingChallengeId === c.id}
+                      onClick={() => handleRenewChallenge(c)}
+                      className="px-3.5 py-2 rounded-xl bg-[#2C1810] text-[#D4AF37] text-xs font-bold hover:bg-[#3E2723] flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${renewingChallengeId === c.id ? 'animate-spin' : ''}`}
+                      />
+                      <span>{renewingChallengeId === c.id ? 'Renewing...' : 'Renew (7 Days)'}</span>
+                    </button>
+                  )}
                 </div>
               ))
             )}

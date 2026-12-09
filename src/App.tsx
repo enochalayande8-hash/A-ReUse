@@ -21,6 +21,7 @@ import { TopAdminPanel } from './pages/TopAdminPanel';
 import { ChromeAuthReceiver } from './components/ChromeAuthReceiver';
 import { NotificationCenter } from './components/NotificationCenter';
 import { MembershipAndTermsModal } from './components/MembershipAndTermsModal';
+import { ServiceUnavailableBanner } from './components/ServiceUnavailableBanner';
 import { CURRENT_TERMS_VERSION } from './utils/communityPolicy';
 import { isChallengeActive } from './utils/challengeUtils';
 import {
@@ -52,7 +53,7 @@ import {
 } from './types';
 
 const MainContent: React.FC = () => {
-  const { user, isAuthenticated, isAdmin, isTopAdmin, refreshUser, updateProfile } = useAuth();
+  const { user, isAuthenticated, isAdmin, isTopAdmin, serviceError, refreshUser, clearServiceError, updateProfile } = useAuth();
 
   // Navigation State
   const [currentTab, setCurrentTab] = useState<string>('home');
@@ -407,8 +408,10 @@ const MainContent: React.FC = () => {
   };
 
   // Existing members missing membership classification or updated Community Rules / Terms acceptance
+  // Never show onboarding prompt when a transient/quota Firestore read error prevented loading the profile
   const needsClassificationOrTermsPrompt = Boolean(
-    isAuthenticated &&
+    !serviceError &&
+      isAuthenticated &&
       user &&
       (!user.membershipCategory ||
         !user.termsAccepted ||
@@ -477,9 +480,22 @@ const MainContent: React.FC = () => {
             : 'max-w-2xl'
         }`}
       >
+        {serviceError && (
+          <ServiceUnavailableBanner
+            errorState={serviceError}
+            onRetry={async () => {
+              clearServiceError();
+              invalidateFirestoreCache();
+              await refreshUser();
+              await fetchPublicData();
+              await fetchUserData();
+            }}
+          />
+        )}
         {currentTab === 'home' && (
           <HomeDashboard
             challenges={challenges}
+            userSubmissions={userSubmissions}
             onNavigate={handleNavigateTab}
             onSelectChallengeForProof={handleSelectChallengeForProof}
             onNavigateToPeerReview={handleNavigateToPeerReview}
@@ -491,6 +507,7 @@ const MainContent: React.FC = () => {
         <div className={currentTab === 'challenge' ? 'block' : 'hidden'}>
           <ChallengePage
             challenges={challenges}
+            userSubmissions={userSubmissions}
             isActive={currentTab === 'challenge'}
             onNavigateToProof={() => setCurrentTab('proof')}
             onSelectChallengeForProof={handleSelectChallengeForProof}

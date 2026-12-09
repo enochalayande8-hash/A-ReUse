@@ -1,16 +1,29 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Challenge, ProofSubmission, SubmissionCategory } from '../types';
+import {
+  Challenge,
+  MasterChallengeRegistration,
+  ProofSubmission,
+  SubmissionCategory,
+} from '../types';
 import { useAuth } from '../services/auth/AuthContext';
 import { useBackgroundTasks } from '../services/background/BackgroundTasksContext';
+import { api } from '../services/api';
+import {
+  editSubmissionInFirestore,
+  fetchMyMasterChallengeRegistrationsFromFirestore,
+} from '../services/firebase/firestoreService';
 import { compressImageFile } from '../utils/mediaCompression';
 import { EmptyState } from '../components/EmptyState';
 import { ImageModal } from '../components/ImageModal';
+import { AchievementCardModal } from '../components/AchievementCardModal';
 import {
   INELIGIBLE_CHALLENGE_MESSAGE,
   isChallengeActive,
   isUserEligibleForChallenge,
   formatEligibleCategoriesLabel,
+  isMasterChallenge,
 } from '../utils/challengeUtils';
+import { getDailyEnvironmentalFact } from '../utils/environmentalEducation';
 import {
   UploadCloud,
   CheckCircle2,
@@ -26,6 +39,10 @@ import {
   Award,
   Scale,
   RotateCcw,
+  Pencil,
+  X,
+  Leaf,
+  Share2,
 } from 'lucide-react';
 
 interface ProofPageProps {
@@ -45,7 +62,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
   onSubmissionSuccess,
   onNavigateToAuth,
 }) => {
-  const { user, isAuthenticated } = useAuth();
+  const { user, isAuthenticated, refreshUser } = useAuth();
   const { tasks: bgTasks, startProofSubmission } = useBackgroundTasks();
   const activeProofTasks = bgTasks.filter(
     (t) =>
@@ -81,6 +98,23 @@ export const ProofPage: React.FC<ProofPageProps> = ({
   const [lastSubmittedTaskId, setLastSubmittedTaskId] = useState<string | null>(null);
   const [previewModalSubmission, setPreviewModalSubmission] = useState<ProofSubmission | null>(null);
 
+  // Inline Edit Submission State
+  const [editingSubId, setEditingSubId] = useState<string | null>(null);
+  const [editActionType, setEditActionType] = useState<ProofSubmission['actionType']>('USED_REUSABLE_BAG');
+  const [editDescription, setEditDescription] = useState('');
+  const [editMediaType, setEditMediaType] = useState<'image' | 'video'>('image');
+  const [editImageBlob, setEditImageBlob] = useState<Blob | null>(null);
+  const [editVideoFile, setEditVideoFile] = useState<File | null>(null);
+  const [editMediaPreviewName, setEditMediaPreviewName] = useState<string | null>(null);
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [achievementSub, setAchievementSub] = useState<ProofSubmission | null>(null);
+  const [masterRegs, setMasterRegs] = useState<MasterChallengeRegistration[]>([]);
+  const [inlineGroupCode, setInlineGroupCode] = useState('');
+  const [joiningMasterGroup, setJoiningMasterGroup] = useState(false);
+  const [masterJoinError, setMasterJoinError] = useState<string | null>(null);
+  const ecoFact = getDailyEnvironmentalFact(1);
+
   useEffect(() => {
     return () => {
       if (videoObjectUrlRef.current) {
@@ -111,9 +145,35 @@ export const ProofPage: React.FC<ProofPageProps> = ({
     }
   }, [bgTasks, lastSubmittedTaskId]);
 
+  useEffect(() => {
+    if (!isAuthenticated || !user?.id) {
+      setMasterRegs([]);
+      return;
+    }
+    let cancelled = false;
+    api
+      .getMyMasterChallengeRegistrations()
+      .then((res) => {
+        if (!cancelled) setMasterRegs(res.registrations || []);
+      })
+      .catch(async () => {
+        const fsRegs = await fetchMyMasterChallengeRegistrationsFromFirestore(user.id).catch(() => []);
+        if (!cancelled) setMasterRegs(fsRegs);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated, user?.id]);
+
   const selectedChallenge =
     submissionCategory === 'CHALLENGE'
       ? activeChallenges.find((c) => c.id === selectedChallengeId) || activeChallenges[0] || null
+      : null;
+
+  const isSelectedMasterChallenge = isMasterChallenge(selectedChallenge);
+  const selectedMasterReg =
+    isSelectedMasterChallenge && selectedChallenge
+      ? masterRegs.find((r) => r.challengeId === selectedChallenge.id) || null
       : null;
 
   const isEligibleForSelectedChallenge =
@@ -121,6 +181,30 @@ export const ProofPage: React.FC<ProofPageProps> = ({
     !selectedChallenge ||
     !isAuthenticated ||
     isUserEligibleForChallenge(user, selectedChallenge);
+
+  const handleJoinMasterChallengeInline = async () => {
+    if (!selectedChallenge || !inlineGroupCode.trim()) {
+      setMasterJoinError('Please enter your institution or group Secret Group ID.');
+      return;
+    }
+    setJoiningMasterGroup(true);
+    setMasterJoinError(null);
+    try {
+      const res = await api.registerForMasterChallenge(selectedChallenge.id, inlineGroupCode.trim());
+      if (res?.registration) {
+        setMasterRegs((prev) => [
+          ...prev.filter((r) => r.challengeId !== res.registration.challengeId),
+          res.registration,
+        ]);
+        setInlineGroupCode('');
+        setError(null);
+      }
+    } catch (err: any) {
+      setMasterJoinError(err?.message || 'Unable to verify Group ID.');
+    } finally {
+      setJoiningMasterGroup(false);
+    }
+  };
 
   // Image File upload handler
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -200,6 +284,10 @@ export const ProofPage: React.FC<ProofPageProps> = ({
         setError(INELIGIBLE_CHALLENGE_MESSAGE);
         return;
       }
+      if (isSelectedMasterChallenge && !selectedMasterReg) {
+        setError('Please enter your Secret Group ID to join this Master Challenge before submitting proof.');
+        return;
+      }
     }
 
     if (!description.trim()) {
@@ -259,6 +347,152 @@ export const ProofPage: React.FC<ProofPageProps> = ({
     );
   };
 
+  const handleOpenEdit = (sub: ProofSubmission) => {
+    setEditingSubId(sub.id);
+    setEditActionType(sub.actionType);
+    setEditDescription(sub.description || '');
+    setEditMediaType(sub.mediaType === 'video' || sub.videoUrl ? 'video' : 'image');
+    setEditImageBlob(null);
+    setEditVideoFile(null);
+    setEditMediaPreviewName(null);
+    setEditError(null);
+  };
+
+  const handleCancelEdit = () => {
+    setEditingSubId(null);
+    setEditImageBlob(null);
+    setEditVideoFile(null);
+    setEditMediaPreviewName(null);
+    setEditError(null);
+  };
+
+  const handleEditFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setEditError(null);
+
+    if (file.type.startsWith('video/') || /\.(mp4|webm|mov|m4v|3gp|ogg|mkv)$/i.test(file.name)) {
+      if (file.size > 35 * 1024 * 1024) {
+        setEditError('Video file must be under 35MB.');
+        return;
+      }
+      setEditMediaType('video');
+      setEditVideoFile(file);
+      setEditImageBlob(null);
+      setEditMediaPreviewName(file.name);
+      return;
+    }
+
+    if (file.type.startsWith('image/') || /\.(jpe?g|png|webp|gif|heic|heif)$/i.test(file.name)) {
+      if (file.size > 15 * 1024 * 1024) {
+        setEditError('Image file size must be less than 15MB.');
+        return;
+      }
+      try {
+        const compressed = await compressImageFile(file, 1000, 0.8);
+        setEditMediaType('image');
+        setEditImageBlob(compressed.blob);
+        setEditVideoFile(null);
+        setEditMediaPreviewName(file.name);
+      } catch {
+        setEditError('Failed to process selected photo.');
+      }
+      return;
+    }
+
+    setEditError('Please select a valid photo or video file.');
+  };
+
+  const handleSaveEdit = async (sub: ProofSubmission) => {
+    if (!user) return;
+    if (!editDescription.trim()) {
+      setEditError('Description cannot be empty.');
+      return;
+    }
+    setIsSavingEdit(true);
+    setEditError(null);
+
+    try {
+      let nextEvidenceUrl: string | undefined;
+      let nextProofImageUrl: string | undefined;
+      let nextVideoUrl: string | undefined;
+      let nextCloudinaryPublicId: string | undefined;
+      let resolvedMediaType: 'image' | 'video' | undefined;
+
+      if (editImageBlob) {
+        const up = await api.uploadMediaFast(editImageBlob, {
+          resourceType: 'image',
+          folderType: 'proof',
+        });
+        nextEvidenceUrl = up.url;
+        nextProofImageUrl = up.url;
+        nextCloudinaryPublicId = up.cloudinaryPublicId;
+        resolvedMediaType = 'image';
+      } else if (editVideoFile) {
+        const up = await api.uploadMediaFast(editVideoFile, {
+          resourceType: 'video',
+          folderType: 'proof',
+        });
+        nextEvidenceUrl = up.url;
+        nextVideoUrl = up.url;
+        nextCloudinaryPublicId = up.cloudinaryPublicId;
+        resolvedMediaType = 'video';
+      }
+
+      const payload = {
+        submissionId: sub.id,
+        actionType: editActionType,
+        description: editDescription.trim(),
+        ...(nextEvidenceUrl ? { evidenceUrl: nextEvidenceUrl } : {}),
+        ...(nextProofImageUrl ? { proofImageUrl: nextProofImageUrl } : {}),
+        ...(nextVideoUrl ? { videoUrl: nextVideoUrl } : {}),
+        ...(resolvedMediaType ? { mediaType: resolvedMediaType } : {}),
+        ...(nextCloudinaryPublicId ? { cloudinaryPublicId: nextCloudinaryPublicId } : {}),
+      };
+
+      let resultMessage = 'Submission updated and re-queued for verification.';
+      try {
+        const apiRes = await api.editSubmission(payload);
+        if (apiRes?.message) resultMessage = apiRes.message;
+      } catch (apiErr: any) {
+        const msg = String(apiErr?.message || '');
+        if (/Forbidden|Submission not found|Description/i.test(msg)) {
+          throw apiErr;
+        }
+        const fsRes = await editSubmissionInFirestore(sub.id, payload, user);
+        if (fsRes?.message) resultMessage = fsRes.message;
+      }
+
+      if (nextEvidenceUrl) {
+        void api
+          .recordFingerprint({
+            submissionId: sub.id,
+            mediaUrl: nextEvidenceUrl,
+            mediaType: resolvedMediaType || editMediaType,
+            submissionCategory: sub.submissionCategory,
+            challengeId: sub.challengeId,
+            challengeTitle: sub.challengeTitle,
+            cloudinaryPublicId: nextCloudinaryPublicId,
+          })
+          .then((fpRes) => {
+            if (fpRes?.integrityFlag?.matchFound) {
+              onSubmissionSuccess();
+            }
+          })
+          .catch(() => {});
+      }
+
+      setSuccessMsg(resultMessage);
+      handleCancelEdit();
+      await refreshUser();
+      onSubmissionSuccess();
+    } catch (err: any) {
+      setEditError(err?.message || 'Unable to update submission.');
+    } finally {
+      setIsSavingEdit(false);
+    }
+  };
+
   const getStatusBadge = (status: string) => {
     switch (status) {
       case 'APPROVED':
@@ -300,6 +534,13 @@ export const ProofPage: React.FC<ProofPageProps> = ({
         <p className="text-xs sm:text-sm text-[#78675e] mt-1 max-w-xl leading-relaxed">
           Awareness Global Movement maintains strict verification integrity. Submissions are reviewed by authorized administrators before points and impact figures are awarded.
         </p>
+        <div className="mt-3 p-3 rounded-2xl bg-[#fbf7ed] border border-[#eadfce] flex items-start gap-2 text-[11px] text-[#5c463b]">
+          <Leaf className="w-3.5 h-3.5 text-[#46705b] shrink-0 mt-0.5" />
+          <div>
+            <strong className="text-[#40281d]">Stay Aware ({ecoFact.source}):</strong>{' '}
+            <span>{ecoFact.fact}</span>
+          </div>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -433,7 +674,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                   </label>
                   {activeChallenges.length === 0 ? (
                     <p className="text-xs text-[#78675e]">
-                      No active 7-day challenges are currently running. Switch to Personal Activity to log a standard reusable bag action.
+                      No active challenges are currently running. Switch to Personal Activity to log a standard reusable bag action.
                     </p>
                   ) : (
                     <>
@@ -442,11 +683,13 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                         onChange={(e) => {
                           setSelectedChallengeId(e.target.value);
                           setError(null);
+                          setMasterJoinError(null);
                         }}
                         className="w-full px-3 py-2 rounded-xl bg-white border border-[#eadfce] text-xs font-semibold text-[#40281d] focus:border-[#e2a72e] focus:outline-hidden"
                       >
                         {activeChallenges.map((c) => (
                           <option key={c.id} value={c.id}>
+                            {isMasterChallenge(c) ? '[Master Challenge] ' : ''}
                             {c.title} (+{c.pointsReward} pts{c.peerReviewEnabled === true ? ' • Peer Review' : ''})
                           </option>
                         ))}
@@ -467,6 +710,51 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                             Fixed +{selectedChallenge.pointsReward} pts
                           </span>
                         </div>
+                      )}
+
+                      {isSelectedMasterChallenge && selectedChallenge && isEligibleForSelectedChallenge && (
+                        selectedMasterReg ? (
+                          <div className="p-2.5 rounded-xl bg-[#dce8d8]/60 border border-[#c4d9bf] text-[#365646] text-xs flex items-center justify-between gap-2">
+                            <span>
+                              Registered Group: <strong>{selectedMasterReg.groupName}</strong>
+                            </span>
+                            <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-white/80 text-[#365646]">
+                              Locked
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="p-3 rounded-xl bg-[#fffdf8] border border-[#e8ce82] space-y-2">
+                            <p className="text-[11px] font-bold text-[#40281d]">
+                              Master Challenge Secret Group ID Required
+                            </p>
+                            <p className="text-[11px] text-[#78675e]">
+                              Enter the Group ID assigned to your school or organization to lock your group and submit.
+                            </p>
+                            <div className="flex flex-col sm:flex-row gap-2">
+                              <input
+                                type="text"
+                                value={inlineGroupCode}
+                                onChange={(e) => {
+                                  setInlineGroupCode(e.target.value.toUpperCase());
+                                  setMasterJoinError(null);
+                                }}
+                                placeholder="e.g. MC-GREEN-A1B2"
+                                className="flex-1 px-3 py-2 rounded-xl bg-white border border-[#eadfce] text-xs font-mono font-bold text-[#40281d] uppercase focus:border-[#e2a72e] focus:outline-hidden"
+                              />
+                              <button
+                                type="button"
+                                disabled={joiningMasterGroup || !inlineGroupCode.trim()}
+                                onClick={handleJoinMasterChallengeInline}
+                                className="px-3.5 py-2 rounded-xl bg-[#40281d] text-[#fffdf8] text-xs font-bold hover:bg-[#523325] disabled:opacity-50 cursor-pointer shrink-0"
+                              >
+                                {joiningMasterGroup ? 'Verifying...' : 'Join with Group ID'}
+                              </button>
+                            </div>
+                            {masterJoinError && (
+                              <p className="text-[11px] text-red-700 font-semibold">{masterJoinError}</p>
+                            )}
+                          </div>
+                        )
                       )}
 
                       {!isEligibleForSelectedChallenge && (
@@ -800,6 +1088,29 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                       {sub.description}
                     </p>
 
+                    {sub.integrityFlag?.matchFound && (
+                      <div
+                        className={`p-2.5 rounded-xl border text-[11px] flex items-start gap-2 ${
+                          sub.submissionCategory === 'PERSONAL'
+                            ? 'bg-rose-50 border-rose-200 text-rose-800'
+                            : 'bg-amber-50 border-amber-200 text-amber-900'
+                        }`}
+                      >
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <div>
+                          <strong className="block">
+                            {sub.submissionCategory === 'PERSONAL'
+                              ? 'Achievement Reused!'
+                              : 'Previously Submitted Evidence Notice'}
+                          </strong>
+                          <span>
+                            {sub.integrityFlag.message ||
+                              `Matched an earlier upload (${sub.integrityFlag.similarityPercent || 95}% similarity).`}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
                     {/* Evidence thumbnail preview / view button */}
                     {(sub.proofImageUrl || sub.evidenceUrl || sub.videoUrl) && (
                       <div className="pt-1 flex flex-wrap items-center gap-2">
@@ -853,7 +1164,17 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                           </div>
                           {isChallengeSub && sub.pointsEntitlementStatus === 'PENDING_OBLIGATION' && (
                             <div className="text-[#8b6508] font-semibold">
-                              Points held: Complete 5 peer reviews in the Challenges tab to unlock your points.
+                              Points held: Complete 5 peer reviews in the Challenges tab to unlock your points (or wait 6 hours if no peers are available).
+                            </div>
+                          )}
+                          {sub.peerReviewFallbackApplied && (
+                            <div className="text-[#365646] font-semibold">
+                              6-hour low-traffic proportional fallback applied
+                            </div>
+                          )}
+                          {sub.peerReviewAvailabilityReleasedAt && (
+                            <div className="text-[#365646] font-semibold">
+                              Released after 6-hour review queue wait
                             </div>
                           )}
                           {sub.peerReviewStatus === 'OVERRIDDEN' && (
@@ -894,9 +1215,120 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                       </div>
                     )}
 
-                    <div className="text-[10px] text-[#78675e] pt-1.5 border-t border-[#eadfce] flex justify-between">
-                      <span>Submitted: {new Date(sub.submittedAt).toLocaleDateString()}</span>
-                      <span>ID: #{sub.id.substring(0, 8)}</span>
+                    {/* Inline Edit Submission Form */}
+                    {editingSubId === sub.id && (
+                      <div className="mt-2 p-3 rounded-xl bg-[#fbf7ed] border border-[#e2a72e] space-y-2.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-bold text-[#40281d] uppercase">
+                            Edit Submission
+                          </span>
+                          <button
+                            type="button"
+                            onClick={handleCancelEdit}
+                            className="p-1 rounded-lg hover:bg-black/5 text-[#78675e] cursor-pointer"
+                            aria-label="Cancel edit"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        <p className="text-[11px] text-[#8b6508]">
+                          Editing resets prior peer reviews and reverses any previously awarded points until re-verified.
+                        </p>
+
+                        {editError && (
+                          <div className="p-2 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px]">
+                            {editError}
+                          </div>
+                        )}
+
+                        <select
+                          value={editActionType}
+                          onChange={(e) => setEditActionType(e.target.value as any)}
+                          className="w-full px-3 py-2 rounded-xl bg-white border border-[#eadfce] text-xs font-semibold text-[#40281d]"
+                        >
+                          <option value="USED_REUSABLE_BAG">Used Reusable Bag</option>
+                          <option value="REFUSED_SINGLE_USE_BAG">Refused Single-Use Plastic Bag</option>
+                          <option value="OTHER_ENVIRONMENTAL_ACTION">Other Environmental Action</option>
+                        </select>
+
+                        <textarea
+                          rows={2}
+                          value={editDescription}
+                          onChange={(e) => setEditDescription(e.target.value)}
+                          placeholder="Update your action description..."
+                          className="w-full px-3 py-2 rounded-xl bg-white border border-[#eadfce] text-xs text-[#40281d] resize-none"
+                        />
+
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-[#eadfce] hover:border-[#e2a72e] text-[11px] font-bold text-[#40281d] cursor-pointer">
+                            <UploadCloud className="w-3.5 h-3.5 text-[#8b6508]" />
+                            <span>
+                              {editMediaPreviewName
+                                ? `Selected: ${editMediaPreviewName}`
+                                : `Replace ${editMediaType === 'video' ? 'Video' : 'Photo'} (Optional)`}
+                            </span>
+                            <input
+                              type="file"
+                              accept="image/*,video/*"
+                              onChange={handleEditFileChange}
+                              className="hidden"
+                            />
+                          </label>
+
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={handleCancelEdit}
+                              className="px-3 py-1.5 rounded-xl text-[11px] font-bold text-[#78675e] cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isSavingEdit}
+                              onClick={() => handleSaveEdit(sub)}
+                              className="px-3.5 py-1.5 rounded-xl bg-[#40281d] text-[#fffdf8] text-[11px] font-bold hover:bg-[#523325] disabled:opacity-50 cursor-pointer"
+                            >
+                              {isSavingEdit ? 'Saving...' : 'Save & Re-Submit'}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="text-[10px] text-[#78675e] pt-1.5 border-t border-[#eadfce] flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2">
+                        <span>Submitted: {new Date(sub.submittedAt).toLocaleDateString()}</span>
+                        {(sub.editCount || 0) > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-[#fbf7ed] border border-[#eadfce] text-[#5c463b] font-semibold">
+                            Edited {sub.editCount}x
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2.5 flex-wrap">
+                        {sub.status === 'APPROVED' && user && (
+                          <button
+                            type="button"
+                            onClick={() => setAchievementSub(sub)}
+                            className="inline-flex items-center gap-1 font-bold text-[#365646] hover:text-[#40281d] cursor-pointer"
+                          >
+                            <Share2 className="w-3 h-3" />
+                            <span>Achievement Card</span>
+                          </button>
+                        )}
+                        {editingSubId !== sub.id && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEdit(sub)}
+                            className="inline-flex items-center gap-1 font-bold text-[#40281d] hover:text-[#8b6508] cursor-pointer"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            <span>Edit Submission</span>
+                          </button>
+                        )}
+                        <span>ID: #{sub.id.substring(0, 8)}</span>
+                      </div>
                     </div>
                   </div>
                 );
@@ -920,6 +1352,20 @@ export const ProofPage: React.FC<ProofPageProps> = ({
           actionType={previewModalSubmission.actionType}
           cloudinaryPublicId={previewModalSubmission.cloudinaryPublicId}
           status={previewModalSubmission.status}
+        />
+      )}
+
+      {achievementSub && user && (
+        <AchievementCardModal
+          isOpen={!!achievementSub}
+          onClose={() => setAchievementSub(null)}
+          user={user}
+          headline={`Verified Action: ${achievementSub.actionType.replace(/_/g, ' ')}`}
+          subtitle={achievementSub.description}
+          achievementKey={`sub_${achievementSub.id}`}
+          challengeTitle={achievementSub.challengeTitle}
+          streakCount={user.streakCount || user.verifiedActionsCount}
+          onSharedToConnect={() => onSubmissionSuccess()}
         />
       )}
     </div>

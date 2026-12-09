@@ -440,14 +440,21 @@ const KNOWN_NOTIFICATION_TYPES = new Set<string>([
   'POINTS_RESTORED',
   'BADGE_UNLOCKED',
   'COMMUNITY_POST',
+  'COMMUNITY_COMMENT',
+  'COMMUNITY_REPLY',
+  'COMMUNITY_REACTION',
+  'ACHIEVEMENT_SHARED',
   'NEW_CHALLENGE',
   'CHALLENGE_EXPIRING_SOON',
   'CHALLENGE_EXPIRED',
   'CHALLENGE_RENEWED',
+  'CHALLENGE_COMPLETED',
+  'CHALLENGE_MILESTONE',
   'MEMBERSHIP_COMPLETED',
   'TERMS_UPDATED',
   'PEER_REVIEW_ASSIGNED',
   'PEER_REVIEW_OBLIGATION',
+  'PEER_REVIEW_REMINDER',
   'ADMIN_OVERRIDE',
   'ADMIN_ALERT',
   'SYSTEM_ANNOUNCEMENT',
@@ -647,17 +654,26 @@ export async function verifyPushDispatchAuthorization(
       if (ch.status === 'INACTIVE') {
         throw new HttpAuthError(403, 'Inactive challenges do not dispatch lifecycle alerts.');
       }
-      const startMs = parseTimestampMs(ch.startDate) ?? parseTimestampMs(ch.createdAt) ?? Date.now();
-      const sevenDayEndMs = startMs + SEVEN_DAYS_MS;
+      const startMs =
+        (typeof ch.startAtMs === 'number' && Number.isFinite(ch.startAtMs) ? ch.startAtMs : null) ??
+        parseTimestampMs(ch.startDate) ??
+        parseTimestampMs(ch.createdAt) ??
+        Date.now();
+      const isMaster = ch.isMasterChallenge === true || ch.challengeType === 'MASTER';
+      const customEndMs =
+        (typeof ch.endAtMs === 'number' && Number.isFinite(ch.endAtMs) ? ch.endAtMs : null) ??
+        parseTimestampMs(ch.endDate);
+      const effectiveEndMs =
+        isMaster && customEndMs !== null && customEndMs > startMs ? customEndMs : startMs + SEVEN_DAYS_MS;
       const nowMs = Date.now();
 
       if (type === 'CHALLENGE_EXPIRED') {
-        const isActuallyExpired = ch.status === 'COMPLETED' || nowMs >= sevenDayEndMs;
+        const isActuallyExpired = ch.status === 'COMPLETED' || nowMs >= effectiveEndMs;
         if (!isActuallyExpired) {
           throw new HttpAuthError(403, 'Challenge has not expired yet.');
         }
       } else {
-        const remainingMs = sevenDayEndMs - nowMs;
+        const remainingMs = effectiveEndMs - nowMs;
         const isActuallyExpiringSoon =
           ch.status === 'ACTIVE' &&
           nowMs >= startMs &&
@@ -781,7 +797,45 @@ export async function verifyPushDispatchAuthorization(
     throw new HttpAuthError(403, 'Forbidden. Unauthorized points notification.');
   }
 
-  if ((type === 'MEMBERSHIP_COMPLETED' || type === 'TERMS_UPDATED') && targetUserId === caller.uid) {
+  if (
+    type === 'COMMUNITY_COMMENT' ||
+    type === 'COMMUNITY_REPLY' ||
+    type === 'COMMUNITY_REACTION'
+  ) {
+    const postId = metadata?.postId;
+    if (!isValidDocId(postId) || targetUserId === caller.uid) {
+      throw new HttpAuthError(403, 'Invalid community interaction notification target.');
+    }
+    const postSnap = await db.collection('communityPosts').doc(postId).get();
+    if (!postSnap.exists) {
+      throw new HttpAuthError(404, 'Referenced community post was not found.');
+    }
+    if (type === 'COMMUNITY_COMMENT' || type === 'COMMUNITY_REPLY') {
+      const commentId = metadata?.commentId;
+      if (!isValidDocId(commentId)) {
+        throw new HttpAuthError(400, 'Comment reference is required.');
+      }
+      const commentSnap = await db
+        .collection('communityPosts')
+        .doc(postId)
+        .collection('comments')
+        .doc(commentId)
+        .get();
+      if (!commentSnap.exists || commentSnap.data()?.authorId !== caller.uid) {
+        throw new HttpAuthError(403, 'Caller did not author the referenced comment.');
+      }
+    }
+    return { id: notifSnap.id, userId: targetUserId, title, message, type, linkTab, eventKey, metadata };
+  }
+
+  if (
+    (type === 'MEMBERSHIP_COMPLETED' ||
+      type === 'TERMS_UPDATED' ||
+      type === 'ACHIEVEMENT_SHARED' ||
+      type === 'CHALLENGE_COMPLETED' ||
+      type === 'CHALLENGE_MILESTONE') &&
+    targetUserId === caller.uid
+  ) {
     return { id: notifSnap.id, userId: targetUserId, title, message, type, linkTab, eventKey, metadata };
   }
 

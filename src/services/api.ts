@@ -16,6 +16,8 @@ import {
   SubmissionCategory,
   PeerReviewDecision,
   PeerReviewQueueItem,
+  MasterChallengeGroup,
+  MasterChallengeRegistration,
 } from '../types';
 import { auth } from './firebase/firebaseConfig';
 
@@ -447,6 +449,61 @@ export const api = {
   getMySubmissions: () =>
     request<{ submissions: ProofSubmission[] }>('/api/proof/my'),
 
+  editSubmission: (payload: {
+    submissionId: string;
+    actionType?: string;
+    description: string;
+    evidenceUrl?: string;
+    proofImageUrl?: string;
+    videoUrl?: string;
+    mediaType?: 'image' | 'video';
+    cloudinaryPublicId?: string;
+  }) =>
+    request<{
+      success: boolean;
+      submission: ProofSubmission;
+      reversedPoints?: number;
+      message: string;
+    }>('/api/proof/edit', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  analyzeEvidence: (payload: {
+    submissionId?: string;
+    mediaUrl: string;
+    mediaType: 'image' | 'video';
+    submissionCategory?: SubmissionCategory;
+    challengeId?: string;
+    challengeTitle?: string;
+    cloudinaryPublicId?: string;
+  }) =>
+    request<{
+      success: boolean;
+      integrityFlag?: Record<string, any>;
+    }>('/api/proof/analyze-evidence', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  recordFingerprint: (payload: {
+    submissionId: string;
+    mediaUrl: string;
+    mediaType: 'image' | 'video';
+    submissionCategory?: SubmissionCategory;
+    challengeId?: string;
+    challengeTitle?: string;
+    cloudinaryPublicId?: string;
+  }) =>
+    request<{
+      success: boolean;
+      evidenceFingerprintId?: string;
+      integrityFlag?: Record<string, any>;
+    }>('/api/proof/record-fingerprint', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   // Admin Proof Reviews & Peer Review Overrides
   getAdminSubmissions: (status?: string) => {
     const url = status ? `/api/admin/submissions?status=${encodeURIComponent(status)}` : '/api/admin/submissions';
@@ -485,6 +542,17 @@ export const api = {
     }>(`/api/submissions/${submissionId}/peer-review`, {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  checkPeerReviewFallback: (submissionId?: string) =>
+    request<{
+      success: boolean;
+      releasedSubmissionIds: string[];
+      fallbackFinalizedIds: string[];
+      waitStartedSubmissionIds: string[];
+    }>('/api/peer-reviews/check-fallback', {
+      method: 'POST',
+      body: JSON.stringify(submissionId ? { submissionId } : {}),
     }),
 
   // Challenges
@@ -619,10 +687,35 @@ export const api = {
     mediaType?: 'image' | 'video';
     userProfileImageUrl?: string;
     userMembershipCategory?: MembershipCategory;
+    achievementKey?: string;
   }) =>
     request<{ post: CommunityPost; message: string }>('/api/community/posts', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  syncBadges: () =>
+    request<{
+      success: boolean;
+      earnedBadges: Array<{
+        id: string;
+        badgeId: string;
+        title: string;
+        tier?: string;
+        category: string;
+        description: string;
+        unlockedAt: string;
+      }>;
+      newlyUnlocked: Array<{
+        id: string;
+        badgeId: string;
+        title: string;
+      }>;
+      peerReviewCount: number;
+      communityPostsCount: number;
+      streakCount: number;
+    }>('/api/badges/sync', {
+      method: 'POST',
     }),
 
   reactToCommunityPost: (postId: string, emoji: string) =>
@@ -706,5 +799,150 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
-};
 
+  emitNotification: (payload: {
+    event:
+      | 'COMMUNITY_REACTION'
+      | 'COMMUNITY_COMMENT'
+      | 'COMMUNITY_POST'
+      | 'BADGE_UNLOCKED'
+      | 'CHALLENGE_COMPLETED'
+      | 'CHALLENGE_MILESTONE'
+      | 'ACHIEVEMENT_SHARED'
+      | 'SYSTEM_ANNOUNCEMENT'
+      | 'ADMIN_ALERT';
+    postId?: string;
+    commentId?: string;
+    emoji?: string;
+    challengeId?: string;
+    submissionId?: string;
+    badgeId?: string;
+    badgeTitle?: string;
+    badgeDescription?: string;
+    qualifyingRecordId?: string;
+    title?: string;
+    message?: string;
+    targetUserId?: string;
+    linkTab?: string;
+  }) =>
+    request<{
+      success: boolean;
+      emittedCount?: number;
+      sentPushCount?: number;
+    }>('/api/notifications/emit', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Master Challenges & Group ID Management
+  getMyMasterChallengeRegistrations: (challengeId?: string) =>
+    request<{
+      success: boolean;
+      registration?: MasterChallengeRegistration | null;
+      registrations: MasterChallengeRegistration[];
+    }>(
+      `/api/master-challenges/manage?action=my-registrations${
+        challengeId ? `&challengeId=${encodeURIComponent(challengeId)}` : ''
+      }`
+    ),
+
+  registerForMasterChallenge: (challengeId: string, groupCode: string) =>
+    request<{ success: boolean; registration: MasterChallengeRegistration }>(
+      '/api/master-challenges/manage',
+      {
+        method: 'POST',
+        body: JSON.stringify({ action: 'register', challengeId, groupCode }),
+      }
+    ),
+
+  getMasterChallengeGroups: (challengeId?: string) =>
+    request<{ success: boolean; groups: MasterChallengeGroup[] }>(
+      `/api/master-challenges/manage?action=admin-groups${
+        challengeId ? `&challengeId=${encodeURIComponent(challengeId)}` : ''
+      }`
+    ),
+
+  createMasterChallenge: (payload: {
+    title: string;
+    description: string;
+    startDate: string;
+    endDate: string;
+    pointsReward: number;
+    eligibilityRequirements?: string;
+    eligibleCategories?: MembershipCategory[];
+    rules?: string[];
+    requiredActions?: string[];
+    peerReviewEnabled?: boolean;
+    groups: Array<{ groupName: string; secretCode?: string; status?: 'ACTIVE' | 'INACTIVE' }>;
+  }) =>
+    request<{ success: boolean; challenge: Challenge; groups: MasterChallengeGroup[] }>(
+      '/api/master-challenges/manage',
+      {
+        method: 'POST',
+        body: JSON.stringify({ action: 'create-master-challenge', ...payload }),
+      }
+    ),
+
+  updateMasterChallenge: (payload: {
+    challengeId: string;
+    title?: string;
+    description?: string;
+    startDate?: string;
+    endDate?: string;
+    pointsReward?: number;
+    eligibilityRequirements?: string;
+    eligibleCategories?: MembershipCategory[];
+    rules?: string[];
+    requiredActions?: string[];
+    peerReviewEnabled?: boolean;
+    status?: Challenge['status'];
+  }) =>
+    request<{ success: boolean; challenge: Challenge }>(
+      '/api/master-challenges/manage',
+      {
+        method: 'POST',
+        body: JSON.stringify({ action: 'update-master-challenge', ...payload }),
+      }
+    ),
+
+  addMasterChallengeGroup: (payload: {
+    challengeId: string;
+    groupName: string;
+    secretCode?: string;
+  }) =>
+    request<{ success: boolean; group: MasterChallengeGroup }>(
+      '/api/master-challenges/manage',
+      {
+        method: 'POST',
+        body: JSON.stringify({ action: 'add-group', ...payload }),
+      }
+    ),
+
+  updateMasterChallengeGroup: (payload: {
+    challengeId: string;
+    groupId: string;
+    groupName?: string;
+    secretCode?: string;
+    status?: 'ACTIVE' | 'INACTIVE';
+  }) =>
+    request<{ success: boolean; group: MasterChallengeGroup }>(
+      '/api/master-challenges/manage',
+      {
+        method: 'POST',
+        body: JSON.stringify({ action: 'update-group', ...payload }),
+      }
+    ),
+
+  toggleMasterChallengeGroupStatus: (
+    challengeId: string,
+    groupId: string,
+    status: 'ACTIVE' | 'INACTIVE'
+  ) =>
+    request<{ success: boolean; group: MasterChallengeGroup }>(
+      '/api/master-challenges/manage',
+      {
+        method: 'POST',
+        body: JSON.stringify({ action: 'toggle-group-status', challengeId, groupId, status }),
+      }
+    ),
+};

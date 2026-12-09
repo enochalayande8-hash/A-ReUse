@@ -1,6 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useAuth } from '../services/auth/AuthContext';
-import { Challenge } from '../types';
+import { Challenge, MasterChallengeRegistration, ProofSubmission } from '../types';
+import { api } from '../services/api';
+import { fetchMyMasterChallengeRegistrationsFromFirestore } from '../services/firebase/firestoreService';
 import { FormattedDescription } from '../components/FormattedDescription';
 import { StartChallengeNoticeModal } from '../components/StartChallengeNoticeModal';
 import {
@@ -10,7 +12,10 @@ import {
   getChallengeRemainingLabel,
   isUserEligibleForChallenge,
   formatEligibleCategoriesLabel,
+  getChallengeButtonState,
+  isMasterChallenge,
 } from '../utils/challengeUtils';
+import { getDailyEnvironmentalFact } from '../utils/environmentalEducation';
 import {
   ShoppingBag,
   Trash2,
@@ -26,10 +31,13 @@ import {
   Clock,
   AlertCircle,
   Scale,
+  Flame,
+  RefreshCw,
 } from 'lucide-react';
 
 interface HomeDashboardProps {
   challenges?: Challenge[];
+  userSubmissions?: ProofSubmission[];
   onNavigate: (tab: string) => void;
   onSelectChallengeForProof?: (challengeId: string) => void;
   onNavigateToPeerReview?: () => void;
@@ -39,6 +47,7 @@ interface HomeDashboardProps {
 
 export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   challenges = [],
+  userSubmissions = [],
   onNavigate,
   onSelectChallengeForProof,
   onNavigateToPeerReview,
@@ -48,21 +57,63 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   const { user, isAuthenticated } = useAuth();
   const [eligibilityError, setEligibilityError] = useState<string | null>(null);
   const [pendingNoticeChallenge, setPendingNoticeChallenge] = useState<Challenge | null>(null);
+  const [factOffset, setFactOffset] = useState(0);
+  const [masterRegs, setMasterRegs] = useState<MasterChallengeRegistration[]>([]);
   const safeChallenges = Array.isArray(challenges) ? challenges : [];
+  const dailyFact = getDailyEnvironmentalFact(factOffset);
+
+  useEffect(() => {
+    if (!isAuthenticated || !user?.id) {
+      setMasterRegs([]);
+      return;
+    }
+    let cancelled = false;
+    api
+      .getMyMasterChallengeRegistrations()
+      .then((res) => {
+        if (!cancelled) setMasterRegs(res.registrations || []);
+      })
+      .catch(async () => {
+        const fsRegs = await fetchMyMasterChallengeRegistrationsFromFirestore(user.id).catch(() => []);
+        if (!cancelled) setMasterRegs(fsRegs);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated, user?.id]);
 
   const activeChallenge = safeChallenges.find((c) => isChallengeActive(c));
   const expiringSoon = activeChallenge ? isChallengeExpiringSoon(activeChallenge) : false;
+  const challengeCta = getChallengeButtonState(activeChallenge, user, userSubmissions);
 
   const hasVerifiedActivity =
     (user?.verifiedActionsCount || 0) > 0 ||
     (user?.verifiedPoints || 0) > 0 ||
     (user?.verifiedBagsAvoided || 0) > 0;
 
+  const activeStreak = Math.max(user?.streakCount || 0, user?.verifiedActionsCount || 0);
+
   const handleParticipateInChallenge = (challenge: Challenge) => {
     setEligibilityError(null);
+    if (challengeCta.action === 'VIEW_STATUS') {
+      onNavigate('proof');
+      return;
+    }
+    if (challengeCta.action === 'COMPLETE_REVIEWS') {
+      if (onNavigateToPeerReview) onNavigateToPeerReview();
+      else onNavigate('challenge');
+      return;
+    }
     if (isAuthenticated && !isUserEligibleForChallenge(user, challenge)) {
       setEligibilityError(INELIGIBLE_CHALLENGE_MESSAGE);
       return;
+    }
+    if (isMasterChallenge(challenge)) {
+      const hasReg = masterRegs.some((r) => r.challengeId === challenge.id);
+      if (!hasReg) {
+        onNavigate('challenge');
+        return;
+      }
     }
     if (challenge.peerReviewEnabled === true) {
       setPendingNoticeChallenge(challenge);
@@ -191,6 +242,11 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                 <Clock className="w-3 h-3" />
                 <span>{getChallengeRemainingLabel(activeChallenge)}</span>
               </span>
+              {isMasterChallenge(activeChallenge) && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#40281d] text-[#f4df9e] border border-[#e8ce82]">
+                  <span>Master Challenge</span>
+                </span>
+              )}
               {activeChallenge.peerReviewEnabled === true && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#f4df9e]/70 text-[#5c463b] border border-[#e8ce82]">
                   <Scale className="w-3 h-3 text-[#8b6508]" />
@@ -239,13 +295,21 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
 
-              <button
-                onClick={() => handleParticipateInChallenge(activeChallenge)}
-                className="px-4 py-2.5 rounded-xl bg-[#40281d] text-[#fffdf8] text-xs font-bold hover:bg-[#523325] transition-all flex items-center gap-1.5 shadow-xs cursor-pointer active:scale-98"
-              >
-                <UploadCloud className="w-3.5 h-3.5 text-[#e2a72e]" />
-                <span>Start Challenge</span>
-              </button>
+              <div className="flex flex-col items-end gap-1">
+                <button
+                  disabled={challengeCta.disabled}
+                  onClick={() => handleParticipateInChallenge(activeChallenge)}
+                  className="px-4 py-2.5 rounded-xl bg-[#40281d] text-[#fffdf8] text-xs font-bold hover:bg-[#523325] disabled:opacity-50 transition-all flex items-center gap-1.5 shadow-xs cursor-pointer active:scale-98"
+                >
+                  <UploadCloud className="w-3.5 h-3.5 text-[#e2a72e]" />
+                  <span>{challengeCta.label}</span>
+                </button>
+                {challengeCta.helperText && (
+                  <span className="text-[10px] font-semibold text-[#8b6508]">
+                    {challengeCta.helperText}
+                  </span>
+                )}
+              </div>
             </div>
           </div>
         ) : (
@@ -282,10 +346,18 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           </div>
 
           {hasVerifiedActivity && (
-            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#dce8d8] text-[#365646] text-[11px] font-bold border border-[#c4d9bf]">
-              <CheckCircle className="w-3 h-3 text-[#46705b]" />
-              <span>Verified Active</span>
-            </span>
+            <div className="flex items-center gap-1.5 flex-wrap justify-end">
+              {activeStreak >= 2 && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#f4df9e]/80 text-[#694c03] text-[11px] font-bold border border-[#e8ce82]">
+                  <Flame className="w-3 h-3 text-[#8b6508]" />
+                  <span>{activeStreak}-Action Streak</span>
+                </span>
+              )}
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#dce8d8] text-[#365646] text-[11px] font-bold border border-[#c4d9bf]">
+                <CheckCircle className="w-3 h-3 text-[#46705b]" />
+                <span>Verified Active</span>
+              </span>
+            </div>
           )}
         </div>
 
@@ -393,12 +465,28 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           <div className="w-9 h-9 rounded-2xl bg-[#dce8d8] text-[#46705b] flex items-center justify-center flex-shrink-0 mt-0.5">
             <Leaf className="w-4 h-4" />
           </div>
-          <div className="flex-1 min-w-0">
-            <h4 className="text-xs font-bold text-[#40281d] uppercase tracking-wider">
-              Stay Aware: Everyday Impact
-            </h4>
-            <p className="text-xs text-[#5c463b] mt-1 leading-relaxed">
-              A single reusable shopping bag eliminates an average of 10 disposable bags per trip and prevents 150–330 grams of CO₂ emissions. Every action you log creates lasting community awareness.
+          <div className="flex-1 min-w-0 space-y-1.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <h4 className="text-xs font-bold text-[#40281d] uppercase tracking-wider">
+                Stay Aware: {dailyFact.source} Insight
+              </h4>
+              <button
+                type="button"
+                onClick={() => setFactOffset((prev) => prev + 1)}
+                className="inline-flex items-center gap-1 text-[10px] font-bold text-[#8b6508] hover:text-[#40281d] cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Next Fact</span>
+              </button>
+            </div>
+            <p className="text-xs text-[#5c463b] leading-relaxed">
+              {dailyFact.fact}
+            </p>
+            <p className="text-[11px] text-[#365646] bg-[#dce8d8]/50 border border-[#c4d9bf] rounded-xl px-2.5 py-1.5">
+              <strong>Practical Tip:</strong> {dailyFact.actionTip}
+            </p>
+            <p className="text-[10px] text-[#78675e]">
+              Source: {dailyFact.citationTitle}
             </p>
           </div>
         </div>

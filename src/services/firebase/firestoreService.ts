@@ -33,13 +33,26 @@ import {
   PeerReviewVote,
   PeerReviewQueueItem,
   PointsTransaction,
+  ConnectComment,
+  MasterChallengeGroup,
+  MasterChallengeRegistration,
 } from '../../types';
 import {
   computeSevenDayEndDate,
   isChallengeExpired,
   isChallengeExpiringSoon,
   getChallengeRemainingLabel,
+  isMasterChallenge,
 } from '../../utils/challengeUtils';
+import {
+  classifyFirestoreError,
+  clearFirestoreServiceStatus,
+  FirestoreOperationError,
+  formatFirestoreErrorMessage,
+  isTransientOrQuotaFirestoreError,
+  logStructuredFirestoreError,
+  reportFirestoreError,
+} from '../../utils/firestoreErrors';
 
 function warnFirestore(context: string, error: unknown) {
   console.warn(`[Firestore] ${context}:`, error);
@@ -202,9 +215,19 @@ export async function fetchImpactSettingsFromFirestore(): Promise<ImpactSettings
 
 export async function saveUserToFirestore(user: User): Promise<void> {
   if (!db || !user?.id) return;
+  const userRef = doc(db, 'users', user.id);
+  let existingSnap;
   try {
-    const userRef = doc(db, 'users', user.id);
-    const existingSnap = await getDoc(userRef).catch(() => null);
+    existingSnap = await getDoc(userRef);
+    clearFirestoreServiceStatus();
+  } catch (readErr) {
+    reportFirestoreError(readErr, 'saveUserToFirestore.getDoc');
+    logStructuredFirestoreError(readErr, 'get', `users/${user.id}`, auth?.currentUser?.uid);
+    // Critical guard: never treat a failed read (quota/unavailable/offline) as non-existent doc
+    return;
+  }
+
+  try {
     const cleanEmail = (user.email || auth?.currentUser?.email || '').toLowerCase().trim().slice(0, 120);
     const validRole = VALID_USER_ROLE_SET.has(user.role) ? user.role : 'REGISTERED_USER';
     const validCategory =
@@ -212,7 +235,7 @@ export async function saveUserToFirestore(user: User): Promise<void> {
         ? user.membershipCategory
         : undefined;
 
-    if (!existingSnap || !existingSnap.exists()) {
+    if (!existingSnap.exists()) {
       const safeFullName =
         user.fullName && user.fullName.trim()
           ? user.fullName.trim().slice(0, 100)
@@ -365,7 +388,21 @@ export async function updateUserProfileFieldsInFirestore(
   if (!db || !userId) throw new Error('Database or user identifier unavailable.');
 
   const userRef = doc(db, 'users', userId);
-  const existingSnap = await getDoc(userRef);
+  let existingSnap;
+  try {
+    existingSnap = await getDoc(userRef);
+    clearFirestoreServiceStatus();
+  } catch (readErr: any) {
+    reportFirestoreError(readErr, 'updateUserProfileFieldsInFirestore.getDoc');
+    logStructuredFirestoreError(readErr, 'get', `users/${userId}`, auth?.currentUser?.uid);
+    const cat = classifyFirestoreError(readErr);
+    throw new FirestoreOperationError(formatFirestoreErrorMessage(readErr), cat, {
+      code: readErr?.code,
+      operation: 'get',
+      path: `users/${userId}`,
+      cause: readErr,
+    });
+  }
   const cleanEmail = (fallbackUser?.email || auth?.currentUser?.email || '').toLowerCase().trim().slice(0, 120);
   const validFallbackRole =
     fallbackUser?.role && VALID_USER_ROLE_SET.has(fallbackUser.role) ? fallbackUser.role : 'REGISTERED_USER';
@@ -497,7 +534,20 @@ export async function updateUserProfileFieldsInFirestore(
 
   safePayload.updatedAt = new Date().toISOString();
 
-  await updateDoc(userRef, stripOversizedDataUrls(safePayload));
+  try {
+    await updateDoc(userRef, stripOversizedDataUrls(safePayload));
+    clearFirestoreServiceStatus();
+  } catch (writeErr: any) {
+    reportFirestoreError(writeErr, 'updateUserProfileFieldsInFirestore.updateDoc');
+    logStructuredFirestoreError(writeErr, 'update', `users/${userId}`, auth?.currentUser?.uid);
+    const cat = classifyFirestoreError(writeErr);
+    throw new FirestoreOperationError(formatFirestoreErrorMessage(writeErr), cat, {
+      code: writeErr?.code,
+      operation: 'update',
+      path: `users/${userId}`,
+      cause: writeErr,
+    });
+  }
 }
 
 function mergeDuplicateUserRecords(records: User[], preferredTermsVersion?: string): User | null {
@@ -573,12 +623,24 @@ export async function getUserByEmailFromFirestore(
   const cleanEmail = email.toLowerCase().trim();
   try {
     const snap = await getDocs(query(collection(db, 'users'), where('email', '==', cleanEmail), limit(10)));
+    clearFirestoreServiceStatus();
     if (!snap.empty) {
       const docs = snap.docs.map((d) => ({ id: d.id, ...d.data() } as User));
       return mergeDuplicateUserRecords(docs, preferredTermsVersion);
     }
     return null;
-  } catch (err) {
+  } catch (err: any) {
+    reportFirestoreError(err, 'getUserByEmailFromFirestore');
+    logStructuredFirestoreError(err, 'list', 'users', auth?.currentUser?.uid);
+    const cat = classifyFirestoreError(err);
+    if (isTransientOrQuotaFirestoreError(err) || cat === 'PERMISSION_DENIED') {
+      throw new FirestoreOperationError(formatFirestoreErrorMessage(err), cat, {
+        code: err?.code,
+        operation: 'list',
+        path: 'users',
+        cause: err,
+      });
+    }
     warnFirestore('getUserByEmail error', err);
     return null;
   }
@@ -990,13 +1052,21 @@ export async function getUserFromFirestore(userId: string): Promise<User | null>
   try {
     const userRef = doc(db, 'users', userId);
     const snap = await getDoc(userRef);
+    clearFirestoreServiceStatus();
     if (snap.exists()) {
       return { id: snap.id, ...snap.data() } as User;
     }
     return null;
-  } catch (err) {
-    warnFirestore('getUser error', err);
-    return null;
+  } catch (err: any) {
+    reportFirestoreError(err, 'getUserFromFirestore');
+    logStructuredFirestoreError(err, 'get', `users/${userId}`, auth?.currentUser?.uid);
+    const cat = classifyFirestoreError(err);
+    throw new FirestoreOperationError(formatFirestoreErrorMessage(err), cat, {
+      code: err?.code,
+      operation: 'get',
+      path: `users/${userId}`,
+      cause: err,
+    });
   }
 }
 
@@ -1072,6 +1142,19 @@ export async function createSubmissionInFirestore(submission: ProofSubmission): 
       'peerReviewApprovalCount',
       'peerReviewRejectionCount',
       'calculatedPeerPoints',
+      'peerReviewAvailabilityWaitStartedAt',
+      'peerReviewAvailabilityReleasedAt',
+      'peerReviewFallbackApplied',
+      'peerReviewFallbackAppliedAt',
+      'editedAt',
+      'editCount',
+      'editHistory',
+      'lastSubmittedAt',
+      'integrityFlag',
+      'evidenceFingerprintId',
+      'isMasterChallenge',
+      'masterGroupId',
+      'masterGroupName',
     ];
     for (const key of optionalFields) {
       if (submission[key] !== undefined) {
@@ -1136,8 +1219,13 @@ export async function sweepChallengeExpirationsInFirestore(challengesList?: Chal
   const updatedList: Challenge[] = [];
 
   for (const ch of list) {
-    const startMs = new Date(ch.startDate).getTime();
-    const sevenDayEnd = ch.startDate ? computeSevenDayEndDate(ch.startDate) : ch.endDate;
+    const isMaster = isMasterChallenge(ch);
+    const startMs = typeof ch.startAtMs === 'number' ? ch.startAtMs : new Date(ch.startDate).getTime();
+    const effectiveEndDate = isMaster
+      ? ch.endDate
+      : ch.startDate
+      ? computeSevenDayEndDate(ch.startDate)
+      : ch.endDate;
     let nextStatus = ch.status;
     const cycleKey = `${ch.id}_${ch.renewalCount || 0}`;
 
@@ -1150,7 +1238,7 @@ export async function sweepChallengeExpirationsInFirestore(challengesList?: Chal
             doc(db, 'challenges', ch.id),
             {
               status: 'COMPLETED',
-              endDate: sevenDayEnd,
+              ...(isMaster ? {} : { endDate: effectiveEndDate }),
               expiredAt: new Date(now).toISOString(),
             },
             { merge: true }
@@ -1160,7 +1248,9 @@ export async function sweepChallengeExpirationsInFirestore(challengesList?: Chal
             id: `notif_ALL_chal_expired_${ch.id}_${ch.renewalCount || 0}`,
             userId: 'ALL',
             title: `Challenge Ended: ${ch.title}`,
-            message: `The 7-day challenge "${ch.title}" has ended and moved to challenge history.`,
+            message: isMaster
+              ? `The Master Challenge "${ch.title}" has ended and moved to challenge history.`
+              : `The 7-day challenge "${ch.title}" has ended and moved to challenge history.`,
             type: 'CHALLENGE_EXPIRED',
             read: false,
             createdAt: new Date(now).toISOString(),
@@ -1176,7 +1266,7 @@ export async function sweepChallengeExpirationsInFirestore(challengesList?: Chal
           sweptChallengeCycleKeys.add(`act_${cycleKey}`);
           await setDoc(
             doc(db, 'challenges', ch.id),
-            { status: 'ACTIVE', endDate: sevenDayEnd },
+            { status: 'ACTIVE', ...(isMaster ? {} : { endDate: effectiveEndDate }) },
             { merge: true }
           ).catch(() => {});
         }
@@ -1194,7 +1284,9 @@ export async function sweepChallengeExpirationsInFirestore(challengesList?: Chal
           id: `notif_ALL_chal_expiring_${ch.id}_${ch.renewalCount || 0}`,
           userId: 'ALL',
           title: `Challenge Ending Soon: ${ch.title} ⏳`,
-          message: `"${ch.title}" expires in ${remaining}. Submit your verified proof before the 7-day window closes!`,
+          message: isMaster
+            ? `"${ch.title}" expires in ${remaining}. Submit your verified proof before it closes!`
+            : `"${ch.title}" expires in ${remaining}. Submit your verified proof before the 7-day window closes!`,
           type: 'CHALLENGE_EXPIRING_SOON',
           read: false,
           createdAt: new Date(now).toISOString(),
@@ -1208,7 +1300,7 @@ export async function sweepChallengeExpirationsInFirestore(challengesList?: Chal
 
     updatedList.push({
       ...ch,
-      endDate: sevenDayEnd,
+      endDate: effectiveEndDate,
       status: nextStatus,
     });
   }
@@ -1220,12 +1312,23 @@ export async function saveChallengeToFirestore(challenge: Challenge): Promise<vo
   if (!db || !challenge?.id) return;
   try {
     const startIso = challenge.startDate || new Date().toISOString();
-    const sevenDayEnd = computeSevenDayEndDate(startIso);
+    const isMaster = isMasterChallenge(challenge);
+    const resolvedEnd = isMaster
+      ? challenge.endDate || new Date(Date.parse(startIso) + 86400000).toISOString()
+      : computeSevenDayEndDate(startIso);
     const cRef = doc(db, 'challenges', challenge.id);
     const sanitized = stripUndefinedFields({
       ...challenge,
       startDate: startIso,
-      endDate: sevenDayEnd,
+      endDate: resolvedEnd,
+      ...(isMaster
+        ? {
+            isMasterChallenge: true,
+            challengeType: 'MASTER',
+            startAtMs: challenge.startAtMs ?? Date.parse(startIso),
+            endAtMs: challenge.endAtMs ?? Date.parse(resolvedEnd),
+          }
+        : {}),
       peerReviewEnabled: challenge.peerReviewEnabled === true,
     });
     await setDoc(cRef, sanitized, { merge: true });
@@ -1287,6 +1390,9 @@ export async function renewChallengeInFirestore(
     if (!snap.exists()) return null;
 
     const current = { id: snap.id, ...snap.data() } as Challenge;
+    if (isMasterChallenge(current)) {
+      throw new Error('Master Challenges use configured start and expiration dates rather than 7-day renewals.');
+    }
     const nowIso = new Date().toISOString();
     const nextEnd = computeSevenDayEndDate(nowIso);
     const nextRenewalCount = (current.renewalCount || 0) + 1;
@@ -1500,6 +1606,58 @@ export async function deleteCommunityPostFromFirestore(postId: string): Promise<
     return true;
   } catch (err) {
     console.warn('[Firestore] deleteCommunityPostFromFirestore error:', err);
+    return false;
+  }
+}
+
+export async function fetchPostCommentsFromFirestore(postId: string): Promise<ConnectComment[]> {
+  if (!db || !postId) return [];
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'communityPosts', postId, 'comments'), limit(150))
+    );
+    return snap.docs
+      .map((d) => ({ id: d.id, postId, ...d.data() } as ConnectComment))
+      .sort((a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime());
+  } catch (err) {
+    warnFirestore('fetchPostComments error', err);
+    return [];
+  }
+}
+
+export async function addPostCommentInFirestore(
+  postId: string,
+  comment: ConnectComment
+): Promise<ConnectComment> {
+  if (!db || !postId || !comment?.id) {
+    throw new Error('Database or comment data unavailable.');
+  }
+  const commentRef = doc(db, 'communityPosts', postId, 'comments', comment.id);
+  const cleanComment = stripOversizedDataUrls(
+    stripUndefinedFields({
+      ...comment,
+      postId,
+      content: comment.content.trim().slice(0, 2000),
+      createdAt: comment.createdAt || new Date().toISOString(),
+    })
+  ) as ConnectComment;
+
+  await setDoc(commentRef, cleanComment);
+  invalidateFirestoreCache('communityPosts');
+  return cleanComment;
+}
+
+export async function deletePostCommentInFirestore(
+  postId: string,
+  commentId: string
+): Promise<boolean> {
+  if (!db || !postId || !commentId) return false;
+  try {
+    await deleteDoc(doc(db, 'communityPosts', postId, 'comments', commentId));
+    invalidateFirestoreCache('communityPosts');
+    return true;
+  } catch (err) {
+    console.warn('[Firestore] deletePostComment error:', err);
     return false;
   }
 }
@@ -1901,6 +2059,10 @@ export async function reviewSubmissionInFirestore(
         reviewData.isOverride || (isChallengeSubmission && currentSub.peerReviewEnabled)
       );
 
+      if (shouldMarkOverridden && !cleanNote) {
+        throw new Error('An explanation note is required when overriding a peer-reviewed submission.');
+      }
+
       const overrideRecord = shouldMarkOverridden
         ? [
             ...(currentSub.overrideHistory || []),
@@ -1908,6 +2070,7 @@ export async function reviewSubmissionInFirestore(
               adminId: actorId,
               adminEmail: actorEmail,
               adminName: reviewerDisplayName,
+              adminRole: reviewerUser?.role || 'ADMIN',
               previousStatus: currentSub.status,
               newStatus: reviewData.status,
               previousPoints: prevCreditedPoints,
@@ -2113,6 +2276,40 @@ function stripUndefinedFields<T extends Record<string, any>>(obj: T): Record<str
   return cleaned;
 }
 
+export async function fetchMyMasterChallengeRegistrationsFromFirestore(
+  userId?: string
+): Promise<MasterChallengeRegistration[]> {
+  const activeUid = auth?.currentUser?.uid || userId || '';
+  if (!db || !activeUid) return [];
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'masterChallengeRegistrations'), where('userId', '==', activeUid), limit(100))
+    );
+    return snap.docs.map((d) => ({ id: d.id, ...d.data() } as MasterChallengeRegistration));
+  } catch (err) {
+    warnFirestore('fetchMyMasterChallengeRegistrations error', err);
+    return [];
+  }
+}
+
+export async function fetchMasterChallengeGroupsFromFirestore(
+  challengeId?: string
+): Promise<MasterChallengeGroup[]> {
+  if (!db) return [];
+  try {
+    const q = challengeId
+      ? query(collection(db, 'masterChallengeGroups'), where('challengeId', '==', challengeId), limit(200))
+      : query(collection(db, 'masterChallengeGroups'), limit(300));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => ({ id: d.id, ...d.data() } as MasterChallengeGroup))
+      .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+  } catch (err) {
+    warnFirestore('fetchMasterChallengeGroups error', err);
+    return [];
+  }
+}
+
 export async function fetchPeerReviewQueueFromFirestore(
   userId: string,
   challengeId?: string,
@@ -2151,14 +2348,23 @@ export async function fetchPeerReviewQueueFromFirestore(
       limit(50)
     );
 
-    const [peerSnap, personalSnap, ownSnap, reviewsSnap, challengesList, usersList] = await Promise.all([
-      getDocs(peerEnabledQuery).catch(() => ({ docs: [] })),
-      getDocs(personalSubsQuery).catch(() => ({ docs: [] })),
-      getDocs(ownSubsQuery).catch(() => ({ docs: [] })),
-      getDocs(query(collection(db, 'peerReviews'), limit(150))).catch(() => ({ docs: [] })),
-      fetchChallengesFromFirestore().catch(() => [] as Challenge[]),
-      fetchRegisteredUsersFromFirestore().catch(() => [] as User[]),
-    ]);
+    const [peerSnap, personalSnap, ownSnap, reviewsSnap, challengesList, usersList, myMasterRegs] =
+      await Promise.all([
+        getDocs(peerEnabledQuery).catch(() => ({ docs: [] })),
+        getDocs(personalSubsQuery).catch(() => ({ docs: [] })),
+        getDocs(ownSubsQuery).catch(() => ({ docs: [] })),
+        getDocs(query(collection(db, 'peerReviews'), limit(150))).catch(() => ({ docs: [] })),
+        fetchChallengesFromFirestore().catch(() => [] as Challenge[]),
+        fetchRegisteredUsersFromFirestore().catch(() => [] as User[]),
+        fetchMyMasterChallengeRegistrationsFromFirestore(activeUid).catch(() => [] as MasterChallengeRegistration[]),
+      ]);
+
+    const myMasterRegByChallenge = new Map<string, MasterChallengeRegistration>();
+    myMasterRegs.forEach((reg) => {
+      if (reg.challengeId) {
+        myMasterRegByChallenge.set(reg.challengeId, reg);
+      }
+    });
 
     const userById = new Map<string, User>();
     const userByEmail = new Map<string, User>();
@@ -2201,7 +2407,7 @@ export async function fetchPeerReviewQueueFromFirestore(
       };
     }
 
-    // Queue: other users' peer-review challenge submissions (<5) AND personal activity submissions (<1)
+    // Queue: other users' peer-review challenge submissions (prioritize <5 first, still allow >5!) AND personal activity submissions (<1)
     const eligibleToReview = allSubs
       .filter((s) => {
         if (isOwnSub(s)) return false; // cannot review own submission
@@ -2219,7 +2425,13 @@ export async function fetchPeerReviewQueueFromFirestore(
           const ch = challengeMap.get(s.challengeId || '');
           if (!s.peerReviewEnabled || !s.challengeId || ch?.peerReviewEnabled !== true) return false;
           if (challengeId && s.challengeId !== challengeId) return false;
-          if (completed >= 5) return false;
+          if (isMasterChallenge(ch) || s.isMasterChallenge === true) {
+            const myReg = myMasterRegByChallenge.get(s.challengeId);
+            if (!myReg || !s.masterGroupId || myReg.groupRecordId === s.masterGroupId) {
+              return false;
+            }
+          }
+          // Allow reviewing even after 5 peer reviews (prioritized after under-5 submissions)
         }
 
         const alreadyVoted =
@@ -2230,6 +2442,9 @@ export async function fetchPeerReviewQueueFromFirestore(
       .sort((a, b) => {
         const countA = a.peerReviewCompletedCount ?? (a.peerReviewVotes?.length || 0);
         const countB = b.peerReviewCompletedCount ?? (b.peerReviewVotes?.length || 0);
+        const under5A = countA < 5 ? 0 : 1;
+        const under5B = countB < 5 ? 0 : 1;
+        if (under5A !== under5B) return under5A - under5B;
         if (countA !== countB) return countA - countB;
         return new Date(a.submittedAt || 0).getTime() - new Date(b.submittedAt || 0).getTime();
       });
@@ -2311,10 +2526,37 @@ export async function submitPeerReviewInFirestore(
     (!targetPreData.challengeId && targetPreData.submissionCategory !== 'CHALLENGE');
   const challengeId = isPersonalSub ? '' : targetPreData.challengeId || '';
 
+  let reviewerMasterGroupId: string | null = null;
+  let isMasterChallengeSub = targetPreData.isMasterChallenge === true;
+
   if (!isPersonalSub && challengeId) {
     const chSnap = await getDoc(doc(db, 'challenges', challengeId)).catch(() => null);
-    if (chSnap?.exists() && chSnap.data()?.peerReviewEnabled !== true) {
-      throw new Error('Peer review has been switched to Admin Review mode for this challenge.');
+    if (chSnap?.exists()) {
+      const chData = chSnap.data() as Challenge;
+      if (chData.peerReviewEnabled !== true) {
+        throw new Error('Peer review has been switched to Admin Review mode for this challenge.');
+      }
+      if (isMasterChallenge(chData)) {
+        isMasterChallengeSub = true;
+      }
+    }
+    if (isMasterChallengeSub) {
+      const regSnap = await getDoc(
+        doc(db, 'masterChallengeRegistrations', `${challengeId}_${reviewerUid}`)
+      ).catch(() => null);
+      if (!regSnap?.exists()) {
+        throw new Error(
+          'You must register with a Secret Group ID for this Master Challenge before reviewing submissions.'
+        );
+      }
+      reviewerMasterGroupId = String(regSnap.data()?.groupRecordId || '');
+      if (
+        !reviewerMasterGroupId ||
+        !targetPreData.masterGroupId ||
+        reviewerMasterGroupId === targetPreData.masterGroupId
+      ) {
+        throw new Error('You cannot review submissions from members of your own group.');
+      }
     }
   }
 
@@ -2324,7 +2566,8 @@ export async function submitPeerReviewInFirestore(
           query(
             collection(db, 'peerReviews'),
             where('challengeId', '==', challengeId),
-            where('reviewerId', '==', targetPreData.userId)
+            where('reviewerId', '==', targetPreData.userId),
+            limit(100)
           )
         ).catch(() => ({ docs: [] }))
       : Promise.resolve({ docs: [] }),
@@ -2333,7 +2576,8 @@ export async function submitPeerReviewInFirestore(
           query(
             collection(db, 'peerReviews'),
             where('challengeId', '==', challengeId),
-            where('reviewerId', '==', reviewerUid)
+            where('reviewerId', '==', reviewerUid),
+            limit(100)
           )
         ).catch(() => ({ docs: [] }))
       : Promise.resolve({ docs: [] }),
@@ -2342,7 +2586,8 @@ export async function submitPeerReviewInFirestore(
           query(
             collection(db, 'submissions'),
             where('challengeId', '==', challengeId),
-            where('userId', '==', reviewerUid)
+            where('userId', '==', reviewerUid),
+            limit(50)
           )
         ).catch(() => ({ docs: [] }))
       : Promise.resolve({ docs: [] }),
@@ -2409,6 +2654,13 @@ export async function submitPeerReviewInFirestore(
     if (!txIsPersonal && !currentSub.peerReviewEnabled) {
       throw new Error('Peer review is not enabled for this challenge.');
     }
+    if (
+      !txIsPersonal &&
+      (isMasterChallengeSub || currentSub.isMasterChallenge === true) &&
+      (!reviewerMasterGroupId || !currentSub.masterGroupId || reviewerMasterGroupId === currentSub.masterGroupId)
+    ) {
+      throw new Error('You cannot review submissions from members of your own group.');
+    }
     if (currentSub.peerReviewStatus === 'OVERRIDDEN') {
       throw new Error('This submission was already finalized by an administrator override.');
     }
@@ -2420,9 +2672,8 @@ export async function submitPeerReviewInFirestore(
       if (currentSub.status !== 'PENDING' || currentVotes.length >= 1) {
         throw new Error('This personal activity submission has already been reviewed.');
       }
-    } else if (currentVotes.length >= 5) {
-      throw new Error('This submission has already reached the maximum of 5 peer reviews.');
     }
+    // Challenge submissions can accept > 5 peer reviews (all extra reviews remain eligible and scored proportionally)
 
     const nowIso = new Date().toISOString();
     const trimmedComment = comment ? comment.trim() : '';
@@ -2634,10 +2885,10 @@ export async function submitPeerReviewInFirestore(
           }
 
           submitterNotif = {
-            title: completedCount === 5 ? 'Peer Review Score Updated' : 'Challenge Points Awarded! 🎉',
+            title: completedCount >= 5 && prevCreditedPoints > 0 ? 'Peer Review Score Updated' : 'Challenge Points Awarded! 🎉',
             message:
-              completedCount === 5 && prevCreditedPoints > 0
-                ? `${reviewerDisplayName} (with ${reviewerNamesFormatted}) reviewed your submission (${approvalCount}/5 approvals), adjusting your score to ${calculatedPeerPoints} pts.`
+              completedCount >= 5 && prevCreditedPoints > 0
+                ? `${reviewerDisplayName} (with ${reviewerNamesFormatted}) reviewed your submission (${approvalCount}/${completedCount} approvals), adjusting your score to ${calculatedPeerPoints} pts.`
                 : `${reviewerNamesFormatted} reviewed your challenge submission (${approvalCount}/${completedCount} approvals) and earned ${calculatedPeerPoints} points!`,
             type: 'POINTS_AWARDED',
             linkTab: 'rank',
@@ -2844,7 +3095,176 @@ export async function submitPeerReviewInFirestore(
       ? `Personal activity peer review recorded (${decision === 'APPROVE' ? `approved +${personalDefaultPoints} pts` : 'not approved'}).`
       : releasedCount > 0
       ? `Review recorded! You reached 5 reviews and unlocked your held challenge points.`
+      : reviewerNewObligationCount > 5
+      ? `Extra peer review recorded (${reviewerNewObligationCount} completed in this challenge — earns badge & community credit!).`
       : `Peer review submitted (${reviewerNewObligationCount}/5 completed in this challenge).`,
+  };
+}
+
+export async function editSubmissionInFirestore(
+  submissionId: string,
+  updates: {
+    actionType?: ProofSubmission['actionType'];
+    description: string;
+    evidenceUrl?: string;
+    proofImageUrl?: string;
+    videoUrl?: string;
+    mediaType?: 'image' | 'video';
+    cloudinaryPublicId?: string;
+  },
+  ownerUser: User
+): Promise<{ submission: ProofSubmission; reversedPoints: number; message: string }> {
+  if (!db || !submissionId || !ownerUser?.id) {
+    throw new Error('Authentication and submission ID are required.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const subRef = doc(db, 'submissions', submissionId);
+  const ownerUid = auth?.currentUser?.uid || ownerUser.id;
+  const userRef = doc(db, 'users', ownerUid);
+
+  const txRes = await runTransaction(db, async (transaction) => {
+    const [subSnap, userSnap] = await Promise.all([
+      transaction.get(subRef),
+      transaction.get(userRef),
+    ]);
+    if (!subSnap.exists()) throw new Error('Submission not found.');
+    const currentSub = { id: subSnap.id, ...subSnap.data() } as ProofSubmission;
+
+    const ownerIds = new Set([ownerUid, ownerUser.id, ownerUser.firebaseUid].filter(Boolean));
+    if (!ownerIds.has(currentSub.userId)) {
+      throw new Error('Forbidden. You can only edit your own submissions.');
+    }
+
+    const prevCredited = Number(
+      currentSub.creditedPoints ??
+        (currentSub.status === 'APPROVED' ? currentSub.pointsAwarded || 0 : 0)
+    );
+    const prevActions = Number(currentSub.actionCredited ?? (currentSub.status === 'APPROVED' ? 1 : 0));
+    const prevBags = Number(currentSub.bagsCountCredited ?? (currentSub.status === 'APPROVED' ? currentSub.bagsAvoided || 0 : 0));
+    const prevReusable = Number(
+      currentSub.reusableUsesCredited ??
+        (currentSub.status === 'APPROVED' && currentSub.actionType === 'USED_REUSABLE_BAG' ? 1 : 0)
+    );
+    const prevCo2Min = Number(currentSub.co2eMinCredited ?? (currentSub.status === 'APPROVED' ? currentSub.co2eGramsMin || 0 : 0));
+    const prevCo2Max = Number(currentSub.co2eMaxCredited ?? (currentSub.status === 'APPROVED' ? currentSub.co2eGramsMax || 0 : 0));
+
+    const editRecord = stripUndefinedFields({
+      editedAt: nowIso,
+      editorId: ownerUid,
+      previousDescription: currentSub.description,
+      previousActionType: currentSub.actionType,
+      previousEvidenceUrl: currentSub.evidenceUrl,
+      previousProofImageUrl: currentSub.proofImageUrl,
+      previousVideoUrl: currentSub.videoUrl,
+      previousMediaType: currentSub.mediaType,
+      previousStatus: currentSub.status,
+      previousPoints: prevCredited,
+      resetReviewsCount: currentSub.peerReviewCompletedCount || 0,
+      note: 'Edited by submitter; prior reviews and awarded points reset for re-verification.',
+    });
+
+    const isPersonal =
+      currentSub.submissionCategory === 'PERSONAL' ||
+      (!currentSub.challengeId && currentSub.submissionCategory !== 'CHALLENGE');
+    const isPeer = isPersonal || currentSub.peerReviewEnabled === true;
+
+    const nextMediaType = updates.mediaType || currentSub.mediaType || 'image';
+    const nextEvidenceUrl = updates.evidenceUrl || currentSub.evidenceUrl;
+
+    const nextSubPayload = stripUndefinedFields({
+      actionType: updates.actionType || currentSub.actionType,
+      description: updates.description.trim(),
+      evidenceUrl: nextEvidenceUrl,
+      mediaType: nextMediaType,
+      proofImageUrl:
+        nextMediaType === 'image' ? updates.proofImageUrl || nextEvidenceUrl : undefined,
+      videoUrl: nextMediaType === 'video' ? updates.videoUrl || nextEvidenceUrl : undefined,
+      cloudinaryPublicId: updates.cloudinaryPublicId ?? currentSub.cloudinaryPublicId,
+      status: 'PENDING',
+      reviewedBy: undefined,
+      reviewerEmail: undefined,
+      reviewedAt: undefined,
+      reviewNote: undefined,
+      peerReviewEnabled: isPeer,
+      peerReviewStatus: isPeer ? 'PENDING_REVIEWS' : 'NOT_APPLICABLE',
+      peerReviewVotes: [],
+      peerReviewCompletedCount: 0,
+      peerReviewApprovalCount: 0,
+      peerReviewRejectionCount: 0,
+      calculatedPeerPoints: 0,
+      peerReviewFallbackApplied: false,
+      pointsEntitlementStatus: 'NONE',
+      creditedPoints: 0,
+      currentPointsEntitlement: 0,
+      pointsAwarded: 0,
+      bagsAvoided: 0,
+      co2eGramsMin: 0,
+      co2eGramsMax: 0,
+      actionCredited: 0,
+      bagsCountCredited: 0,
+      reusableUsesCredited: 0,
+      co2eMinCredited: 0,
+      co2eMaxCredited: 0,
+      deductedPoints:
+        prevCredited > 0
+          ? Number(((currentSub.deductedPoints || 0) + prevCredited).toFixed(2))
+          : currentSub.deductedPoints || 0,
+      editedAt: nowIso,
+      lastSubmittedAt: nowIso,
+      editCount: (currentSub.editCount || 0) + 1,
+      editHistory: [...(currentSub.editHistory || []), editRecord],
+    });
+
+    transaction.update(subRef, stripOversizedDataUrls(nextSubPayload));
+
+    if (userSnap.exists() && (prevCredited > 0 || prevActions > 0)) {
+      const u = userSnap.data() as User;
+      const prevBal = Number(u.verifiedPoints) || 0;
+      const nextBal = Math.max(0, Number((prevBal - prevCredited).toFixed(2)));
+      transaction.update(userRef, {
+        verifiedPoints: nextBal,
+        verifiedActionsCount: Math.max(0, (Number(u.verifiedActionsCount) || 0) - prevActions),
+        verifiedReusableBagUses: Math.max(0, (Number(u.verifiedReusableBagUses) || 0) - prevReusable),
+        verifiedBagsAvoided: Math.max(0, (Number(u.verifiedBagsAvoided) || 0) - prevBags),
+        verifiedCo2eAvoidedGramsMin: Math.max(0, (Number(u.verifiedCo2eAvoidedGramsMin) || 0) - prevCo2Min),
+        verifiedCo2eAvoidedGramsMax: Math.max(0, (Number(u.verifiedCo2eAvoidedGramsMax) || 0) - prevCo2Max),
+        lastEditedSubmissionId: submissionId,
+      });
+      if (prevCredited > 0) {
+        const txId = `tx_edit_rev_${submissionId}_${Date.now()}`;
+        transaction.set(
+          doc(db, 'pointsLedger', txId),
+          stripUndefinedFields({
+            id: txId,
+            userId: currentSub.userId,
+            submissionId,
+            ...(currentSub.challengeId ? { challengeId: currentSub.challengeId } : {}),
+            type: 'REVERSAL',
+            pointsDelta: Number((-prevCredited).toFixed(2)),
+            balanceBefore: prevBal,
+            balanceAfter: nextBal,
+            reason: 'Submission edited by owner; prior points reversed pending re-verification.',
+            actorId: ownerUid,
+            actorEmail: ownerUser.email,
+            createdAt: nowIso,
+          } satisfies PointsTransaction)
+        );
+      }
+    }
+
+    return {
+      submission: { ...currentSub, ...nextSubPayload } as ProofSubmission,
+      reversedPoints: prevCredited,
+    };
+  });
+
+  return {
+    ...txRes,
+    message:
+      txRes.reversedPoints > 0
+        ? `Submission updated and re-queued for verification (${txRes.reversedPoints} previous points reversed).`
+        : 'Submission updated and re-queued for verification.',
   };
 }
 
@@ -3412,6 +3832,14 @@ function normalizeNotificationReadState(
 
 export async function createNotificationInFirestore(notification: AppNotification): Promise<void> {
   if (!db || !notification?.id) return;
+  if (
+    notification.actorUid &&
+    notification.userId !== 'ALL' &&
+    notification.actorUid === notification.userId &&
+    !notification.metadata?.allowSelf
+  ) {
+    return;
+  }
   try {
     const rawDocId = notification.eventKey
       ? `notif_${notification.userId}_${notification.eventKey}`
@@ -3424,11 +3852,11 @@ export async function createNotificationInFirestore(notification: AppNotificatio
         return; // Deduplicate identical eventKey notifications
       }
     }
-    const cleanPayload: Record<string, any> = {
+    const cleanPayload: Record<string, any> = stripUndefinedFields({
       ...notification,
       id: docId,
       ...(notification.userId === 'ALL' && !notification.readBy ? { readBy: [] } : {}),
-    };
+    });
     await setDoc(notifRef, cleanPayload, { merge: true });
 
     // Best-effort server FCM dispatch for phone/background tray delivery

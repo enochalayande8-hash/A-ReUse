@@ -607,18 +607,31 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
               let Icon = Bell;
               let iconColor = 'text-[#e2a72e] bg-[#e2a72e]/10';
 
-              if (n.type === 'ACTION_APPROVED' || n.type === 'POINTS_AWARDED' || n.type === 'POINTS_RESTORED') {
+              if (
+                n.type === 'ACTION_APPROVED' ||
+                n.type === 'POINTS_AWARDED' ||
+                n.type === 'POINTS_RESTORED' ||
+                n.type === 'BADGE_UNLOCKED' ||
+                n.type === 'CHALLENGE_COMPLETED' ||
+                n.type === 'ACHIEVEMENT_SHARED'
+              ) {
                 Icon = Award;
                 iconColor = 'text-[#46705b] bg-[#eaf2ec]';
               } else if (n.type === 'ACTION_REJECTED' || n.type === 'POINTS_DEDUCTED') {
                 Icon = n.type === 'POINTS_DEDUCTED' ? RotateCcw : AlertCircle;
                 iconColor = 'text-rose-600 bg-rose-50';
-              } else if (n.type === 'COMMUNITY_POST') {
+              } else if (
+                n.type === 'COMMUNITY_POST' ||
+                n.type === 'COMMUNITY_COMMENT' ||
+                n.type === 'COMMUNITY_REPLY' ||
+                n.type === 'COMMUNITY_REACTION'
+              ) {
                 Icon = MessageSquare;
                 iconColor = 'text-sky-700 bg-sky-50';
               } else if (
                 n.type === 'PEER_REVIEW_ASSIGNED' ||
                 n.type === 'PEER_REVIEW_OBLIGATION' ||
+                n.type === 'PEER_REVIEW_REMINDER' ||
                 n.type === ('REVIEW_OBLIGATION' as any) ||
                 n.type === 'ADMIN_OVERRIDE'
               ) {
@@ -630,7 +643,8 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
               } else if (
                 n.type === 'NEW_CHALLENGE' ||
                 n.type === 'CHALLENGE_EXPIRING_SOON' ||
-                n.type === 'CHALLENGE_EXPIRED'
+                n.type === 'CHALLENGE_EXPIRED' ||
+                n.type === 'CHALLENGE_MILESTONE'
               ) {
                 Icon = Sparkles;
                 iconColor = 'text-[#e2a72e] bg-[#fbf7ed] border border-[#e2a72e]/30';
