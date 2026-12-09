@@ -50,6 +50,14 @@ const notifyDiagnosticsListeners = () => {
   });
 };
 
+export type PushUnsupportedReason =
+  | 'ios_non_standalone'
+  | 'android_webview'
+  | 'embedded_iframe'
+  | 'insecure_context'
+  | 'browser_unsupported'
+  | null;
+
 export interface PushDiagnostics {
   state: PushRegistrationState;
   stateLabel: string;
@@ -59,6 +67,8 @@ export interface PushDiagnostics {
   swReady: boolean;
   isInIframe: boolean;
   isIosNonStandalone: boolean;
+  isAndroidWebView: boolean;
+  unsupportedReason: PushUnsupportedReason;
   hasVapidKey: boolean;
   fcmToken: string | null;
   swError: string | null;
@@ -135,15 +145,37 @@ const clearStaleCachedToken = () => {
 };
 
 export const getPushPermissionStatus = (): PushPermissionStatus => {
-  if (typeof window === 'undefined' || !('Notification' in window) || !('serviceWorker' in navigator)) {
+  try {
+    if (
+      typeof window === 'undefined' ||
+      typeof navigator === 'undefined' ||
+      !('Notification' in window) ||
+      !window.Notification ||
+      !('serviceWorker' in navigator) ||
+      !navigator.serviceWorker
+    ) {
+      return 'unsupported';
+    }
+    return (window.Notification.permission as PushPermissionStatus) || 'unsupported';
+  } catch {
     return 'unsupported';
   }
-  return window.Notification.permission as PushPermissionStatus;
 };
 
 const hasBasicPushApis = (): boolean => {
-  if (typeof window === 'undefined') return false;
-  return 'Notification' in window && 'serviceWorker' in navigator && 'PushManager' in window;
+  try {
+    if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+    return Boolean(
+      'Notification' in window &&
+        window.Notification &&
+        'serviceWorker' in navigator &&
+        navigator.serviceWorker &&
+        'PushManager' in window &&
+        window.PushManager
+    );
+  } catch {
+    return false;
+  }
 };
 
 export const isEmbeddedIframe = (): boolean => {
@@ -152,6 +184,16 @@ export const isEmbeddedIframe = (): boolean => {
   } catch {
     return true;
   }
+};
+
+export const isAndroidWebView = (): boolean => {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (!/Android/i.test(ua)) return false;
+  if (/;\s*wv\b|\bwv\)|Webintoapp|Crosswalk|\bVersion\/\d+\.\d+/i.test(ua)) {
+    return true;
+  }
+  return !hasBasicPushApis();
 };
 
 export const isIosDeviceNonStandalone = (): boolean => {
@@ -212,6 +254,7 @@ export const getPushDiagnostics = (): PushDiagnostics => {
   const permission = getPushPermissionStatus();
   const isInIframe = isEmbeddedIframe();
   const isIosNonStandalone = isIosDeviceNonStandalone();
+  const androidWebView = isAndroidWebView();
   const hasVapidKey = hasValidVapidKey();
   const browserSupported =
     browserPushSupported !== null ? browserPushSupported : hasBasicPushApis();
@@ -225,13 +268,30 @@ export const getPushDiagnostics = (): PushDiagnostics => {
   let state: PushRegistrationState;
   let stateLabel: string;
   let detailMessage: string;
+  let unsupportedReason: PushUnsupportedReason = null;
 
   if (permission === 'unsupported' || !browserSupported || isIosNonStandalone) {
     state = 'UNSUPPORTED';
     stateLabel = 'Push Unsupported';
-    detailMessage = isIosNonStandalone
-      ? 'On iPhone/iPad, tap Share → "Add to Home Screen" first, then open A-ReUse from your Home Screen to enable push notifications.'
-      : 'This browser or device context does not support web push notifications.';
+    if (isIosNonStandalone) {
+      unsupportedReason = 'ios_non_standalone';
+      detailMessage =
+        'On iPhone/iPad, tap Share → "Add to Home Screen" first, then open A-ReUse from your Home Screen to enable push notifications.';
+    } else if (androidWebView) {
+      unsupportedReason = 'android_webview';
+      detailMessage =
+        'This Android app wrapper uses an embedded WebView that lacks browser Web Push APIs. Open A-ReUse in Google Chrome (or install it from Chrome) to enable push alerts.';
+    } else if (isInIframe) {
+      unsupportedReason = 'embedded_iframe';
+      detailMessage =
+        'Embedded preview/app frames restrict web push APIs. Open A-ReUse directly in a browser tab to enable push alerts.';
+    } else if (typeof window !== 'undefined' && window.isSecureContext === false) {
+      unsupportedReason = 'insecure_context';
+      detailMessage = 'Web push notifications require a secure HTTPS connection.';
+    } else {
+      unsupportedReason = 'browser_unsupported';
+      detailMessage = 'This browser or device context does not support web push notifications.';
+    }
   } else if (permission === 'denied') {
     state = 'PERMISSION_DENIED';
     stateLabel = 'Permission Denied';
@@ -280,6 +340,8 @@ export const getPushDiagnostics = (): PushDiagnostics => {
     swReady: swActiveReady,
     isInIframe,
     isIosNonStandalone,
+    isAndroidWebView: androidWebView,
+    unsupportedReason,
     hasVapidKey,
     fcmToken,
     swError: lastSwError,

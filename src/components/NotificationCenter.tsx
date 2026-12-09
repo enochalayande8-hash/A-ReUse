@@ -487,7 +487,38 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
                   </button>
                 )}
 
-                {pushDiagnostics.state !== 'PERMISSION_DEFAULT' && (
+                {pushDiagnostics.state === 'UNSUPPORTED' &&
+                  (pushDiagnostics.unsupportedReason === 'android_webview' ||
+                    pushDiagnostics.unsupportedReason === 'embedded_iframe') && (() => {
+                    const fallbackProdUrl = 'https://a-re-use-v2.vercel.app/';
+                    const isWebOrigin =
+                      typeof window !== 'undefined' &&
+                      window.location.protocol === 'https:' &&
+                      !/appassets\.androidplatform\.net/i.test(window.location.host);
+                    const directUrl = isWebOrigin ? window.location.href : fallbackProdUrl;
+                    const chromeHref =
+                      pushDiagnostics.unsupportedReason === 'android_webview'
+                        ? `intent://${directUrl.replace(/^https?:\/\//i, '')}#Intent;scheme=https;package=com.android.chrome;S.browser_fallback_url=${encodeURIComponent(directUrl)};end`
+                        : directUrl;
+                    return (
+                      <a
+                        href={chromeHref}
+                        target={pushDiagnostics.unsupportedReason === 'embedded_iframe' ? '_blank' : undefined}
+                        rel={pushDiagnostics.unsupportedReason === 'embedded_iframe' ? 'noopener noreferrer' : undefined}
+                        className="text-[10px] font-extrabold text-[#40281d] bg-[#e2a72e] hover:bg-[#d49924] px-2.5 py-1 rounded-md flex items-center gap-1 transition-colors shadow-2xs"
+                      >
+                        <span>
+                          {pushDiagnostics.unsupportedReason === 'android_webview'
+                            ? 'Open in Chrome'
+                            : 'Open in Browser Tab'}
+                        </span>
+                        <ChevronRight className="w-3 h-3" />
+                      </a>
+                    );
+                  })()}
+
+                {pushDiagnostics.state !== 'PERMISSION_DEFAULT' &&
+                  pushDiagnostics.unsupportedReason !== 'android_webview' && (
                   <button
                     onClick={handleRetryPushSetup}
                     disabled={isCheckingPush}
