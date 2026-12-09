@@ -7,6 +7,21 @@ export type MembershipCategory =
   | 'College Student'
   | 'Community Individual';
 
+export interface ProfileSocialLinks {
+  instagram?: string;
+  facebook?: string;
+  linkedin?: string;
+  other?: string;
+}
+
+export interface ProfilePrivacySettings {
+  showDateOfBirthPublicly?: boolean;
+  showAgeRangePublicly?: boolean;
+  showLocationPublicly?: boolean;
+  showInstitutionPublicly?: boolean;
+  showSocialLinksPublicly?: boolean;
+}
+
 export interface User {
   id: string;
   fullName: string;
@@ -18,6 +33,17 @@ export interface User {
   profileImageUrl?: string;
   avatarUrl?: string;
   bio?: string;
+  nationality?: string;
+  countryOfResidence?: string;
+  gender?: string;
+  ageRange?: string;
+  dateOfBirth?: string;
+  institutionName?: string;
+  institutionCountry?: string;
+  environmentalInterests?: string[];
+  preferredLanguage?: string;
+  socialLinks?: ProfileSocialLinks;
+  profilePrivacy?: ProfilePrivacySettings;
   firebaseUid?: string;
   membershipCategory?: MembershipCategory;
   termsAccepted?: boolean;
@@ -496,6 +522,29 @@ export interface LeaderboardEntry {
   profileImageUrl?: string;
   bio?: string;
   membershipCategory?: MembershipCategory;
+}
+
+export interface ChallengeLeaderboardEntry {
+  userId: string;
+  userName: string;
+  position: number;
+  challengeId: string;
+  challengePoints: number;
+  approvedActionsCount: number;
+  bagsAvoided: number;
+  profileImageUrl?: string;
+  bio?: string;
+  membershipCategory?: MembershipCategory;
+  masterGroupId?: string;
+  masterGroupName?: string;
+}
+
+export interface RankingsResponse {
+  globalLeaderboard: LeaderboardEntry[];
+  challengeLeaderboards: Record<string, ChallengeLeaderboardEntry[]>;
+  masterChallengeLeaderboards: Record<string, ChallengeLeaderboardEntry[]>;
+  participantCounts: Record<string, number>;
+  generatedAt?: string;
 }
 
 export interface SystemStats {

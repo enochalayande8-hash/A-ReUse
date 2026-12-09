@@ -10,11 +10,19 @@ import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { getMessaging as getAdminMessaging } from 'firebase-admin/messaging';
 import { v2 as cloudinary } from 'cloudinary';
 import { hasServiceAccountCredentials } from './api/_lib/firebaseAdmin.js';
+import {
+  normalizeProfilePrivacy,
+  sanitizeSocialLinks,
+} from './src/utils/profileUtils.js';
 
 dotenv.config();
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const SERVER_DIR =
+  typeof __dirname !== 'undefined'
+    ? __dirname
+    : import.meta.url
+    ? path.dirname(fileURLToPath(import.meta.url))
+    : process.cwd();
 const PORT = Number(process.env.PORT) || 3000;
 const DB_DIR = path.join(process.cwd(), 'data');
 const DB_FILE = path.join(DB_DIR, 'db.json');
@@ -347,6 +355,28 @@ interface DbSchema {
     profileImageUrl?: string;
     avatarUrl?: string;
     bio?: string;
+    nationality?: string;
+    countryOfResidence?: string;
+    gender?: string;
+    ageRange?: string;
+    dateOfBirth?: string;
+    institutionName?: string;
+    institutionCountry?: string;
+    environmentalInterests?: string[];
+    preferredLanguage?: string;
+    socialLinks?: {
+      instagram?: string;
+      facebook?: string;
+      linkedin?: string;
+      other?: string;
+    };
+    profilePrivacy?: {
+      showDateOfBirthPublicly?: boolean;
+      showAgeRangePublicly?: boolean;
+      showLocationPublicly?: boolean;
+      showInstitutionPublicly?: boolean;
+      showSocialLinksPublicly?: boolean;
+    };
     firebaseUid?: string;
     membershipCategory?: 'High School Student' | 'College Student' | 'Community Individual';
     termsAccepted?: boolean;
@@ -1450,6 +1480,17 @@ async function startServer() {
       profileImageUrl,
       avatarUrl,
       bio,
+      nationality,
+      countryOfResidence,
+      gender,
+      ageRange,
+      dateOfBirth,
+      institutionName,
+      institutionCountry,
+      environmentalInterests,
+      preferredLanguage,
+      socialLinks,
+      profilePrivacy,
       membershipCategory,
       termsAccepted,
       termsVersion,
@@ -1457,7 +1498,7 @@ async function startServer() {
     } = req.body;
 
     if (fullName && typeof fullName === 'string' && fullName.trim()) {
-      user.fullName = fullName.trim();
+      user.fullName = fullName.trim().slice(0, 100);
     }
     if (profileImageUrl !== undefined) {
       user.profileImageUrl = profileImageUrl;
@@ -1469,7 +1510,47 @@ async function startServer() {
       user.avatarUrl = avatarUrl;
     }
     if (bio !== undefined) {
-      user.bio = typeof bio === 'string' ? bio.slice(0, 500).trim() : '';
+      user.bio = typeof bio === 'string' ? bio.slice(0, 1000).trim() : '';
+    }
+    if (nationality !== undefined) {
+      user.nationality = typeof nationality === 'string' ? nationality.trim().slice(0, 80) : '';
+    }
+    if (countryOfResidence !== undefined) {
+      user.countryOfResidence = typeof countryOfResidence === 'string' ? countryOfResidence.trim().slice(0, 80) : '';
+    }
+    if (gender !== undefined) {
+      user.gender = typeof gender === 'string' ? gender.trim().slice(0, 40) : '';
+    }
+    if (ageRange !== undefined) {
+      user.ageRange = typeof ageRange === 'string' ? ageRange.trim().slice(0, 32) : '';
+    }
+    if (dateOfBirth !== undefined) {
+      user.dateOfBirth = typeof dateOfBirth === 'string' ? dateOfBirth.trim().slice(0, 32) : '';
+    }
+    if (institutionName !== undefined) {
+      user.institutionName = typeof institutionName === 'string' ? institutionName.trim().slice(0, 150) : '';
+    }
+    if (institutionCountry !== undefined) {
+      user.institutionCountry = typeof institutionCountry === 'string' ? institutionCountry.trim().slice(0, 80) : '';
+    }
+    if (environmentalInterests !== undefined) {
+      user.environmentalInterests = Array.isArray(environmentalInterests)
+        ? environmentalInterests.map((v: any) => String(v).trim().slice(0, 60)).filter(Boolean).slice(0, 12)
+        : [];
+    }
+    if (preferredLanguage !== undefined) {
+      user.preferredLanguage = typeof preferredLanguage === 'string' ? preferredLanguage.trim().slice(0, 48) : '';
+    }
+    if (socialLinks !== undefined) {
+      const sanitized = sanitizeSocialLinks(socialLinks);
+      const firstErr = Object.values(sanitized.errors)[0];
+      if (firstErr) {
+        return res.status(400).json({ error: firstErr });
+      }
+      user.socialLinks = sanitized.links;
+    }
+    if (profilePrivacy !== undefined) {
+      user.profilePrivacy = normalizeProfilePrivacy(profilePrivacy);
     }
     if (
       membershipCategory &&
@@ -3105,7 +3186,13 @@ async function startServer() {
     }
     if (rules !== undefined) challenge.rules = Array.isArray(rules) ? rules : String(rules).split('\n').filter(Boolean);
     if (requiredActions !== undefined) challenge.requiredActions = Array.isArray(requiredActions) ? requiredActions : String(requiredActions).split('\n').filter(Boolean);
-    if (pointsReward !== undefined) challenge.pointsReward = Number(pointsReward);
+    if (pointsReward !== undefined) {
+      const parsedPts = Number(pointsReward);
+      if (!Number.isFinite(parsedPts) || parsedPts < 1 || parsedPts > 5000) {
+        return res.status(400).json({ error: 'Points per qualifying action must be between 1 and 5000.' });
+      }
+      challenge.pointsReward = Math.round(parsedPts);
+    }
     if (eligibilityRequirements !== undefined) challenge.eligibilityRequirements = String(eligibilityRequirements).trim();
     if (Array.isArray(eligibleCategories)) {
       const cleaned = eligibleCategories.filter((c) => VALID_MEMBERSHIP_CATEGORIES.includes(c));
@@ -3210,6 +3297,8 @@ async function startServer() {
       return res.status(404).json({ error: 'Challenge not found.' });
     }
 
+    db.masterChallengeGroups = (db.masterChallengeGroups || []).filter((g) => g.challengeId !== id);
+    db.masterChallengeRegistrations = (db.masterChallengeRegistrations || []).filter((r) => r.challengeId !== id);
     logAudit(admin.id, admin.email, 'DELETED_CHALLENGE', `Deleted challenge #${id}`, id, 'CHALLENGE');
     saveDatabase(db);
     res.json({ success: true, message: 'Challenge removed.' });
@@ -3822,7 +3911,144 @@ async function startServer() {
     res.json({ leaderboard: verifiedUsers });
   });
 
-  // Public user profile (read-only stats & badges for viewing fellow members)
+  // Multi-Category Rankings (Global, Standard Challenges, Master Challenges + Participant Counts)
+  app.get('/api/rankings', (req, res) => {
+    const postAvatarByUser = new Map<string, string>();
+    (db.communityPosts || []).forEach((p) => {
+      const avatar = p.userProfileImageUrl || p.userAvatarUrl;
+      if (p.userId && avatar && !postAvatarByUser.has(p.userId)) {
+        postAvatarByUser.set(p.userId, avatar);
+      }
+    });
+
+    const userByAnyId = new Map<string, DbSchema['users'][0]>();
+    db.users.forEach((u) => {
+      userByAnyId.set(u.id, u);
+      if (u.firebaseUid) userByAnyId.set(u.firebaseUid, u);
+    });
+
+    const globalLeaderboard = db.users
+      .filter((u) => (u.verifiedPoints || 0) > 0 || (u.verifiedActionsCount || 0) > 0)
+      .sort((a, b) => (b.verifiedPoints || 0) - (a.verifiedPoints || 0))
+      .map((u, index) => ({
+        userId: u.id,
+        userName: u.fullName,
+        position: index + 1,
+        verifiedPoints: u.verifiedPoints || 0,
+        verifiedActionsCount: u.verifiedActionsCount || 0,
+        verifiedBagsAvoided: u.verifiedBagsAvoided || 0,
+        profileImageUrl:
+          u.profileImageUrl ||
+          u.avatarUrl ||
+          postAvatarByUser.get(u.id) ||
+          (u.firebaseUid ? postAvatarByUser.get(u.firebaseUid) : undefined),
+        bio: u.bio,
+        membershipCategory: u.membershipCategory,
+      }));
+
+    const challengeLeaderboards: Record<string, any[]> = {};
+    const masterChallengeLeaderboards: Record<string, any[]> = {};
+    const masterChallengeIds = new Set<string>();
+    const participantSets = new Map<string, Set<string>>();
+
+    db.challenges.forEach((c) => {
+      participantSets.set(c.id, new Set<string>());
+      if (c.isMasterChallenge === true || c.challengeType === 'MASTER') {
+        masterChallengeIds.add(c.id);
+        masterChallengeLeaderboards[c.id] = [];
+      } else {
+        challengeLeaderboards[c.id] = [];
+      }
+    });
+
+    const masterRegLookup = new Map<string, { groupRecordId?: string; groupName?: string }>();
+    (db.masterChallengeRegistrations || []).forEach((reg) => {
+      const canonical = userByAnyId.get(reg.userId)?.id || reg.userId;
+      if (!participantSets.has(reg.challengeId)) participantSets.set(reg.challengeId, new Set<string>());
+      participantSets.get(reg.challengeId)!.add(canonical);
+      masterRegLookup.set(`${reg.challengeId}::${canonical}`, {
+        groupRecordId: reg.groupRecordId,
+        groupName: reg.groupName,
+      });
+    });
+
+    const groupedScores = new Map<string, Map<string, any>>();
+    db.submissions.forEach((sub) => {
+      if (!sub.challengeId) return;
+      const cid = sub.challengeId;
+      const canonicalUser = userByAnyId.get(sub.userId);
+      const canonicalUid = canonicalUser?.id || sub.userId;
+
+      if (!participantSets.has(cid)) participantSets.set(cid, new Set<string>());
+      if (sub.status !== 'REJECTED') participantSets.get(cid)!.add(canonicalUid);
+      if (sub.status !== 'APPROVED') return;
+
+      const pts = Number(sub.creditedPoints ?? sub.pointsAwarded ?? 0);
+      const bags = Number(sub.bagsCountCredited ?? sub.bagsAvoided ?? 0);
+      if (!groupedScores.has(cid)) groupedScores.set(cid, new Map<string, any>());
+      const byUser = groupedScores.get(cid)!;
+      const regMeta = masterRegLookup.get(`${cid}::${canonicalUid}`);
+      const groupName = sub.masterGroupName || regMeta?.groupName;
+      const groupId = sub.masterGroupId || regMeta?.groupRecordId;
+
+      const existing = byUser.get(canonicalUid);
+      if (existing) {
+        existing.challengePoints = Number((existing.challengePoints + pts).toFixed(2));
+        existing.approvedActionsCount += 1;
+        existing.bagsAvoided += bags;
+        if (!existing.masterGroupName && groupName) {
+          existing.masterGroupName = groupName;
+          existing.masterGroupId = groupId;
+        }
+      } else {
+        byUser.set(canonicalUid, {
+          userId: canonicalUid,
+          userName: canonicalUser?.fullName || sub.userName || 'Movement Member',
+          position: 0,
+          challengeId: cid,
+          challengePoints: Number(pts.toFixed(2)),
+          approvedActionsCount: 1,
+          bagsAvoided: bags,
+          profileImageUrl:
+            canonicalUser?.profileImageUrl ||
+            canonicalUser?.avatarUrl ||
+            sub.userProfileImageUrl ||
+            postAvatarByUser.get(canonicalUid),
+          bio: canonicalUser?.bio || '',
+          membershipCategory: canonicalUser?.membershipCategory,
+          ...(groupId ? { masterGroupId: groupId } : {}),
+          ...(groupName ? { masterGroupName: groupName } : {}),
+        });
+      }
+    });
+
+    groupedScores.forEach((byUser, cid) => {
+      const sorted = Array.from(byUser.values())
+        .filter((e) => e.challengePoints > 0 || e.approvedActionsCount > 0)
+        .sort((a, b) => b.challengePoints - a.challengePoints || b.approvedActionsCount - a.approvedActionsCount)
+        .map((e, i) => ({ ...e, position: i + 1 }));
+      if (masterChallengeIds.has(cid)) {
+        masterChallengeLeaderboards[cid] = sorted;
+      } else {
+        challengeLeaderboards[cid] = sorted;
+      }
+    });
+
+    const participantCounts: Record<string, number> = {};
+    participantSets.forEach((set, cid) => {
+      participantCounts[cid] = set.size;
+    });
+
+    res.json({
+      globalLeaderboard,
+      challengeLeaderboards,
+      masterChallengeLeaderboards,
+      participantCounts,
+      generatedAt: new Date().toISOString(),
+    });
+  });
+
+  // Public user profile (read-only stats, privacy-respecting details & badges for viewing fellow members)
   app.get('/api/users/profile/:id', (req, res) => {
     const { id } = req.params;
     const cleanId = String(id).trim();
@@ -3830,6 +4056,7 @@ async function startServer() {
     if (!target) {
       return res.status(404).json({ error: 'User profile not found.' });
     }
+    const privacy = normalizeProfilePrivacy(target.profilePrivacy);
     res.json({
       user: {
         id: target.id,
@@ -3838,6 +4065,25 @@ async function startServer() {
         membershipCategory: target.membershipCategory,
         profileImageUrl: target.profileImageUrl || target.avatarUrl,
         bio: target.bio || '',
+        ...(privacy.showLocationPublicly
+          ? {
+              nationality: target.nationality,
+              countryOfResidence: target.countryOfResidence,
+            }
+          : {}),
+        gender: target.gender,
+        ...(privacy.showAgeRangePublicly ? { ageRange: target.ageRange } : {}),
+        ...(privacy.showDateOfBirthPublicly ? { dateOfBirth: target.dateOfBirth } : {}),
+        ...(privacy.showInstitutionPublicly
+          ? {
+              institutionName: target.institutionName,
+              institutionCountry: target.institutionCountry,
+            }
+          : {}),
+        environmentalInterests: target.environmentalInterests,
+        preferredLanguage: target.preferredLanguage,
+        ...(privacy.showSocialLinksPublicly ? { socialLinks: target.socialLinks } : {}),
+        profilePrivacy: privacy,
         createdAt: target.createdAt,
         verifiedPoints: target.verifiedPoints || 0,
         verifiedActionsCount: target.verifiedActionsCount || 0,
@@ -4613,8 +4859,33 @@ async function startServer() {
       if (Array.isArray(body.eligibleCategories)) ch.eligibleCategories = body.eligibleCategories;
       if (Array.isArray(body.rules)) ch.rules = body.rules;
       if (Array.isArray(body.requiredActions)) ch.requiredActions = body.requiredActions;
-      if (typeof body.peerReviewEnabled === 'boolean') ch.peerReviewEnabled = body.peerReviewEnabled;
-      ch.status = body.status === 'INACTIVE' ? 'INACTIVE' : Date.now() >= endMs ? 'COMPLETED' : Date.now() < startMs ? 'UPCOMING' : 'ACTIVE';
+      if (typeof body.peerReviewEnabled === 'boolean') {
+        ch.peerReviewEnabled = body.peerReviewEnabled;
+        db.submissions.forEach((sub) => {
+          if (sub.challengeId === challengeId && sub.status === 'PENDING' && sub.peerReviewStatus !== 'OVERRIDDEN') {
+            const completed = Number(sub.peerReviewCompletedCount ?? (sub.peerReviewVotes?.length || 0));
+            sub.peerReviewEnabled = body.peerReviewEnabled;
+            sub.peerReviewStatus = body.peerReviewEnabled
+              ? completed >= 5
+                ? 'FINALIZED'
+                : completed >= 4
+                ? 'AWAITING_OBLIGATION'
+                : 'PENDING_REVIEWS'
+              : 'NOT_APPLICABLE';
+            if (!body.peerReviewEnabled && sub.pointsEntitlementStatus === 'PENDING_OBLIGATION') {
+              sub.pointsEntitlementStatus = 'NONE';
+            }
+          }
+        });
+      }
+      ch.status =
+        body.status === 'INACTIVE'
+          ? 'INACTIVE'
+          : body.status === 'COMPLETED' || Date.now() >= endMs
+          ? 'COMPLETED'
+          : Date.now() < startMs
+          ? 'UPCOMING'
+          : 'ACTIVE';
       saveDatabase(db);
       return res.json({ success: true, challenge: ch });
     }
@@ -4684,6 +4955,16 @@ async function startServer() {
       syncLocalSummary(challengeId);
       saveDatabase(db);
       return res.json({ success: true, group: grp });
+    }
+
+    if (action === 'delete-master-challenge') {
+      const challengeId = String(body.challengeId || '').trim();
+      db.challenges = db.challenges.filter((c) => c.id !== challengeId);
+      db.masterChallengeGroups = db.masterChallengeGroups.filter((g) => g.challengeId !== challengeId);
+      db.masterChallengeRegistrations = db.masterChallengeRegistrations.filter((r) => r.challengeId !== challengeId);
+      logAudit(authUser.id, authUser.email, 'MASTER_CHALLENGE_DELETED', `Deleted Master Challenge #${challengeId}`, challengeId, 'CHALLENGE');
+      saveDatabase(db);
+      return res.json({ success: true });
     }
 
     return res.status(400).json({ error: 'Unsupported POST action.' });
@@ -4943,9 +5224,9 @@ async function startServer() {
   } else {
     const candidateDistPaths = [
       path.join(process.cwd(), 'dist'),
-      __dirname,
-      path.join(__dirname, '..', 'dist'),
-      path.join(__dirname, 'dist'),
+      SERVER_DIR,
+      path.join(SERVER_DIR, '..', 'dist'),
+      path.join(SERVER_DIR, 'dist'),
     ];
     const distPath = candidateDistPaths.find((p) => fs.existsSync(path.join(p, 'index.html'))) || path.join(process.cwd(), 'dist');
 

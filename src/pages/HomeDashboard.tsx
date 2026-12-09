@@ -33,12 +33,15 @@ import {
   Scale,
   Flame,
   RefreshCw,
+  Users,
 } from 'lucide-react';
 
 interface HomeDashboardProps {
   challenges?: Challenge[];
   userSubmissions?: ProofSubmission[];
+  participantCounts?: Record<string, number>;
   onNavigate: (tab: string) => void;
+  onViewChallengeDetails?: (challengeId: string) => void;
   onSelectChallengeForProof?: (challengeId: string) => void;
   onNavigateToPeerReview?: () => void;
   pendingSubmissionsCount?: number;
@@ -48,14 +51,16 @@ interface HomeDashboardProps {
 export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   challenges = [],
   userSubmissions = [],
+  participantCounts = {},
   onNavigate,
+  onViewChallengeDetails,
   onSelectChallengeForProof,
   onNavigateToPeerReview,
   pendingSubmissionsCount = 0,
   hasActivePeerReviewChallenge = false,
 }) => {
   const { user, isAuthenticated } = useAuth();
-  const [eligibilityError, setEligibilityError] = useState<string | null>(null);
+  const [eligibilityErrorByChallenge, setEligibilityErrorByChallenge] = useState<Record<string, string>>({});
   const [pendingNoticeChallenge, setPendingNoticeChallenge] = useState<Challenge | null>(null);
   const [factOffset, setFactOffset] = useState(0);
   const [masterRegs, setMasterRegs] = useState<MasterChallengeRegistration[]>([]);
@@ -68,23 +73,23 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
       return;
     }
     let cancelled = false;
-    api
-      .getMyMasterChallengeRegistrations()
-      .then((res) => {
-        if (!cancelled) setMasterRegs(res.registrations || []);
-      })
-      .catch(async () => {
-        const fsRegs = await fetchMyMasterChallengeRegistrationsFromFirestore(user.id).catch(() => []);
-        if (!cancelled) setMasterRegs(fsRegs);
-      });
+    Promise.all([
+      api.getMyMasterChallengeRegistrations().catch(() => null),
+      fetchMyMasterChallengeRegistrationsFromFirestore(user.id).catch(() => [] as MasterChallengeRegistration[]),
+    ]).then(([apiRes, fsRegs]) => {
+      if (cancelled) return;
+      const merged = new Map<string, MasterChallengeRegistration>();
+      (apiRes?.registrations || []).forEach((r) => r?.challengeId && merged.set(r.challengeId, r));
+      (fsRegs || []).forEach((r) => r?.challengeId && merged.set(r.challengeId, r));
+      setMasterRegs(Array.from(merged.values()));
+    });
     return () => {
       cancelled = true;
     };
   }, [isAuthenticated, user?.id]);
 
-  const activeChallenge = safeChallenges.find((c) => isChallengeActive(c));
-  const expiringSoon = activeChallenge ? isChallengeExpiringSoon(activeChallenge) : false;
-  const challengeCta = getChallengeButtonState(activeChallenge, user, userSubmissions);
+  const activeChallenges = safeChallenges.filter((c) => isChallengeActive(c));
+  const displayedActiveChallenges = activeChallenges.slice(0, 3);
 
   const hasVerifiedActivity =
     (user?.verifiedActionsCount || 0) > 0 ||
@@ -93,25 +98,42 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
 
   const activeStreak = Math.max(user?.streakCount || 0, user?.verifiedActionsCount || 0);
 
+  const handleOpenChallengeDetails = (challengeId: string) => {
+    if (onViewChallengeDetails) {
+      onViewChallengeDetails(challengeId);
+    } else {
+      onNavigate('challenge');
+    }
+  };
+
   const handleParticipateInChallenge = (challenge: Challenge) => {
-    setEligibilityError(null);
-    if (challengeCta.action === 'VIEW_STATUS') {
+    setEligibilityErrorByChallenge((prev) => {
+      if (!prev[challenge.id]) return prev;
+      const copy = { ...prev };
+      delete copy[challenge.id];
+      return copy;
+    });
+    const cta = getChallengeButtonState(challenge, user, userSubmissions);
+    if (cta.action === 'VIEW_STATUS') {
       onNavigate('proof');
       return;
     }
-    if (challengeCta.action === 'COMPLETE_REVIEWS') {
+    if (cta.action === 'COMPLETE_REVIEWS') {
       if (onNavigateToPeerReview) onNavigateToPeerReview();
-      else onNavigate('challenge');
+      else handleOpenChallengeDetails(challenge.id);
       return;
     }
     if (isAuthenticated && !isUserEligibleForChallenge(user, challenge)) {
-      setEligibilityError(INELIGIBLE_CHALLENGE_MESSAGE);
+      setEligibilityErrorByChallenge((prev) => ({
+        ...prev,
+        [challenge.id]: INELIGIBLE_CHALLENGE_MESSAGE,
+      }));
       return;
     }
     if (isMasterChallenge(challenge)) {
       const hasReg = masterRegs.some((r) => r.challengeId === challenge.id);
       if (!hasReg) {
-        onNavigate('challenge');
+        handleOpenChallengeDetails(challenge.id);
         return;
       }
     }
@@ -218,99 +240,164 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         </section>
       )}
 
-      {/* 3. Current Challenge (Warm, inviting movement card) */}
-      <section className="app-card p-5 sm:p-6 border border-[#eadfce]">
-        <div className="flex items-center justify-between mb-3 gap-2 flex-wrap">
+      {/* 3. Active Challenges Overview (Up to 3 compact cards coexisting cleanly) */}
+      <section className="app-card p-5 sm:p-6 border border-[#eadfce] space-y-4">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-2">
             <div className="w-7 h-7 rounded-lg bg-[#f4df9e]/80 flex items-center justify-center text-[#8b6508]">
               <Award className="w-4 h-4" />
             </div>
             <span className="text-[11px] font-bold uppercase tracking-wider text-[#78675e]">
-              Current Challenge
+              Active Challenges
             </span>
           </div>
 
-          {activeChallenge && (
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <span
-                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
-                  expiringSoon
-                    ? 'bg-amber-50 text-amber-800 border-amber-200'
-                    : 'bg-[#dce8d8] text-[#365646] border-[#c4d9bf]'
-                }`}
-              >
-                <Clock className="w-3 h-3" />
-                <span>{getChallengeRemainingLabel(activeChallenge)}</span>
+          <div className="flex items-center gap-2 flex-wrap">
+            {activeChallenges.length > 0 && (
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-[#dce8d8] text-[#365646] border border-[#c4d9bf]">
+                <span>
+                  {activeChallenges.length}{' '}
+                  {activeChallenges.length === 1 ? 'Active Challenge' : 'Active Challenges'}
+                </span>
               </span>
-              {isMasterChallenge(activeChallenge) && (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#40281d] text-[#f4df9e] border border-[#e8ce82]">
-                  <span>Master Challenge</span>
-                </span>
-              )}
-              {activeChallenge.peerReviewEnabled === true && (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#f4df9e]/70 text-[#5c463b] border border-[#e8ce82]">
-                  <Scale className="w-3 h-3 text-[#8b6508]" />
-                  <span>Peer Review</span>
-                </span>
-              )}
-            </div>
-          )}
+            )}
+            {activeChallenges.length > 3 && (
+              <button
+                type="button"
+                onClick={() => onNavigate('challenge')}
+                className="text-[11px] font-bold text-[#8b6508] hover:text-[#40281d] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <span>View All</span>
+                <ArrowRight className="w-3 h-3" />
+              </button>
+            )}
+          </div>
         </div>
 
-        {activeChallenge ? (
-          <div className="space-y-3">
-            <h3 className="font-serif-heading text-lg sm:text-xl font-bold text-[#40281d] leading-snug">
-              {activeChallenge.title}
-            </h3>
+        {displayedActiveChallenges.length > 0 ? (
+          <div className="space-y-3.5">
+            {displayedActiveChallenges.map((challenge) => {
+              const expiringSoon = isChallengeExpiringSoon(challenge);
+              const cta = getChallengeButtonState(challenge, user, userSubmissions);
+              const isMaster = isMasterChallenge(challenge);
+              const participants = Number(participantCounts[challenge.id] || 0);
+              const cardError = eligibilityErrorByChallenge[challenge.id];
+              const isMasterRegJoined =
+                isMaster && masterRegs.some((r) => r.challengeId === challenge.id);
 
-            <FormattedDescription text={activeChallenge.description} />
+              return (
+                <div
+                  key={challenge.id}
+                  className="p-4 rounded-2xl bg-[#fbf7ed]/60 border border-[#eadfce] space-y-2.5 transition-all hover:border-[#d9c7ac]"
+                >
+                  <div className="flex items-start justify-between gap-2 flex-wrap">
+                    <h3 className="font-serif-heading text-base sm:text-lg font-bold text-[#40281d] leading-snug">
+                      {challenge.title}
+                    </h3>
 
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-[#f4df9e]/60 border border-[#e8ce82] text-xs font-bold text-[#5c463b]">
-                <Award className="w-3.5 h-3.5 text-[#8b6508]" />
-                <span>+{activeChallenge.pointsReward} Verified Points</span>
-              </span>
-              <span className="px-2.5 py-1 rounded-xl bg-[#fbf7ed] border border-[#eadfce] text-[11px] text-[#78675e]">
-                Eligible:{' '}
-                {formatEligibleCategoriesLabel(
-                  activeChallenge.eligibleCategories,
-                  activeChallenge.eligibilityRequirements
-                )}
-              </span>
-            </div>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span
+                        className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                          expiringSoon
+                            ? 'bg-amber-50 text-amber-800 border-amber-200'
+                            : 'bg-[#dce8d8] text-[#365646] border-[#c4d9bf]'
+                        }`}
+                      >
+                        <Clock className="w-3 h-3" />
+                        <span>{getChallengeRemainingLabel(challenge)}</span>
+                      </span>
+                      {isMaster && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#40281d] text-[#f4df9e] border border-[#e8ce82]">
+                          <span>Master Challenge</span>
+                        </span>
+                      )}
+                      {challenge.peerReviewEnabled === true && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#f4df9e]/70 text-[#5c463b] border border-[#e8ce82]">
+                          <Scale className="w-3 h-3 text-[#8b6508]" />
+                          <span>Peer Review</span>
+                        </span>
+                      )}
+                    </div>
+                  </div>
 
-            {eligibilityError && (
-              <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-semibold flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 flex-shrink-0 text-red-600" />
-                <span>{eligibilityError}</span>
+                  <div className="max-h-36 overflow-hidden relative">
+                    <FormattedDescription text={challenge.description} />
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-[#f4df9e]/60 border border-[#e8ce82] text-[11px] font-bold text-[#5c463b]">
+                      <Award className="w-3.5 h-3.5 text-[#8b6508]" />
+                      <span>+{challenge.pointsReward} Verified Points</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-white border border-[#eadfce] text-[11px] font-semibold text-[#5c463b]">
+                      <Users className="w-3.5 h-3.5 text-[#46705b]" />
+                      <span>
+                        {participants} {participants === 1 ? 'Participant' : 'Participants'}
+                      </span>
+                    </span>
+                    <span className="px-2.5 py-1 rounded-xl bg-white border border-[#eadfce] text-[11px] text-[#78675e]">
+                      Eligible:{' '}
+                      {formatEligibleCategoriesLabel(
+                        challenge.eligibleCategories,
+                        challenge.eligibilityRequirements
+                      )}
+                    </span>
+                  </div>
+
+                  {cardError && (
+                    <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-semibold flex items-center gap-2">
+                      <AlertCircle className="w-4 h-4 flex-shrink-0 text-red-600" />
+                      <span>{cardError}</span>
+                    </div>
+                  )}
+
+                  <div className="pt-3 border-t border-[#eadfce] flex items-center justify-between gap-3 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => handleOpenChallengeDetails(challenge.id)}
+                      className="text-xs font-bold text-[#5c463b] hover:text-[#40281d] flex items-center gap-1 transition-colors cursor-pointer"
+                    >
+                      <span>View Details</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+
+                    <div className="flex flex-col items-end gap-1">
+                      <button
+                        type="button"
+                        disabled={cta.disabled}
+                        onClick={() => handleParticipateInChallenge(challenge)}
+                        className="px-3.5 py-2 rounded-xl bg-[#40281d] text-[#fffdf8] text-xs font-bold hover:bg-[#523325] disabled:opacity-50 transition-all flex items-center gap-1.5 shadow-xs cursor-pointer active:scale-98"
+                      >
+                        <UploadCloud className="w-3.5 h-3.5 text-[#e2a72e]" />
+                        <span>
+                          {isMaster && !isMasterRegJoined && cta.action === 'START'
+                            ? 'Enter Group ID'
+                            : cta.label}
+                        </span>
+                      </button>
+                      {cta.helperText && (
+                        <span className="text-[10px] font-semibold text-[#8b6508]">
+                          {cta.helperText}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+
+            {activeChallenges.length > 3 && (
+              <div className="pt-1 text-center">
+                <button
+                  type="button"
+                  onClick={() => onNavigate('challenge')}
+                  className="w-full py-2.5 rounded-xl bg-[#fbf7ed] hover:bg-[#f4df9e]/50 border border-[#e8ce82] text-xs font-bold text-[#40281d] inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <span>View All Challenges ({activeChallenges.length})</span>
+                  <ArrowRight className="w-3.5 h-3.5 text-[#8b6508]" />
+                </button>
               </div>
             )}
-
-            <div className="pt-4 border-t border-[#eadfce] flex items-center justify-between gap-3">
-              <button
-                onClick={() => onNavigate('challenge')}
-                className="text-xs font-bold text-[#5c463b] hover:text-[#40281d] flex items-center gap-1 transition-colors cursor-pointer"
-              >
-                <span>View Details</span>
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
-
-              <div className="flex flex-col items-end gap-1">
-                <button
-                  disabled={challengeCta.disabled}
-                  onClick={() => handleParticipateInChallenge(activeChallenge)}
-                  className="px-4 py-2.5 rounded-xl bg-[#40281d] text-[#fffdf8] text-xs font-bold hover:bg-[#523325] disabled:opacity-50 transition-all flex items-center gap-1.5 shadow-xs cursor-pointer active:scale-98"
-                >
-                  <UploadCloud className="w-3.5 h-3.5 text-[#e2a72e]" />
-                  <span>{challengeCta.label}</span>
-                </button>
-                {challengeCta.helperText && (
-                  <span className="text-[10px] font-semibold text-[#8b6508]">
-                    {challengeCta.helperText}
-                  </span>
-                )}
-              </div>
-            </div>
           </div>
         ) : (
           <div className="py-6 text-center space-y-2">

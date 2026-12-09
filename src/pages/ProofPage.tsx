@@ -46,6 +46,7 @@ import {
 } from 'lucide-react';
 
 interface ProofPageProps {
+  isActive?: boolean;
   userSubmissions?: ProofSubmission[];
   challenges?: Challenge[];
   preselectedChallengeId?: string | null;
@@ -55,6 +56,7 @@ interface ProofPageProps {
 }
 
 export const ProofPage: React.FC<ProofPageProps> = ({
+  isActive = true,
   userSubmissions = [],
   challenges = [],
   preselectedChallengeId,
@@ -151,19 +153,20 @@ export const ProofPage: React.FC<ProofPageProps> = ({
       return;
     }
     let cancelled = false;
-    api
-      .getMyMasterChallengeRegistrations()
-      .then((res) => {
-        if (!cancelled) setMasterRegs(res.registrations || []);
-      })
-      .catch(async () => {
-        const fsRegs = await fetchMyMasterChallengeRegistrationsFromFirestore(user.id).catch(() => []);
-        if (!cancelled) setMasterRegs(fsRegs);
-      });
+    Promise.all([
+      api.getMyMasterChallengeRegistrations().catch(() => null),
+      fetchMyMasterChallengeRegistrationsFromFirestore(user.id).catch(() => [] as MasterChallengeRegistration[]),
+    ]).then(([apiRes, fsRegs]) => {
+      if (cancelled) return;
+      const merged = new Map<string, MasterChallengeRegistration>();
+      (apiRes?.registrations || []).forEach((r) => r?.challengeId && merged.set(r.challengeId, r));
+      (fsRegs || []).forEach((r) => r?.challengeId && merged.set(r.challengeId, r));
+      setMasterRegs(Array.from(merged.values()));
+    });
     return () => {
       cancelled = true;
     };
-  }, [isAuthenticated, user?.id]);
+  }, [isActive, isAuthenticated, user?.id]);
 
   const selectedChallenge =
     submissionCategory === 'CHALLENGE'
@@ -192,10 +195,20 @@ export const ProofPage: React.FC<ProofPageProps> = ({
     try {
       const res = await api.registerForMasterChallenge(selectedChallenge.id, inlineGroupCode.trim());
       if (res?.registration) {
-        setMasterRegs((prev) => [
-          ...prev.filter((r) => r.challengeId !== res.registration.challengeId),
-          res.registration,
-        ]);
+        setMasterRegs((prev) => {
+          const next = [
+            ...prev.filter((r) => r.challengeId !== res.registration.challengeId),
+            res.registration,
+          ];
+          if (user?.id && typeof window !== 'undefined') {
+            try {
+              window.localStorage.setItem(`areuse_master_regs_${user.id}`, JSON.stringify(next));
+            } catch {
+              // ignore storage quota errors
+            }
+          }
+          return next;
+        });
         setInlineGroupCode('');
         setError(null);
       }
@@ -276,7 +289,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
     }
 
     if (submissionCategory === 'CHALLENGE') {
-      if (!selectedChallenge) {
+      if (!selectedChallenge || !isChallengeActive(selectedChallenge)) {
         setError('Please select an active challenge or switch to Personal Environmental Activity.');
         return;
       }

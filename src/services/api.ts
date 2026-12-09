@@ -10,6 +10,9 @@ import {
   AuditLog,
   CommunityPost,
   LeaderboardEntry,
+  RankingsResponse,
+  ProfileSocialLinks,
+  ProfilePrivacySettings,
   SystemStats,
   AppNotification,
   MembershipCategory,
@@ -191,6 +194,17 @@ export const api = {
     profileImageUrl?: string;
     avatarUrl?: string;
     bio?: string;
+    nationality?: string;
+    countryOfResidence?: string;
+    gender?: string;
+    ageRange?: string;
+    dateOfBirth?: string;
+    institutionName?: string;
+    institutionCountry?: string;
+    environmentalInterests?: string[];
+    preferredLanguage?: string;
+    socialLinks?: ProfileSocialLinks;
+    profilePrivacy?: ProfilePrivacySettings;
     membershipCategory?: MembershipCategory;
     termsAccepted?: boolean;
     termsVersion?: string;
@@ -675,6 +689,9 @@ export const api = {
   getLeaderboard: () =>
     request<{ leaderboard: LeaderboardEntry[] }>('/api/rank'),
 
+  getRankings: () =>
+    request<RankingsResponse>('/api/rankings'),
+
   getCommunityPosts: () =>
     request<{ posts: CommunityPost[] }>('/api/community/posts'),
 
@@ -945,4 +962,10 @@ export const api = {
         body: JSON.stringify({ action: 'toggle-group-status', challengeId, groupId, status }),
       }
     ),
+
+  deleteMasterChallenge: (challengeId: string) =>
+    request<{ success: boolean }>('/api/master-challenges/manage', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'delete-master-challenge', challengeId }),
+    }),
 };

@@ -7,6 +7,19 @@ import { AchievementCardModal } from '../components/AchievementCardModal';
 import { BadgeEvaluationStats, getUserBadges, MovementBadge } from '../utils/badgeUtils';
 import { MembershipBadgeIcon } from '../components/MembershipBadgeIcon';
 import { UserAvatar } from '../components/UserAvatar';
+import { ProfilePrivacySettings, ProfileSocialLinks } from '../types';
+import {
+  AGE_RANGE_OPTIONS,
+  DEFAULT_PROFILE_PRIVACY,
+  ENVIRONMENTAL_INTEREST_OPTIONS,
+  GENDER_OPTIONS,
+  PREFERRED_LANGUAGE_OPTIONS,
+  formatMemberAgeFromDob,
+  getInstitutionLabelForCategory,
+  normalizeProfilePrivacy,
+  sanitizeSocialLinks,
+  sanitizeSocialUrl,
+} from '../utils/profileUtils';
 import {
   User as UserIcon,
   Mail,
@@ -28,6 +41,12 @@ import {
   Crown,
   Lock,
   Share2,
+  MapPin,
+  GraduationCap,
+  Link as LinkIcon,
+  Languages,
+  Heart,
+  ExternalLink,
 } from 'lucide-react';
 
 interface ProfilePageProps {
@@ -55,6 +74,25 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   const [fullName, setFullName] = useState(user?.fullName || '');
   const [bio, setBio] = useState(user?.bio || '');
   const [profileImageUrl, setProfileImageUrl] = useState<string>(user?.profileImageUrl || user?.avatarUrl || '');
+  const [nationality, setNationality] = useState(user?.nationality || '');
+  const [countryOfResidence, setCountryOfResidence] = useState(user?.countryOfResidence || '');
+  const [gender, setGender] = useState(user?.gender || '');
+  const [ageRange, setAgeRange] = useState(user?.ageRange || '');
+  const [dateOfBirth, setDateOfBirth] = useState(user?.dateOfBirth || '');
+  const [institutionName, setInstitutionName] = useState(user?.institutionName || '');
+  const [institutionCountry, setInstitutionCountry] = useState(user?.institutionCountry || '');
+  const [environmentalInterests, setEnvironmentalInterests] = useState<string[]>(user?.environmentalInterests || []);
+  const [preferredLanguage, setPreferredLanguage] = useState(user?.preferredLanguage || '');
+  const [socialLinks, setSocialLinks] = useState<ProfileSocialLinks>({
+    instagram: user?.socialLinks?.instagram || '',
+    facebook: user?.socialLinks?.facebook || '',
+    linkedin: user?.socialLinks?.linkedin || '',
+    other: user?.socialLinks?.other || '',
+  });
+  const [socialErrors, setSocialErrors] = useState<Partial<Record<keyof ProfileSocialLinks, string>>>({});
+  const [profilePrivacy, setProfilePrivacy] = useState<Required<ProfilePrivacySettings>>(
+    normalizeProfilePrivacy(user?.profilePrivacy)
+  );
   const [isLoading, setIsLoading] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -64,13 +102,34 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   const [achievementModalOpen, setAchievementModalOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const syncFormWithUser = (currentUser: NonNullable<typeof user>) => {
+    setFullName(currentUser.fullName || '');
+    setBio(currentUser.bio || '');
+    setProfileImageUrl(currentUser.profileImageUrl || currentUser.avatarUrl || '');
+    setNationality(currentUser.nationality || '');
+    setCountryOfResidence(currentUser.countryOfResidence || '');
+    setGender(currentUser.gender || '');
+    setAgeRange(currentUser.ageRange || '');
+    setDateOfBirth(currentUser.dateOfBirth || '');
+    setInstitutionName(currentUser.institutionName || '');
+    setInstitutionCountry(currentUser.institutionCountry || '');
+    setEnvironmentalInterests(currentUser.environmentalInterests || []);
+    setPreferredLanguage(currentUser.preferredLanguage || '');
+    setSocialLinks({
+      instagram: currentUser.socialLinks?.instagram || '',
+      facebook: currentUser.socialLinks?.facebook || '',
+      linkedin: currentUser.socialLinks?.linkedin || '',
+      other: currentUser.socialLinks?.other || '',
+    });
+    setSocialErrors({});
+    setProfilePrivacy(normalizeProfilePrivacy(currentUser.profilePrivacy));
+  };
+
   useEffect(() => {
     if (user && !isEditing) {
-      setFullName(user.fullName || '');
-      setBio(user.bio || '');
-      setProfileImageUrl(user.profileImageUrl || user?.avatarUrl || '');
+      syncFormWithUser(user);
     }
-  }, [user?.fullName, user?.bio, user?.profileImageUrl, user?.avatarUrl, isEditing]);
+  }, [user, isEditing]);
 
   useEffect(() => {
     if (!isAuthenticated || !user?.id) return;
@@ -158,14 +217,46 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     }
   };
 
+  const handleToggleInterest = (interest: string) => {
+    setEnvironmentalInterests((prev) =>
+      prev.includes(interest) ? prev.filter((item) => item !== interest) : [...prev, interest]
+    );
+  };
+
   const handleUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!fullName.trim()) return;
+    if (!fullName.trim()) {
+      setError('Full name is required.');
+      return;
+    }
 
+    const sanitized = sanitizeSocialLinks(socialLinks);
+    if (Object.keys(sanitized.errors).length > 0) {
+      setSocialErrors(sanitized.errors);
+      setError('Please fix the highlighted social link URLs before saving.');
+      return;
+    }
+
+    setSocialErrors({});
     setIsLoading(true);
     setError(null);
     try {
-      await updateProfile(fullName.trim(), profileImageUrl, bio.trim());
+      await updateProfile({
+        fullName: fullName.trim(),
+        profileImageUrl,
+        bio: bio.trim(),
+        nationality: nationality.trim(),
+        countryOfResidence: countryOfResidence.trim(),
+        gender: gender.trim(),
+        ageRange: ageRange.trim(),
+        dateOfBirth: dateOfBirth.trim(),
+        institutionName: institutionName.trim(),
+        institutionCountry: institutionCountry.trim(),
+        environmentalInterests,
+        preferredLanguage: preferredLanguage.trim(),
+        socialLinks: sanitized.links,
+        profilePrivacy: normalizeProfilePrivacy(profilePrivacy),
+      });
       setMsg('Profile updated successfully.');
       setIsEditing(false);
       onProfileUpdated?.();
@@ -322,10 +413,12 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
             <button
               onClick={() => {
-                setIsEditing(!isEditing);
-                setFullName(user.fullName || '');
-                setBio(user.bio || '');
-                setProfileImageUrl(user.profileImageUrl || user.avatarUrl || '');
+                const next = !isEditing;
+                setIsEditing(next);
+                if (next) {
+                  syncFormWithUser(user);
+                }
+                setError(null);
               }}
               className="px-3.5 py-2 rounded-xl border border-[#eadfce] bg-[#fbf7ed] hover:bg-white text-xs font-bold text-[#40281d] flex items-center gap-1.5 transition-all cursor-pointer shadow-2xs"
             >
@@ -355,8 +448,8 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
         {/* Edit Profile Sub-form */}
         {isEditing && (
-          <form onSubmit={handleUpdate} className="mt-5 pt-5 border-t border-[#eadfce] max-w-xl space-y-4 animate-fadeIn">
-            <div className="flex items-center justify-between">
+          <form onSubmit={handleUpdate} className="mt-5 pt-5 border-t border-[#eadfce] max-w-2xl space-y-5 animate-fadeIn">
+            <div className="flex items-center justify-between flex-wrap gap-2">
               <h3 className="text-xs font-bold uppercase tracking-wider text-[#40281d]">
                 Edit Your Information
               </h3>
@@ -394,26 +487,45 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
               </div>
             </div>
 
-            {/* Full Name */}
-            <div>
-              <label className="block text-[11px] font-bold text-[#40281d] uppercase mb-1">
-                Full Name
-              </label>
-              <input
-                type="text"
-                required
-                value={fullName}
-                onChange={(e) => setFullName(e.target.value)}
-                placeholder="Your full name"
-                className="w-full px-3 py-2 rounded-xl bg-white border border-[#eadfce] text-xs text-[#40281d] focus:border-[#e2a72e] focus:outline-hidden"
-              />
+            {/* Basic Identity & Bio */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label className="block text-[11px] font-bold text-[#40281d] uppercase mb-1">
+                  Full Name
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  placeholder="Your full name"
+                  className="w-full px-3 py-2 rounded-xl bg-white border border-[#eadfce] text-xs text-[#40281d] focus:border-[#e2a72e] focus:outline-hidden"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-[#40281d] uppercase mb-1">
+                  Preferred Language
+                </label>
+                <select
+                  value={preferredLanguage}
+                  onChange={(e) => setPreferredLanguage(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-white border border-[#eadfce] text-xs text-[#40281d] focus:border-[#e2a72e] focus:outline-hidden"
+                >
+                  <option value="">Select language (optional)</option>
+                  {PREFERRED_LANGUAGE_OPTIONS.map((lang) => (
+                    <option key={lang} value={lang}>
+                      {lang}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
-            {/* Short Bio */}
             <div>
               <div className="flex items-center justify-between mb-1">
                 <label className="block text-[11px] font-bold text-[#40281d] uppercase">
-                  Short Bio (Intro & Eco Goals)
+                  Short Bio (Intro &amp; Eco Goals)
                 </label>
                 <span className="text-[10px] text-[#78675e]">{bio.length}/250</span>
               </div>
@@ -427,6 +539,221 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
               />
             </div>
 
+            {/* Demographics */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+              <div>
+                <label className="block text-[11px] font-bold text-[#40281d] uppercase mb-1">
+                  Gender
+                </label>
+                <select
+                  value={gender}
+                  onChange={(e) => setGender(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-white border border-[#eadfce] text-xs text-[#40281d] focus:border-[#e2a72e] focus:outline-hidden"
+                >
+                  <option value="">Select (optional)</option>
+                  {GENDER_OPTIONS.map((opt) => (
+                    <option key={opt} value={opt}>
+                      {opt}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-[#40281d] uppercase mb-1">
+                  Age Range
+                </label>
+                <select
+                  value={ageRange}
+                  onChange={(e) => setAgeRange(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-white border border-[#eadfce] text-xs text-[#40281d] focus:border-[#e2a72e] focus:outline-hidden"
+                >
+                  <option value="">Select (optional)</option>
+                  {AGE_RANGE_OPTIONS.map((opt) => (
+                    <option key={opt} value={opt}>
+                      {opt}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-[#40281d] uppercase mb-1">
+                  Date of Birth <span className="text-[9px] font-normal text-[#78675e]">(Private)</span>
+                </label>
+                <input
+                  type="date"
+                  value={dateOfBirth}
+                  onChange={(e) => setDateOfBirth(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-white border border-[#eadfce] text-xs text-[#40281d] focus:border-[#e2a72e] focus:outline-hidden"
+                />
+              </div>
+            </div>
+
+            {/* Location & Institution */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label className="block text-[11px] font-bold text-[#40281d] uppercase mb-1">
+                  Nationality
+                </label>
+                <input
+                  type="text"
+                  maxLength={80}
+                  value={nationality}
+                  onChange={(e) => setNationality(e.target.value)}
+                  placeholder="e.g. Nigerian, Kenyan, British"
+                  className="w-full px-3 py-2 rounded-xl bg-white border border-[#eadfce] text-xs text-[#40281d] focus:border-[#e2a72e] focus:outline-hidden"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-[#40281d] uppercase mb-1">
+                  Country of Residence
+                </label>
+                <input
+                  type="text"
+                  maxLength={80}
+                  value={countryOfResidence}
+                  onChange={(e) => setCountryOfResidence(e.target.value)}
+                  placeholder="e.g. Nigeria, United Kingdom"
+                  className="w-full px-3 py-2 rounded-xl bg-white border border-[#eadfce] text-xs text-[#40281d] focus:border-[#e2a72e] focus:outline-hidden"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-[#40281d] uppercase mb-1">
+                  {getInstitutionLabelForCategory(user.membershipCategory)}
+                </label>
+                <input
+                  type="text"
+                  maxLength={120}
+                  value={institutionName}
+                  onChange={(e) => setInstitutionName(e.target.value)}
+                  placeholder="Enter name (optional)"
+                  className="w-full px-3 py-2 rounded-xl bg-white border border-[#eadfce] text-xs text-[#40281d] focus:border-[#e2a72e] focus:outline-hidden"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-[#40281d] uppercase mb-1">
+                  School / Institution Country
+                </label>
+                <input
+                  type="text"
+                  maxLength={80}
+                  value={institutionCountry}
+                  onChange={(e) => setInstitutionCountry(e.target.value)}
+                  placeholder="Country of school or community"
+                  className="w-full px-3 py-2 rounded-xl bg-white border border-[#eadfce] text-xs text-[#40281d] focus:border-[#e2a72e] focus:outline-hidden"
+                />
+              </div>
+            </div>
+
+            {/* Environmental Interests */}
+            <div>
+              <label className="block text-[11px] font-bold text-[#40281d] uppercase mb-1.5">
+                Environmental Interests
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {ENVIRONMENTAL_INTEREST_OPTIONS.map((interest) => {
+                  const selected = environmentalInterests.includes(interest);
+                  return (
+                    <button
+                      key={interest}
+                      type="button"
+                      onClick={() => handleToggleInterest(interest)}
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-all cursor-pointer ${
+                        selected
+                          ? 'bg-[#dce8d8] text-[#365646] border-[#46705b]'
+                          : 'bg-[#fbf7ed] text-[#5c463b] border-[#eadfce] hover:border-[#e2a72e]'
+                      }`}
+                    >
+                      {interest}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Optional Social Media Links */}
+            <div className="space-y-2.5">
+              <label className="block text-[11px] font-bold text-[#40281d] uppercase">
+                Optional Social Media Links
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {(
+                  [
+                    { key: 'instagram', label: 'Instagram', placeholder: 'https://instagram.com/username' },
+                    { key: 'facebook', label: 'Facebook', placeholder: 'https://facebook.com/username' },
+                    { key: 'linkedin', label: 'LinkedIn', placeholder: 'https://linkedin.com/in/username' },
+                    { key: 'other', label: 'Website / Other Link', placeholder: 'https://example.org' },
+                  ] as const
+                ).map((item) => (
+                  <div key={item.key}>
+                    <span className="block text-[10px] font-semibold text-[#78675e] mb-0.5">{item.label}</span>
+                    <input
+                      type="text"
+                      value={socialLinks[item.key] || ''}
+                      onChange={(e) => {
+                        const nextVal = e.target.value;
+                        setSocialLinks((prev) => ({ ...prev, [item.key]: nextVal }));
+                        if (socialErrors[item.key]) {
+                          setSocialErrors((prev) => ({ ...prev, [item.key]: undefined }));
+                        }
+                      }}
+                      placeholder={item.placeholder}
+                      className={`w-full px-3 py-1.5 rounded-xl bg-white border text-xs text-[#40281d] focus:outline-hidden ${
+                        socialErrors[item.key]
+                          ? 'border-red-400 focus:border-red-500'
+                          : 'border-[#eadfce] focus:border-[#e2a72e]'
+                      }`}
+                    />
+                    {socialErrors[item.key] && (
+                      <p className="text-[10px] text-red-600 mt-0.5">{socialErrors[item.key]}</p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Privacy Controls */}
+            <div className="p-3.5 rounded-2xl bg-[#fbf7ed] border border-[#eadfce] space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-[11px] font-bold uppercase tracking-wider text-[#40281d] flex items-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5 text-[#8b6508]" />
+                  <span>Public Profile Privacy Controls</span>
+                </h4>
+                <span className="text-[10px] text-[#78675e]">Default keeps Date of Birth private</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-[#40281d]">
+                {(
+                  [
+                    { key: 'showDateOfBirthPublicly', label: 'Show Date of Birth publicly' },
+                    { key: 'showAgeRangePublicly', label: 'Show Age Range publicly' },
+                    { key: 'showLocationPublicly', label: 'Show Nationality & Country publicly' },
+                    { key: 'showInstitutionPublicly', label: 'Show School / Community publicly' },
+                    { key: 'showSocialLinksPublicly', label: 'Show Social Media Links publicly' },
+                  ] as const
+                ).map((item) => (
+                  <label key={item.key} className="flex items-center gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(profilePrivacy[item.key])}
+                      onChange={(e) =>
+                        setProfilePrivacy((prev) => ({
+                          ...DEFAULT_PROFILE_PRIVACY,
+                          ...prev,
+                          [item.key]: e.target.checked,
+                        }))
+                      }
+                      className="rounded border-[#eadfce] text-[#40281d] focus:ring-[#e2a72e]"
+                    />
+                    <span className="text-[11px] text-[#5c463b]">{item.label}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+
             <div className="flex items-center gap-2">
               <button
                 type="submit"
@@ -437,7 +764,10 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setIsEditing(false)}
+                onClick={() => {
+                  setIsEditing(false);
+                  syncFormWithUser(user);
+                }}
                 className="px-3.5 py-2 rounded-xl text-xs font-semibold text-[#78675e] hover:text-[#40281d] cursor-pointer"
               >
                 Cancel
@@ -460,6 +790,192 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
           </div>
         )}
       </div>
+
+      {/* Member Profile Details Section */}
+      {(() => {
+        const privacy = normalizeProfilePrivacy(user.profilePrivacy);
+        const formattedDob = formatMemberAgeFromDob(user.dateOfBirth);
+        const safeLinks = (['instagram', 'facebook', 'linkedin', 'other'] as const)
+          .map((key) => {
+            const check = sanitizeSocialUrl(user.socialLinks?.[key]);
+            if (!check.valid || !check.value) return null;
+            return {
+              key,
+              label:
+                key === 'instagram'
+                  ? 'Instagram'
+                  : key === 'facebook'
+                  ? 'Facebook'
+                  : key === 'linkedin'
+                  ? 'LinkedIn'
+                  : 'Website',
+              url: check.value,
+            };
+          })
+          .filter(Boolean) as Array<{ key: string; label: string; url: string }>;
+
+        const hasDetails = Boolean(
+          user.nationality ||
+            user.countryOfResidence ||
+            user.gender ||
+            user.ageRange ||
+            formattedDob ||
+            user.institutionName ||
+            user.institutionCountry ||
+            user.preferredLanguage ||
+            (user.environmentalInterests && user.environmentalInterests.length > 0) ||
+            safeLinks.length > 0
+        );
+
+        return (
+          <div className="app-card p-5 border border-[#eadfce] space-y-3.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <h2 className="font-serif-heading text-lg font-bold text-[#40281d]">
+                Profile Details
+              </h2>
+              {!isEditing && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    syncFormWithUser(user);
+                    setIsEditing(true);
+                  }}
+                  className="text-xs font-bold text-[#8b6508] hover:text-[#40281d] cursor-pointer"
+                >
+                  {hasDetails ? 'Update Details' : '+ Add Profile Details'}
+                </button>
+              )}
+            </div>
+
+            {!hasDetails ? (
+              <p className="text-xs text-[#78675e]">
+                Add your nationality, country, school or community, interests, or social links via &quot;Edit Profile&quot;. Your membership category ({user.membershipCategory}) remains locked for challenge fairness.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                {(user.nationality || user.countryOfResidence) && (
+                  <div className="p-3 rounded-xl bg-[#fbf7ed] border border-[#eadfce] flex items-start gap-2.5">
+                    <MapPin className="w-4 h-4 text-[#e2a72e] mt-0.5 flex-shrink-0" />
+                    <div>
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-[#78675e] block">
+                        Location &amp; Nationality
+                      </span>
+                      <span className="font-semibold text-[#40281d]">
+                        {[user.nationality, user.countryOfResidence].filter(Boolean).join(' • ')}
+                      </span>
+                      {!privacy.showLocationPublicly && (
+                        <span className="block text-[10px] text-[#78675e] mt-0.5">Hidden from public profile</span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {(user.institutionName || user.institutionCountry) && (
+                  <div className="p-3 rounded-xl bg-[#fbf7ed] border border-[#eadfce] flex items-start gap-2.5">
+                    <GraduationCap className="w-4 h-4 text-[#46705b] mt-0.5 flex-shrink-0" />
+                    <div>
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-[#78675e] block">
+                        {getInstitutionLabelForCategory(user.membershipCategory)}
+                      </span>
+                      <span className="font-semibold text-[#40281d]">
+                        {[user.institutionName, user.institutionCountry].filter(Boolean).join(' • ')}
+                      </span>
+                      {!privacy.showInstitutionPublicly && (
+                        <span className="block text-[10px] text-[#78675e] mt-0.5">Hidden from public profile</span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {(user.gender || user.ageRange || formattedDob) && (
+                  <div className="p-3 rounded-xl bg-[#fbf7ed] border border-[#eadfce] flex items-start gap-2.5">
+                    <UserIcon className="w-4 h-4 text-[#8b6508] mt-0.5 flex-shrink-0" />
+                    <div>
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-[#78675e] block">
+                        Personal Info
+                      </span>
+                      <div className="font-semibold text-[#40281d] space-y-0.5">
+                        {(user.gender || user.ageRange) && (
+                          <div>{[user.gender, user.ageRange].filter(Boolean).join(' • ')}</div>
+                        )}
+                        {formattedDob && (
+                          <div className="text-[11px] font-normal text-[#5c463b] flex items-center gap-1.5">
+                            <span>DOB: {formattedDob}</span>
+                            {!privacy.showDateOfBirthPublicly && (
+                              <span className="px-1.5 py-0.2 rounded bg-[#eadfce]/70 text-[9px] font-bold text-[#5c463b]">
+                                Private
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {user.preferredLanguage && (
+                  <div className="p-3 rounded-xl bg-[#fbf7ed] border border-[#eadfce] flex items-start gap-2.5">
+                    <Languages className="w-4 h-4 text-[#4d3a68] mt-0.5 flex-shrink-0" />
+                    <div>
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-[#78675e] block">
+                        Preferred Language
+                      </span>
+                      <span className="font-semibold text-[#40281d]">{user.preferredLanguage}</span>
+                    </div>
+                  </div>
+                )}
+
+                {user.environmentalInterests && user.environmentalInterests.length > 0 && (
+                  <div className="sm:col-span-2 p-3 rounded-xl bg-[#fbf7ed] border border-[#eadfce]">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-[#78675e] flex items-center gap-1 mb-1.5">
+                      <Heart className="w-3 h-3 text-[#46705b]" />
+                      <span>Environmental Interests</span>
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {user.environmentalInterests.map((interest) => (
+                        <span
+                          key={interest}
+                          className="px-2.5 py-0.5 rounded-full bg-[#dce8d8] text-[#365646] border border-[#c4d9bf] text-[11px] font-semibold"
+                        >
+                          {interest}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {safeLinks.length > 0 && (
+                  <div className="sm:col-span-2 p-3 rounded-xl bg-[#fbf7ed] border border-[#eadfce]">
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-[#78675e] flex items-center gap-1">
+                        <LinkIcon className="w-3 h-3 text-[#8b6508]" />
+                        <span>Social Links</span>
+                      </span>
+                      {!privacy.showSocialLinksPublicly && (
+                        <span className="text-[10px] text-[#78675e]">Hidden from public profile</span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {safeLinks.map((item) => (
+                        <a
+                          key={item.key}
+                          href={item.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-[#eadfce] hover:border-[#e2a72e] text-[11px] font-semibold text-[#40281d]"
+                        >
+                          <span>{item.label}</span>
+                          <ExternalLink className="w-3 h-3 text-[#78675e]" />
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Verified Environmental Impact Record */}
       <div className="space-y-3">

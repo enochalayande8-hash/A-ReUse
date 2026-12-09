@@ -112,6 +112,17 @@ service cloud.firestore {
         (!('membershipCategory' in data) || data.membershipCategory == null ||
          data.membershipCategory in ['High School Student', 'College Student', 'Community Individual']) &&
         (!('bio' in data) || data.bio == null || (data.bio is string && data.bio.size() <= 1000)) &&
+        (!('nationality' in data) || data.nationality == null || (data.nationality is string && data.nationality.size() <= 80)) &&
+        (!('countryOfResidence' in data) || data.countryOfResidence == null || (data.countryOfResidence is string && data.countryOfResidence.size() <= 80)) &&
+        (!('gender' in data) || data.gender == null || (data.gender is string && data.gender.size() <= 40)) &&
+        (!('ageRange' in data) || data.ageRange == null || (data.ageRange is string && data.ageRange.size() <= 32)) &&
+        (!('dateOfBirth' in data) || data.dateOfBirth == null || (data.dateOfBirth is string && data.dateOfBirth.size() <= 32)) &&
+        (!('institutionName' in data) || data.institutionName == null || (data.institutionName is string && data.institutionName.size() <= 150)) &&
+        (!('institutionCountry' in data) || data.institutionCountry == null || (data.institutionCountry is string && data.institutionCountry.size() <= 80)) &&
+        (!('environmentalInterests' in data) || data.environmentalInterests == null || (data.environmentalInterests is list && data.environmentalInterests.size() <= 12)) &&
+        (!('preferredLanguage' in data) || data.preferredLanguage == null || (data.preferredLanguage is string && data.preferredLanguage.size() <= 48)) &&
+        (!('socialLinks' in data) || data.socialLinks == null || data.socialLinks is map) &&
+        (!('profilePrivacy' in data) || data.profilePrivacy == null || data.profilePrivacy is map) &&
         (!('termsVersion' in data) || data.termsVersion == null || (data.termsVersion is string && data.termsVersion.size() <= 64));
     }
 
@@ -427,6 +438,9 @@ service cloud.firestore {
          incoming().role == existing().role &&
          incoming().diff(existing()).affectedKeys().hasOnly([
            'fullName', 'profileImageUrl', 'avatarUrl', 'bio',
+           'nationality', 'countryOfResidence', 'gender', 'ageRange', 'dateOfBirth',
+           'institutionName', 'institutionCountry', 'environmentalInterests',
+           'preferredLanguage', 'socialLinks', 'profilePrivacy',
            'membershipCategory', 'termsAccepted', 'termsVersion', 'termsAcceptedAt',
            'fcmTokens', 'pushNotificationsEnabled', 'updatedAt', 'firebaseUid'
          ])) ||
@@ -462,6 +476,9 @@ service cloud.firestore {
          incoming().diff(existing()).affectedKeys().hasOnly([
            'fullName', 'email', 'role', 'accountStatus', 'createdAt',
            'profileImageUrl', 'avatarUrl', 'bio',
+           'nationality', 'countryOfResidence', 'gender', 'ageRange', 'dateOfBirth',
+           'institutionName', 'institutionCountry', 'environmentalInterests',
+           'preferredLanguage', 'socialLinks', 'profilePrivacy',
            'membershipCategory', 'termsAccepted', 'termsVersion', 'termsAcceptedAt',
            'fcmTokens', 'pushNotificationsEnabled', 'updatedAt', 'firebaseUid'
          ])) ||

@@ -25,6 +25,7 @@ import { MEMBERSHIP_CATEGORIES } from '../utils/communityPolicy';
 import {
   computeSevenDayEndDate,
   isChallengeExpired,
+  isChallengeUpcoming,
   getChallengeRemainingLabel,
   formatEligibleCategoriesLabel,
   isMasterChallenge,
@@ -77,6 +78,7 @@ import {
   fetchOrgProfileFromFirestore,
   fetchRegisteredUsersFromFirestore,
   saveChallengeToFirestore,
+  updateChallengeDetailsInFirestore,
   renewChallengeInFirestore,
   deleteChallengeFromFirestore,
   savePrizeToFirestore,
@@ -92,6 +94,8 @@ import {
   fetchSystemStatsFromFirestore,
   createNotificationInFirestore,
   fetchMasterChallengeGroupsFromFirestore,
+  syncChallengePeerReviewModeInFirestore,
+  invalidateFirestoreCache,
 } from '../services/firebase/firestoreService';
 
 interface TopAdminPanelProps {
@@ -236,6 +240,20 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
     status: 'ACTIVE' as Challenge['status'],
   });
   const [isSavingMasterEdit, setIsSavingMasterEdit] = useState(false);
+
+  // Standard 7-Day Challenge Inline Edit State
+  const [editingStandardChallengeId, setEditingStandardChallengeId] = useState<string | null>(null);
+  const [editStandardForm, setEditStandardForm] = useState({
+    title: '',
+    description: '',
+    startDate: new Date().toISOString().split('T')[0],
+    pointsReward: 15,
+    eligibleCategories: [...MEMBERSHIP_CATEGORIES] as MembershipCategory[],
+    requiredActionsText: '',
+    rulesText: '',
+    status: 'ACTIVE' as Challenge['status'],
+  });
+  const [isSavingStandardEdit, setIsSavingStandardEdit] = useState(false);
 
   // New prize form state
   const [showPrizeForm, setShowPrizeForm] = useState(false);
@@ -497,10 +515,18 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
     const nextVal = !(challenge.peerReviewEnabled === true);
     setTogglingPeerChallengeId(challenge.id);
     try {
-      await api
-        .updateChallenge(challenge.id, { peerReviewEnabled: nextVal })
-        .catch(() => null);
+      if (isMasterChallenge(challenge)) {
+        await api
+          .updateMasterChallenge({ challengeId: challenge.id, peerReviewEnabled: nextVal })
+          .catch(() => null);
+      } else {
+        await api
+          .updateChallenge(challenge.id, { peerReviewEnabled: nextVal })
+          .catch(() => null);
+      }
       await saveChallengeToFirestore({ ...challenge, peerReviewEnabled: nextVal });
+      await syncChallengePeerReviewModeInFirestore(challenge.id, nextVal);
+      invalidateFirestoreCache('challenges');
       showMsg(
         'success',
         `Peer Review ${nextVal ? 'ENABLED' : 'DISABLED'} for "${challenge.title}".`
@@ -542,8 +568,14 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   const handleDeleteChallenge = async (id: string) => {
     if (!confirm('Are you sure you want to delete this challenge?')) return;
     try {
-      await api.deleteChallenge(id).catch(() => null);
+      const target = challenges.find((c) => c.id === id);
+      if (target && isMasterChallenge(target)) {
+        await api.deleteMasterChallenge(id).catch(() => null);
+      } else {
+        await api.deleteChallenge(id).catch(() => null);
+      }
       await deleteChallengeFromFirestore(id);
+      invalidateFirestoreCache('challenges');
       showMsg('success', 'Challenge deleted.');
       onRefreshData();
       loadAllAdminData();
@@ -687,6 +719,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         rulesText: 'Secret Group IDs are bound per Master Challenge and cannot be switched after registration\nPeer reviews within Master Challenges only pair participants across different groups',
       });
       setMasterDraftGroups([{ groupName: '', secretCode: '' }]);
+      invalidateFirestoreCache('challenges');
       onRefreshData();
       loadAllAdminData();
     } catch (err: any) {
@@ -717,6 +750,8 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         peerReviewEnabled: editMasterForm.peerReviewEnabled,
         status: editMasterForm.status,
       });
+      await syncChallengePeerReviewModeInFirestore(challengeId, editMasterForm.peerReviewEnabled);
+      invalidateFirestoreCache('challenges');
       showMsg('success', 'Master Challenge schedule and details updated.');
       setEditingMasterId(null);
       onRefreshData();
@@ -725,6 +760,98 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       showMsg('error', err?.message || 'Failed to update Master Challenge.');
     } finally {
       setIsSavingMasterEdit(false);
+    }
+  };
+
+  const handleOpenEditStandardChallenge = (c: Challenge) => {
+    if (editingStandardChallengeId === c.id) {
+      setEditingStandardChallengeId(null);
+      return;
+    }
+    setEditingStandardChallengeId(c.id);
+    setEditingMasterId(null);
+    setExpandedGroupsChallengeId(null);
+    setEditStandardForm({
+      title: c.title || '',
+      description: c.description || '',
+      startDate: (c.startDate ? new Date(c.startDate).toISOString() : new Date().toISOString()).split('T')[0],
+      pointsReward: Number(c.pointsReward) || 15,
+      eligibleCategories:
+        Array.isArray(c.eligibleCategories) && c.eligibleCategories.length > 0
+          ? c.eligibleCategories
+          : [...MEMBERSHIP_CATEGORIES],
+      requiredActionsText: (c.requiredActions || []).join('\n'),
+      rulesText: (c.rules || []).join('\n'),
+      status: c.status || 'ACTIVE',
+    });
+  };
+
+  const handleSaveStandardChallengeEdit = async (challengeId: string) => {
+    if (!editStandardForm.title.trim() || !editStandardForm.description.trim()) {
+      showMsg('error', 'Challenge title and description are required.');
+      return;
+    }
+    const pts = Math.round(Number(editStandardForm.pointsReward));
+    if (!Number.isFinite(pts) || pts < 1 || pts > 5000) {
+      showMsg('error', 'Points per qualifying action must be between 1 and 5000.');
+      return;
+    }
+    setIsSavingStandardEdit(true);
+    try {
+      const startIso = editStandardForm.startDate
+        ? new Date(editStandardForm.startDate + 'T00:00:00.000Z').toISOString()
+        : new Date().toISOString();
+      const parsedActions = editStandardForm.requiredActionsText
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const parsedRules = editStandardForm.rulesText
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean);
+
+      await api
+        .updateChallenge(challengeId, {
+          title: editStandardForm.title.trim(),
+          description: editStandardForm.description,
+          pointsReward: pts,
+          startDate: startIso,
+          eligibleCategories: editStandardForm.eligibleCategories,
+          eligibilityRequirements: editStandardForm.eligibleCategories.join(', '),
+          requiredActions: parsedActions,
+          rules: parsedRules,
+          status: editStandardForm.status,
+        })
+        .catch(() => null);
+
+      await updateChallengeDetailsInFirestore(
+        challengeId,
+        {
+          title: editStandardForm.title.trim(),
+          description: editStandardForm.description,
+          pointsReward: pts,
+          startDate: startIso,
+          eligibleCategories: editStandardForm.eligibleCategories,
+          eligibilityRequirements: editStandardForm.eligibleCategories.join(', '),
+          requiredActions: parsedActions,
+          rules: parsedRules,
+          status: editStandardForm.status,
+        },
+        user,
+        { isTopAdmin: true }
+      );
+      invalidateFirestoreCache('challenges');
+      showMsg(
+        'success',
+        `Challenge "${editStandardForm.title.trim()}" updated (+${pts} pts). Applies to future submissions only; prior approved points stay preserved.`
+      );
+      setEditingStandardChallengeId(null);
+      onRefreshData();
+      loadAllAdminData();
+    } catch (err: any) {
+      showMsg('error', err?.message || 'Failed to update challenge.');
+    } finally {
+      setIsSavingStandardEdit(false);
     }
   };
 
@@ -743,6 +870,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
           : {}),
       });
       setNewGroupDraft({ groupName: '', secretCode: '' });
+      invalidateFirestoreCache('challenges');
       showMsg('success', 'Participating group added with unique Secret Group ID.');
       await loadGroupsForMasterChallenge(challengeId);
       onRefreshData();
@@ -767,6 +895,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         secretCode: editGroupValues.secretCode.trim().toUpperCase(),
       });
       setEditingGroupId(null);
+      invalidateFirestoreCache('challenges');
       showMsg('success', 'Group updated.');
       await loadGroupsForMasterChallenge(challengeId);
       onRefreshData();
@@ -782,6 +911,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
     setSavingGroupActionId(group.id);
     try {
       await api.toggleMasterChallengeGroupStatus(challengeId, group.id, nextStatus);
+      invalidateFirestoreCache('challenges');
       showMsg('success', `Group "${group.groupName}" ${nextStatus === 'ACTIVE' ? 'activated' : 'deactivated'}.`);
       await loadGroupsForMasterChallenge(challengeId);
       onRefreshData();
@@ -2872,8 +3002,78 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                       >
                         <option value="ACTIVE">ACTIVE</option>
                         <option value="UPCOMING">UPCOMING</option>
-                        <option value="INACTIVE">INACTIVE</option>
+                        <option value="INACTIVE">INACTIVE (Paused)</option>
+                        <option value="COMPLETED">COMPLETED (Closed)</option>
                       </select>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-bold text-[#2C1810] mb-1">
+                        Eligibility Requirements Note
+                      </label>
+                      <input
+                        type="text"
+                        value={editMasterForm.eligibilityRequirements}
+                        onChange={(e) =>
+                          setEditMasterForm((f) => ({ ...f, eligibilityRequirements: e.target.value }))
+                        }
+                        className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                      />
+                    </div>
+                    <div className="flex items-end justify-between gap-2 p-2.5 rounded-lg bg-white border border-[#2C1810]/15">
+                      <span className="text-[11px] font-bold text-[#2C1810]">
+                        Cross-Group Peer Review
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditMasterForm((f) => ({
+                            ...f,
+                            peerReviewEnabled: !f.peerReviewEnabled,
+                          }))
+                        }
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                          editMasterForm.peerReviewEnabled
+                            ? 'bg-[#2C1810] text-[#D4AF37] border-[#D4AF37]'
+                            : 'bg-stone-100 text-[#5D4037] border-[#2C1810]/15'
+                        }`}
+                      >
+                        {editMasterForm.peerReviewEnabled ? 'ON' : 'OFF'}
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-[#2C1810] mb-1">
+                      Eligible Member Categories
+                    </label>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {MEMBERSHIP_CATEGORIES.map((category) => {
+                        const selected = editMasterForm.eligibleCategories.includes(category);
+                        return (
+                          <button
+                            key={category}
+                            type="button"
+                            onClick={() => {
+                              const next = selected
+                                ? editMasterForm.eligibleCategories.filter((cat) => cat !== category)
+                                : [...editMasterForm.eligibleCategories, category];
+                              setEditMasterForm((f) => ({
+                                ...f,
+                                eligibleCategories: next.length > 0 ? next : [category],
+                              }));
+                            }}
+                            className={`p-2 rounded-lg border text-left flex items-center justify-between text-[11px] font-bold cursor-pointer ${
+                              selected
+                                ? 'bg-white border-[#D4AF37] text-[#2C1810]'
+                                : 'bg-white/60 border-[#2C1810]/15 text-[#795548]'
+                            }`}
+                          >
+                            <MembershipBadgeIcon category={category} showLabel size="sm" />
+                            <span>{selected ? '✓' : ''}</span>
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                   <div>
@@ -2932,6 +3132,8 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                   ) : (
                     activeAndUpcoming.map((c) => {
                       const isMaster = isMasterChallenge(c);
+                      const isPaused = c.status === 'INACTIVE';
+                      const isUpcoming = isChallengeUpcoming(c);
                       return (
                         <div
                           key={c.id}
@@ -2946,7 +3148,15 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                                     MASTER CHALLENGE
                                   </span>
                                 )}
-                                <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                <span
+                                  className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                                    isPaused
+                                      ? 'bg-stone-200 text-stone-700 border-stone-300'
+                                      : isUpcoming
+                                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                      : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  }`}
+                                >
                                   {getChallengeRemainingLabel(c)}
                                 </span>
                                 <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#2C1810] text-[#D4AF37]">
@@ -2973,7 +3183,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                             </div>
 
                             <div className="flex flex-wrap items-center gap-2 flex-shrink-0">
-                              {isMaster && (
+                              {isMaster ? (
                                 <>
                                   <button
                                     type="button"
@@ -2992,6 +3202,15 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                                     <span>Edit</span>
                                   </button>
                                 </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenEditStandardChallenge(c)}
+                                  className="px-3 py-1.5 rounded-xl bg-stone-100 text-[#2C1810] border border-[#2C1810]/15 text-[11px] font-bold hover:bg-stone-200 flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                  <span>{editingStandardChallengeId === c.id ? 'Close' : 'Edit'}</span>
+                                </button>
                               )}
 
                               <button
@@ -3026,6 +3245,169 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                           <div className="p-3 rounded-xl bg-[#FDFBF7] border border-[#2C1810]/5">
                             <FormattedDescription text={c.description} />
                           </div>
+
+                          {!isMaster && editingStandardChallengeId === c.id && (
+                            <div className="p-4 rounded-xl bg-[#FDFBF7] border border-[#D4AF37]/50 space-y-3">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-xs font-bold text-[#2C1810]">
+                                  Edit Standard Challenge Settings
+                                </span>
+                                <span className="text-[10px] text-[#795548]">
+                                  Point changes apply to future submissions only; prior approved submissions keep awarded points.
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                                <div className="sm:col-span-2">
+                                  <label className="block text-[11px] font-bold text-[#2C1810] mb-1">
+                                    Challenge Title
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={editStandardForm.title}
+                                    onChange={(e) =>
+                                      setEditStandardForm((f) => ({ ...f, title: e.target.value }))
+                                    }
+                                    className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="block text-[11px] font-bold text-[#2C1810] mb-1">
+                                    Points / Qualifying Trip
+                                  </label>
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    max={5000}
+                                    value={editStandardForm.pointsReward}
+                                    onChange={(e) =>
+                                      setEditStandardForm((f) => ({
+                                        ...f,
+                                        pointsReward: parseInt(e.target.value, 10) || 1,
+                                      }))
+                                    }
+                                    className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="block text-[11px] font-bold text-[#2C1810] mb-1">
+                                    Status
+                                  </label>
+                                  <select
+                                    value={editStandardForm.status}
+                                    onChange={(e) =>
+                                      setEditStandardForm((f) => ({
+                                        ...f,
+                                        status: e.target.value as Challenge['status'],
+                                      }))
+                                    }
+                                    className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                                  >
+                                    <option value="ACTIVE">ACTIVE</option>
+                                    <option value="INACTIVE">PAUSED / INACTIVE</option>
+                                  </select>
+                                </div>
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-bold text-[#2C1810] mb-1">
+                                  Eligible Member Categories
+                                </label>
+                                <div className="flex flex-wrap gap-2">
+                                  {MEMBERSHIP_CATEGORIES.map((category) => {
+                                    const selected = editStandardForm.eligibleCategories.includes(category);
+                                    return (
+                                      <button
+                                        key={category}
+                                        type="button"
+                                        onClick={() => {
+                                          setEditStandardForm((f) => {
+                                            const next = selected
+                                              ? f.eligibleCategories.filter((cat) => cat !== category)
+                                              : [...f.eligibleCategories, category];
+                                            return {
+                                              ...f,
+                                              eligibleCategories: next.length > 0 ? next : [category],
+                                            };
+                                          });
+                                        }}
+                                        className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                                          selected
+                                            ? 'bg-[#2C1810] text-[#D4AF37] border-[#2C1810]'
+                                            : 'bg-white text-[#5D4037] border-[#2C1810]/15'
+                                        }`}
+                                      >
+                                        {selected ? '✓ ' : ''}
+                                        {category}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-bold text-[#2C1810] mb-1">
+                                  Description
+                                </label>
+                                <textarea
+                                  rows={3}
+                                  value={editStandardForm.description}
+                                  onChange={(e) =>
+                                    setEditStandardForm((f) => ({ ...f, description: e.target.value }))
+                                  }
+                                  className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                                />
+                              </div>
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                <div>
+                                  <label className="block text-[11px] font-bold text-[#2C1810] mb-1">
+                                    Required Actions (One per line)
+                                  </label>
+                                  <textarea
+                                    rows={2}
+                                    value={editStandardForm.requiredActionsText}
+                                    onChange={(e) =>
+                                      setEditStandardForm((f) => ({
+                                        ...f,
+                                        requiredActionsText: e.target.value,
+                                      }))
+                                    }
+                                    className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="block text-[11px] font-bold text-[#2C1810] mb-1">
+                                    Challenge Rules (One per line)
+                                  </label>
+                                  <textarea
+                                    rows={2}
+                                    value={editStandardForm.rulesText}
+                                    onChange={(e) =>
+                                      setEditStandardForm((f) => ({
+                                        ...f,
+                                        rulesText: e.target.value,
+                                      }))
+                                    }
+                                    className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                                  />
+                                </div>
+                              </div>
+                              <div className="flex justify-end gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingStandardChallengeId(null)}
+                                  className="px-3 py-1.5 rounded-lg text-xs font-bold text-[#795548] cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isSavingStandardEdit}
+                                  onClick={() => handleSaveStandardChallengeEdit(c.id)}
+                                  className="px-4 py-1.5 rounded-lg bg-[#2C1810] text-[#D4AF37] text-xs font-bold cursor-pointer disabled:opacity-50"
+                                >
+                                  {isSavingStandardEdit ? 'Saving...' : 'Save Challenge'}
+                                </button>
+                              </div>
+                            </div>
+                          )}
 
                           {isMaster && renderEditMasterPanel(c)}
                           {isMaster && renderGroupManagementPanel(c)}

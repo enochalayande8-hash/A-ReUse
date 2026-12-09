@@ -9,6 +9,7 @@ import {
   fetchSettingFromFirestore,
   fetchChallengesFromFirestore,
   saveChallengeToFirestore,
+  updateChallengeDetailsInFirestore,
   renewChallengeInFirestore,
   createNotificationInFirestore,
 } from '../services/firebase/firestoreService';
@@ -19,6 +20,7 @@ import { MEMBERSHIP_CATEGORIES } from '../utils/communityPolicy';
 import {
   computeSevenDayEndDate,
   isChallengeExpired,
+  isMasterChallenge,
   getChallengeRemainingLabel,
   formatEligibleCategoriesLabel,
 } from '../utils/challengeUtils';
@@ -38,6 +40,7 @@ import {
   PlusCircle,
   RefreshCw,
   ArrowRight,
+  Pencil,
 } from 'lucide-react';
 
 interface AdminReviewPageProps {
@@ -105,6 +108,18 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
   );
   const [isSavingChallenge, setIsSavingChallenge] = useState(false);
   const [renewingChallengeId, setRenewingChallengeId] = useState<string | null>(null);
+  const [editingChallengeId, setEditingChallengeId] = useState<string | null>(null);
+  const [editChallengeForm, setEditChallengeForm] = useState({
+    title: '',
+    description: '',
+    pointsReward: 15,
+    startDate: new Date().toISOString().split('T')[0],
+    eligibleCategories: [...MEMBERSHIP_CATEGORIES] as MembershipCategory[],
+    requiredActionsText: '',
+    rulesText: '',
+    status: 'ACTIVE' as Challenge['status'],
+  });
+  const [isSavingChallengeEdit, setIsSavingChallengeEdit] = useState(false);
 
   useEffect(() => {
     setChallengesList(propChallenges);
@@ -521,6 +536,103 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
       setFeedback({ type: 'error', text: err.message || 'Failed to renew challenge.' });
     } finally {
       setRenewingChallengeId(null);
+    }
+  };
+
+  const handleOpenEditStandardChallenge = (c: Challenge) => {
+    if (isMasterChallenge(c)) return;
+    if (editingChallengeId === c.id) {
+      setEditingChallengeId(null);
+      return;
+    }
+    setEditingChallengeId(c.id);
+    setEditChallengeForm({
+      title: c.title || '',
+      description: c.description || '',
+      pointsReward: Number(c.pointsReward) || 15,
+      startDate: (c.startDate ? new Date(c.startDate).toISOString() : new Date().toISOString()).split('T')[0],
+      eligibleCategories:
+        Array.isArray(c.eligibleCategories) && c.eligibleCategories.length > 0
+          ? c.eligibleCategories
+          : [...MEMBERSHIP_CATEGORIES],
+      requiredActionsText: (c.requiredActions || []).join('\n'),
+      rulesText: (c.rules || []).join('\n'),
+      status: c.status || 'ACTIVE',
+    });
+  };
+
+  const handleSaveStandardChallengeEdit = async (challengeId: string) => {
+    if (!editChallengeForm.title.trim() || !editChallengeForm.description.trim()) {
+      setFeedback({ type: 'error', text: 'Challenge title and description are required.' });
+      return;
+    }
+    if (editChallengeForm.eligibleCategories.length === 0) {
+      setFeedback({ type: 'error', text: 'Select at least one eligible participant category.' });
+      return;
+    }
+    const pts = Math.round(Number(editChallengeForm.pointsReward));
+    if (!Number.isFinite(pts) || pts < 1 || pts > 5000) {
+      setFeedback({ type: 'error', text: 'Points per qualifying action must be between 1 and 5000.' });
+      return;
+    }
+
+    setIsSavingChallengeEdit(true);
+    setFeedback(null);
+    try {
+      const startIso = editChallengeForm.startDate
+        ? new Date(editChallengeForm.startDate + 'T00:00:00.000Z').toISOString()
+        : new Date().toISOString();
+      const parsedActions = editChallengeForm.requiredActionsText
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const parsedRules = editChallengeForm.rulesText
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean);
+
+      await api
+        .updateChallenge(challengeId, {
+          title: editChallengeForm.title.trim(),
+          description: editChallengeForm.description,
+          pointsReward: pts,
+          startDate: startIso,
+          eligibleCategories: editChallengeForm.eligibleCategories,
+          eligibilityRequirements: editChallengeForm.eligibleCategories.join(', '),
+          requiredActions: parsedActions,
+          rules: parsedRules,
+          status: editChallengeForm.status,
+        })
+        .catch(() => null);
+
+      await updateChallengeDetailsInFirestore(
+        challengeId,
+        {
+          title: editChallengeForm.title.trim(),
+          description: editChallengeForm.description,
+          pointsReward: pts,
+          startDate: startIso,
+          eligibleCategories: editChallengeForm.eligibleCategories,
+          eligibilityRequirements: editChallengeForm.eligibleCategories.join(', '),
+          requiredActions: parsedActions,
+          rules: parsedRules,
+          status: editChallengeForm.status,
+        },
+        user,
+        { isTopAdmin: user?.role === 'TOP_ADMIN' }
+      );
+
+      setFeedback({
+        type: 'success',
+        text: `Updated "${editChallengeForm.title.trim()}" (+${pts} pts). Applies to future submissions only; prior approved points stay preserved.`,
+      });
+      setEditingChallengeId(null);
+      await refreshAdminChallenges();
+      onChallengesUpdated?.();
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Failed to update challenge.' });
+    } finally {
+      setIsSavingChallengeEdit(false);
     }
   };
 
@@ -1395,31 +1507,216 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
                 description="Publish a 7-day challenge or renew an expired challenge from your preserved history below."
               />
             ) : (
-              activeChallenges.map((c) => (
-                <div
-                  key={c.id}
-                  className="p-4 rounded-xl bg-white border border-[#2C1810]/10 space-y-2"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-bold text-[#2C1810]">{c.title}</span>
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
-                        {getChallengeRemainingLabel(c)}
-                      </span>
+              activeChallenges.map((c) => {
+                const isMaster = isMasterChallenge(c);
+                const isEditing = editingChallengeId === c.id;
+                return (
+                  <div
+                    key={c.id}
+                    className="p-4 rounded-xl bg-white border border-[#2C1810]/10 space-y-2.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-bold text-[#2C1810]">{c.title}</span>
+                        {isMaster && (
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#2C1810] text-[#D4AF37]">
+                            MASTER CHALLENGE
+                          </span>
+                        )}
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
+                          {getChallengeRemainingLabel(c)}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-bold text-[#8b6508]">
+                          +{c.pointsReward} pts / trip
+                        </span>
+                        {!isMaster ? (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditStandardChallenge(c)}
+                            className="px-2.5 py-1 rounded-lg bg-[#FDFBF7] border border-[#2C1810]/15 text-[11px] font-bold text-[#2C1810] hover:bg-stone-100 flex items-center gap-1 cursor-pointer"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            <span>{isEditing ? 'Close' : 'Edit'}</span>
+                          </button>
+                        ) : (
+                          <span className="text-[10px] font-semibold text-[#8D6E63]">
+                            Top Admin Managed
+                          </span>
+                        )}
+                      </div>
                     </div>
-                    <span className="text-xs font-bold text-[#8b6508]">
-                      Fixed +{c.pointsReward} pts
-                    </span>
+                    <div className="text-[11px] text-[#795548]">
+                      Eligible:{' '}
+                      <strong>
+                        {formatEligibleCategoriesLabel(c.eligibleCategories, c.eligibilityRequirements)}
+                      </strong>
+                    </div>
+                    <FormattedDescription text={c.description} />
+
+                    {isEditing && !isMaster && (
+                      <div className="mt-3 p-4 rounded-xl bg-[#FDFBF7] border border-[#D4AF37]/50 space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-[#2C1810]">
+                            Edit Standard Challenge
+                          </span>
+                          <span className="text-[10px] text-[#795548]">
+                            Point changes apply to future submissions only; prior approved awards remain unchanged.
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                          <div>
+                            <label className="block text-[11px] font-bold text-[#2C1810] mb-1">
+                              Challenge Title
+                            </label>
+                            <input
+                              type="text"
+                              value={editChallengeForm.title}
+                              onChange={(e) =>
+                                setEditChallengeForm((f) => ({ ...f, title: e.target.value }))
+                              }
+                              className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-bold text-[#2C1810] mb-1">
+                              Points per Qualifying Trip
+                            </label>
+                            <input
+                              type="number"
+                              min={1}
+                              max={5000}
+                              value={editChallengeForm.pointsReward}
+                              onChange={(e) =>
+                                setEditChallengeForm((f) => ({
+                                  ...f,
+                                  pointsReward: parseInt(e.target.value, 10) || 1,
+                                }))
+                              }
+                              className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-bold text-[#2C1810] mb-1">
+                              Start Date (7-Day Window)
+                            </label>
+                            <input
+                              type="date"
+                              value={editChallengeForm.startDate}
+                              onChange={(e) =>
+                                setEditChallengeForm((f) => ({ ...f, startDate: e.target.value }))
+                              }
+                              className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-bold text-[#2C1810] mb-1">
+                            Eligible Categories
+                          </label>
+                          <div className="flex flex-wrap gap-2">
+                            {MEMBERSHIP_CATEGORIES.map((category) => {
+                              const selected = editChallengeForm.eligibleCategories.includes(category);
+                              return (
+                                <button
+                                  key={category}
+                                  type="button"
+                                  onClick={() => {
+                                    setEditChallengeForm((f) => {
+                                      const exists = f.eligibleCategories.includes(category);
+                                      const next = exists
+                                        ? f.eligibleCategories.filter((c2) => c2 !== category)
+                                        : [...f.eligibleCategories, category];
+                                      return {
+                                        ...f,
+                                        eligibleCategories: next.length > 0 ? next : [category],
+                                      };
+                                    });
+                                  }}
+                                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                                    selected
+                                      ? 'bg-[#2C1810] text-[#D4AF37] border-[#2C1810]'
+                                      : 'bg-white text-[#5D4037] border-[#2C1810]/15'
+                                  }`}
+                                >
+                                  {selected ? '✓ ' : ''}
+                                  {category}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-bold text-[#2C1810] mb-1">
+                            Description (Paragraphs, Headings &amp; Lists Preserved)
+                          </label>
+                          <textarea
+                            rows={4}
+                            value={editChallengeForm.description}
+                            onChange={(e) =>
+                              setEditChallengeForm((f) => ({ ...f, description: e.target.value }))
+                            }
+                            className="w-full px-3 py-2 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-[11px] font-bold text-[#2C1810] mb-1">
+                              Required Actions (One per line)
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={editChallengeForm.requiredActionsText}
+                              onChange={(e) =>
+                                setEditChallengeForm((f) => ({
+                                  ...f,
+                                  requiredActionsText: e.target.value,
+                                }))
+                              }
+                              className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-bold text-[#2C1810] mb-1">
+                              Challenge Rules (One per line)
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={editChallengeForm.rulesText}
+                              onChange={(e) =>
+                                setEditChallengeForm((f) => ({ ...f, rulesText: e.target.value }))
+                              }
+                              className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setEditingChallengeId(null)}
+                            className="px-3 py-1.5 rounded-lg text-xs font-bold text-[#795548] cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isSavingChallengeEdit}
+                            onClick={() => handleSaveStandardChallengeEdit(c.id)}
+                            className="px-4 py-1.5 rounded-lg bg-[#2C1810] text-[#D4AF37] text-xs font-bold cursor-pointer disabled:opacity-50"
+                          >
+                            {isSavingChallengeEdit ? 'Saving...' : 'Save Changes'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <div className="text-[11px] text-[#795548]">
-                    Eligible:{' '}
-                    <strong>
-                      {formatEligibleCategoriesLabel(c.eligibleCategories, c.eligibilityRequirements)}
-                    </strong>
-                  </div>
-                  <FormattedDescription text={c.description} />
-                </div>
-              ))
+                );
+              })
             )}
           </div>
 

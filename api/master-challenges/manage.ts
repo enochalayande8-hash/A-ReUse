@@ -546,11 +546,16 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       const nextStatus =
         requestedStatus === 'INACTIVE'
           ? 'INACTIVE'
-          : nowMs >= endMs
+          : requestedStatus === 'COMPLETED' || nowMs >= endMs
           ? 'COMPLETED'
           : nowMs < startMs
           ? 'UPCOMING'
           : 'ACTIVE';
+
+      const nextPeerReviewEnabled =
+        typeof body.peerReviewEnabled === 'boolean'
+          ? body.peerReviewEnabled
+          : Boolean(existing.peerReviewEnabled);
 
       const updates: Record<string, any> = {
         title,
@@ -573,16 +578,51 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         requiredActions: Array.isArray(body.requiredActions)
           ? body.requiredActions.map((r) => String(r || '').trim()).filter(Boolean)
           : existing.requiredActions || [],
-        peerReviewEnabled:
-          typeof body.peerReviewEnabled === 'boolean'
-            ? body.peerReviewEnabled
-            : Boolean(existing.peerReviewEnabled),
+        peerReviewEnabled: nextPeerReviewEnabled,
         status: nextStatus,
         isMasterChallenge: true,
         challengeType: 'MASTER',
       };
 
       await chRef.set(updates, { merge: true });
+
+      if (typeof body.peerReviewEnabled === 'boolean' && nextPeerReviewEnabled !== Boolean(existing.peerReviewEnabled)) {
+        const subsSnap = await adminDb
+          .collection('submissions')
+          .where('challengeId', '==', challengeId)
+          .limit(300)
+          .get();
+        if (!subsSnap.empty) {
+          for (let i = 0; i < subsSnap.docs.length; i += 400) {
+            const batch = adminDb.batch();
+            let dirty = 0;
+            subsSnap.docs.slice(i, i + 400).forEach((docSnap) => {
+              const sub = docSnap.data() as Record<string, any>;
+              if (sub.status !== 'PENDING' || sub.peerReviewStatus === 'OVERRIDDEN') return;
+              const completed = Number(
+                sub.peerReviewCompletedCount ?? (Array.isArray(sub.peerReviewVotes) ? sub.peerReviewVotes.length : 0)
+              );
+              const nextPeerStatus = nextPeerReviewEnabled
+                ? completed >= 5
+                  ? 'FINALIZED'
+                  : completed >= 4
+                  ? 'AWAITING_OBLIGATION'
+                  : 'PENDING_REVIEWS'
+                : 'NOT_APPLICABLE';
+              const subPatch: Record<string, any> = {
+                peerReviewEnabled: nextPeerReviewEnabled,
+                peerReviewStatus: nextPeerStatus,
+              };
+              if (!nextPeerReviewEnabled && sub.pointsEntitlementStatus === 'PENDING_OBLIGATION') {
+                subPatch.pointsEntitlementStatus = 'NONE';
+              }
+              batch.update(docSnap.ref, subPatch);
+              dirty += 1;
+            });
+            if (dirty > 0) await batch.commit();
+          }
+        }
+      }
 
       const nowIso = new Date().toISOString();
       const auditId = `audit_mc_upd_${Date.now()}_${randomBytes(2).toString('hex')}`;
@@ -593,7 +633,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         action: 'MASTER_CHALLENGE_UPDATED',
         targetId: challengeId,
         targetType: 'CHALLENGE',
-        details: `Updated Master Challenge "${title}".`,
+        details: `Updated Master Challenge "${title}" (${nextStatus}, PeerReview: ${nextPeerReviewEnabled ? 'ON' : 'OFF'}).`,
         timestamp: nowIso,
       });
 
@@ -815,6 +855,51 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         success: true,
         group: { ...existing, id: groupId, status: nextStatus, updatedAt: nowIso },
       });
+      return;
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. DELETE MASTER CHALLENGE + CLEAN UP GROUPS & REGISTRATIONS
+    // -----------------------------------------------------------------------
+    if (action === 'delete-master-challenge') {
+      const challengeId = typeof body.challengeId === 'string' ? body.challengeId.trim() : '';
+      if (!isValidDocId(challengeId)) {
+        throw new HttpAuthError(400, 'Valid Master Challenge ID is required.');
+      }
+
+      const chRef = adminDb.collection('challenges').doc(challengeId);
+      const chSnap = await chRef.get();
+      if (!chSnap.exists) {
+        throw new HttpAuthError(404, 'Master Challenge not found.');
+      }
+      const chData = chSnap.data() as Record<string, any>;
+
+      const [groupsSnap, regsSnap] = await Promise.all([
+        adminDb.collection('masterChallengeGroups').where('challengeId', '==', challengeId).get(),
+        adminDb.collection('masterChallengeRegistrations').where('challengeId', '==', challengeId).get(),
+      ]);
+
+      const refsToDelete = [chRef, ...groupsSnap.docs.map((d) => d.ref), ...regsSnap.docs.map((d) => d.ref)];
+      for (let i = 0; i < refsToDelete.length; i += 400) {
+        const batch = adminDb.batch();
+        refsToDelete.slice(i, i + 400).forEach((ref) => batch.delete(ref));
+        await batch.commit();
+      }
+
+      const nowIso = new Date().toISOString();
+      const auditId = `audit_mc_del_${Date.now()}_${randomBytes(2).toString('hex')}`;
+      await adminDb.collection('auditLogs').doc(auditId).set({
+        id: auditId,
+        adminId: caller.uid,
+        adminEmail: caller.email,
+        action: 'MASTER_CHALLENGE_DELETED',
+        targetId: challengeId,
+        targetType: 'CHALLENGE',
+        details: `Deleted Master Challenge "${chData.title || challengeId}" and ${groupsSnap.size} group(s).`,
+        timestamp: nowIso,
+      });
+
+      sendJson(res, 200, { success: true });
       return;
     }
 

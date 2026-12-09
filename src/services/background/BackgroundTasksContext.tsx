@@ -603,7 +603,7 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
             const isPeerReviewChallenge =
               isChallengeSubmission && newSubmission.peerReviewEnabled === true;
 
-            await createSubmissionInFirestore(newSubmission);
+            await createSubmissionInFirestore(newSubmission, true);
             await createNotificationInFirestore({
               id: `notif_${newSubmission.userId}_sub_${newSubmission.id}`,
               userId: newSubmission.userId,

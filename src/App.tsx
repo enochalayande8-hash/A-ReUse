@@ -39,12 +39,14 @@ import {
   fetchAdminSubmissionsFromFirestore,
   fetchPeerReviewQueueFromFirestore,
   fetchLeaderboardFromFirestore,
+  computeRankingsFromFirestoreFallback,
   invalidateFirestoreCache,
 } from './services/firebase/firestoreService';
 import {
   Challenge,
   Prize,
   LeaderboardEntry,
+  ChallengeLeaderboardEntry,
   CommunityPost,
   ProofSubmission,
   PeerReviewQueueItem,
@@ -69,6 +71,9 @@ const MainContent: React.FC = () => {
   const [challenges, setChallenges] = useState<Challenge[]>([]);
   const [prizes, setPrizes] = useState<Prize[]>([]);
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
+  const [challengeLeaderboards, setChallengeLeaderboards] = useState<Record<string, ChallengeLeaderboardEntry[]>>({});
+  const [masterChallengeLeaderboards, setMasterChallengeLeaderboards] = useState<Record<string, ChallengeLeaderboardEntry[]>>({});
+  const [participantCounts, setParticipantCounts] = useState<Record<string, number>>({});
   const [communityPosts, setCommunityPosts] = useState<CommunityPost[]>([]);
   const [userSubmissions, setUserSubmissions] = useState<ProofSubmission[]>([]);
   const [pendingReviewsCount, setPendingReviewsCount] = useState<number>(0);
@@ -76,6 +81,7 @@ const MainContent: React.FC = () => {
   const [focusPeerReview, setFocusPeerReview] = useState<boolean>(false);
   const [orgProfile, setOrgProfile] = useState<OrganizationProfile>(DEFAULT_ORGANIZATION_PROFILE);
   const [preselectedChallengeId, setPreselectedChallengeId] = useState<string | null>(null);
+  const [focusedChallengeId, setFocusedChallengeId] = useState<string | null>(null);
 
   const normalizeTab = (tab?: string | null): string => {
     if (!tab) return 'home';
@@ -89,6 +95,11 @@ const MainContent: React.FC = () => {
 
   const handleNavigateToPeerReview = () => {
     setFocusPeerReview(true);
+    setCurrentTab('challenge');
+  };
+
+  const handleViewChallengeDetails = (challengeId: string) => {
+    setFocusedChallengeId(challengeId);
     setCurrentTab('challenge');
   };
 
@@ -110,6 +121,7 @@ const MainContent: React.FC = () => {
         chRes,
         przRes,
         rankRes,
+        rankingsRes,
         postRes,
         orgRes,
         fsChallenges,
@@ -121,6 +133,7 @@ const MainContent: React.FC = () => {
         api.getChallenges().catch(() => ({ challenges: [] })),
         api.getPrizes().catch(() => ({ prizes: [] })),
         api.getLeaderboard().catch(() => ({ leaderboard: [] })),
+        api.getRankings().catch(() => null),
         api.getCommunityPosts().catch(() => ({ posts: [] })),
         api.getOrgProfile().catch(() => ({ profile: undefined })),
         fetchChallengesFromFirestore(true)
@@ -197,6 +210,7 @@ const MainContent: React.FC = () => {
 
       const rankMap = new Map<string, LeaderboardEntry>();
       (rankRes.leaderboard || []).forEach((r) => r?.userId && rankMap.set(r.userId, r));
+      (rankingsRes?.globalLeaderboard || []).forEach((r) => r?.userId && rankMap.set(r.userId, r));
       (fsRank || []).forEach((r) => {
         if (!r?.userId) return;
         const prev = rankMap.get(r.userId);
@@ -223,11 +237,27 @@ const MainContent: React.FC = () => {
         .sort((a, b) => (b.verifiedPoints || 0) - (a.verifiedPoints || 0))
         .map((entry, index) => ({ ...entry, position: index + 1 }));
 
+      let resolvedChallengeRankings = rankingsRes?.challengeLeaderboards || null;
+      let resolvedMasterRankings = rankingsRes?.masterChallengeLeaderboards || null;
+      let resolvedParticipantCounts = rankingsRes?.participantCounts || null;
+
+      if (!resolvedChallengeRankings || !resolvedMasterRankings) {
+        const fallbackRankings = await computeRankingsFromFirestoreFallback(safeChallenges).catch(() => null);
+        if (fallbackRankings) {
+          resolvedChallengeRankings = fallbackRankings.challengeLeaderboards;
+          resolvedMasterRankings = fallbackRankings.masterChallengeLeaderboards;
+          resolvedParticipantCounts = fallbackRankings.participantCounts;
+        }
+      }
+
       const safeOrgProfile = fsOrg || orgRes.profile || DEFAULT_ORGANIZATION_PROFILE;
 
       setChallenges((prev) => (fsChallengesOk || safeChallenges.length > 0 ? safeChallenges : prev));
       setPrizes((prev) => (fsPrizesOk || safePrizes.length > 0 ? safePrizes : prev));
       setLeaderboard((prev) => (fsRankOk || safeRank.length > 0 ? safeRank : prev));
+      if (resolvedChallengeRankings) setChallengeLeaderboards(resolvedChallengeRankings);
+      if (resolvedMasterRankings) setMasterChallengeLeaderboards(resolvedMasterRankings);
+      if (resolvedParticipantCounts) setParticipantCounts(resolvedParticipantCounts);
       setCommunityPosts((prev) => (fsPostsOk || safePosts.length > 0 ? safePosts : prev));
       if (fsOrgOk || orgRes.profile) {
         setOrgProfile(safeOrgProfile);
@@ -496,7 +526,9 @@ const MainContent: React.FC = () => {
           <HomeDashboard
             challenges={challenges}
             userSubmissions={userSubmissions}
+            participantCounts={participantCounts}
             onNavigate={handleNavigateTab}
+            onViewChallengeDetails={handleViewChallengeDetails}
             onSelectChallengeForProof={handleSelectChallengeForProof}
             onNavigateToPeerReview={handleNavigateToPeerReview}
             pendingSubmissionsCount={pendingPeerChallengeReviewsCount}
@@ -509,12 +541,15 @@ const MainContent: React.FC = () => {
             challenges={challenges}
             userSubmissions={userSubmissions}
             isActive={currentTab === 'challenge'}
+            focusedChallengeId={focusedChallengeId}
+            onClearFocusedChallenge={() => setFocusedChallengeId(null)}
             onNavigateToProof={() => setCurrentTab('proof')}
             onSelectChallengeForProof={handleSelectChallengeForProof}
             onNavigateToTopAdmin={isTopAdmin ? () => setCurrentTab('top-admin') : undefined}
             focusPeerReview={focusPeerReview}
             onClearFocusPeerReview={() => setFocusPeerReview(false)}
             onChallengeDataUpdated={() => {
+              invalidateFirestoreCache('challenges');
               fetchUserData();
               fetchPublicData();
             }}
@@ -523,6 +558,7 @@ const MainContent: React.FC = () => {
 
         <div className={currentTab === 'proof' ? 'block' : 'hidden'}>
           <ProofPage
+            isActive={currentTab === 'proof'}
             userSubmissions={userSubmissions}
             challenges={challenges}
             preselectedChallengeId={preselectedChallengeId}
@@ -543,6 +579,9 @@ const MainContent: React.FC = () => {
         {currentTab === 'rank' && (
           <RankPage
             leaderboard={leaderboard}
+            challenges={challenges}
+            challengeLeaderboards={challengeLeaderboards}
+            masterChallengeLeaderboards={masterChallengeLeaderboards}
             onNavigateToProof={() => setCurrentTab('proof')}
           />
         )}

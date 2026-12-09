@@ -70,6 +70,7 @@ export function isChallengeExpiringSoon(challenge: Challenge, nowMs: number = Da
 }
 
 export function getChallengeRemainingLabel(challenge: Challenge, nowMs: number = Date.now()): string {
+  if (challenge.status === 'INACTIVE') return 'Paused / Inactive';
   if (isChallengeExpired(challenge, nowMs)) return 'Expired';
   if (isChallengeUpcoming(challenge, nowMs)) {
     const startMs = getChallengeStartMs(challenge);
@@ -159,6 +160,22 @@ export function getChallengeButtonState(
 ): ChallengeButtonState {
   if (!challenge) {
     return { label: 'Start Challenge', action: 'START', disabled: false };
+  }
+  if (challenge.status === 'INACTIVE') {
+    return {
+      label: 'Paused / Inactive',
+      action: 'EXPIRED',
+      disabled: true,
+      helperText: 'This challenge is currently paused by administrators.',
+    };
+  }
+  if (isChallengeUpcoming(challenge)) {
+    return {
+      label: 'Scheduled (Not Started)',
+      action: 'EXPIRED',
+      disabled: true,
+      helperText: 'Participation opens at the scheduled start date and time.',
+    };
   }
   if (isChallengeExpired(challenge)) {
     return { label: 'Expired', action: 'EXPIRED', disabled: true };

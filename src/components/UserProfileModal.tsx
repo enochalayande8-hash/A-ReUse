@@ -1,8 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import { User } from '../types';
+import { useAuth } from '../services/auth/AuthContext';
 import { getUserFromFirestore } from '../services/firebase/firestoreService';
 import { api } from '../services/api';
 import { getUserBadges, MovementBadge } from '../utils/badgeUtils';
+import {
+  formatMemberAgeFromDob,
+  getInstitutionLabelForCategory,
+  projectPublicUserProfile,
+  sanitizeSocialUrl,
+} from '../utils/profileUtils';
 import { MembershipBadgeIcon } from './MembershipBadgeIcon';
 import { UserAvatar } from './UserAvatar';
 import {
@@ -19,6 +26,12 @@ import {
   Calendar,
   Lock,
   CheckCircle2,
+  MapPin,
+  GraduationCap,
+  Languages,
+  Heart,
+  Link as LinkIcon,
+  ExternalLink,
 } from 'lucide-react';
 
 interface UserProfileModalProps {
@@ -34,9 +47,10 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   isOpen,
   onClose,
 }) => {
+  const { user: viewer } = useAuth();
   const [profileUser, setProfileUser] = useState<Partial<User> | null>(initialUser || null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
-  const [activeTab, setActiveTab] = useState<'stats' | 'badges'>('stats');
+  const [activeTab, setActiveTab] = useState<'stats' | 'badges' | 'info'>('stats');
 
   useEffect(() => {
     if (!isOpen || !userId) {
@@ -114,7 +128,8 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
 
   if (!isOpen || !userId) return null;
 
-  const user = profileUser || initialUser || {};
+  const rawUser = (profileUser || initialUser || {}) as User;
+  const user = projectPublicUserProfile(rawUser, viewer?.id);
   const { earned, locked } = getUserBadges(user);
   const isTopAdmin = user.role === 'TOP_ADMIN';
   const isAdmin = user.role === 'ADMIN';
@@ -232,11 +247,11 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
           </div>
         </div>
 
-        {/* Tab Toggle: Stats vs Badges */}
-        <div className="flex border-b border-[#eadfce] bg-[#fbf7ed]/60 px-5 pt-3">
+        {/* Tab Toggle: Stats vs Badges vs Profile Info */}
+        <div className="flex border-b border-[#eadfce] bg-[#fbf7ed]/60 px-5 pt-3 overflow-x-auto">
           <button
             onClick={() => setActiveTab('stats')}
-            className={`pb-2.5 px-3 text-xs font-bold transition-all border-b-2 cursor-pointer ${
+            className={`pb-2.5 px-3 text-xs font-bold transition-all border-b-2 cursor-pointer whitespace-nowrap ${
               activeTab === 'stats'
                 ? 'border-[#e2a72e] text-[#40281d]'
                 : 'border-transparent text-[#78675e] hover:text-[#40281d]'
@@ -246,7 +261,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
           </button>
           <button
             onClick={() => setActiveTab('badges')}
-            className={`pb-2.5 px-3 text-xs font-bold transition-all border-b-2 cursor-pointer flex items-center gap-1.5 ${
+            className={`pb-2.5 px-3 text-xs font-bold transition-all border-b-2 cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
               activeTab === 'badges'
                 ? 'border-[#e2a72e] text-[#40281d]'
                 : 'border-transparent text-[#78675e] hover:text-[#40281d]'
@@ -256,6 +271,16 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
             <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-[#e2a72e]/20 text-[#8b6508]">
               {earned.length}
             </span>
+          </button>
+          <button
+            onClick={() => setActiveTab('info')}
+            className={`pb-2.5 px-3 text-xs font-bold transition-all border-b-2 cursor-pointer whitespace-nowrap ${
+              activeTab === 'info'
+                ? 'border-[#e2a72e] text-[#40281d]'
+                : 'border-transparent text-[#78675e] hover:text-[#40281d]'
+            }`}
+          >
+            Profile Info
           </button>
         </div>
 
@@ -318,7 +343,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                 </span>
               </div>
             </div>
-          ) : (
+          ) : activeTab === 'badges' ? (
             <div className="space-y-4">
               {/* Earned Badges */}
               <div>
@@ -389,6 +414,156 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                 </div>
               )}
             </div>
+          ) : (
+            (() => {
+              const formattedDob = formatMemberAgeFromDob(user.dateOfBirth);
+              const safeLinks = (['instagram', 'facebook', 'linkedin', 'other'] as const)
+                .map((key) => {
+                  const check = sanitizeSocialUrl(user.socialLinks?.[key]);
+                  if (!check.valid || !check.value) return null;
+                  return {
+                    key,
+                    label:
+                      key === 'instagram'
+                        ? 'Instagram'
+                        : key === 'facebook'
+                        ? 'Facebook'
+                        : key === 'linkedin'
+                        ? 'LinkedIn'
+                        : 'Website',
+                    url: check.value,
+                  };
+                })
+                .filter(Boolean) as Array<{ key: string; label: string; url: string }>;
+
+              const hasPublicDetails = Boolean(
+                user.nationality ||
+                  user.countryOfResidence ||
+                  user.gender ||
+                  user.ageRange ||
+                  formattedDob ||
+                  user.institutionName ||
+                  user.institutionCountry ||
+                  user.preferredLanguage ||
+                  (user.environmentalInterests && user.environmentalInterests.length > 0) ||
+                  safeLinks.length > 0
+              );
+
+              if (!hasPublicDetails) {
+                return (
+                  <div className="p-4 rounded-xl bg-[#fbf7ed] border border-[#eadfce] text-xs text-[#78675e] text-center">
+                    No additional public profile details have been shared by this member yet.
+                  </div>
+                );
+              }
+
+              return (
+                <div className="space-y-3 text-xs">
+                  {(user.nationality || user.countryOfResidence) && (
+                    <div className="p-3 rounded-xl bg-[#fbf7ed] border border-[#eadfce] flex items-start gap-2.5">
+                      <MapPin className="w-4 h-4 text-[#e2a72e] mt-0.5 flex-shrink-0" />
+                      <div>
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-[#78675e] block">
+                          Nationality &amp; Residence
+                        </span>
+                        <span className="font-semibold text-[#40281d]">
+                          {[user.nationality, user.countryOfResidence].filter(Boolean).join(' • ')}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {(user.institutionName || user.institutionCountry) && (
+                    <div className="p-3 rounded-xl bg-[#fbf7ed] border border-[#eadfce] flex items-start gap-2.5">
+                      <GraduationCap className="w-4 h-4 text-[#46705b] mt-0.5 flex-shrink-0" />
+                      <div>
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-[#78675e] block">
+                          {getInstitutionLabelForCategory(user.membershipCategory)}
+                        </span>
+                        <span className="font-semibold text-[#40281d]">
+                          {[user.institutionName, user.institutionCountry].filter(Boolean).join(' • ')}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {(user.gender || user.ageRange || formattedDob || user.preferredLanguage) && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {(user.gender || user.ageRange || formattedDob) && (
+                        <div className="p-3 rounded-xl bg-[#fbf7ed] border border-[#eadfce] flex items-start gap-2">
+                          <UserIcon className="w-4 h-4 text-[#8b6508] mt-0.5 flex-shrink-0" />
+                          <div>
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-[#78675e] block">
+                              Member Info
+                            </span>
+                            <div className="font-semibold text-[#40281d]">
+                              {[user.gender, user.ageRange].filter(Boolean).join(' • ') || 'Shared'}
+                            </div>
+                            {formattedDob && (
+                              <div className="text-[11px] text-[#5c463b] mt-0.5">DOB: {formattedDob}</div>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {user.preferredLanguage && (
+                        <div className="p-3 rounded-xl bg-[#fbf7ed] border border-[#eadfce] flex items-start gap-2">
+                          <Languages className="w-4 h-4 text-[#4d3a68] mt-0.5 flex-shrink-0" />
+                          <div>
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-[#78675e] block">
+                              Preferred Language
+                            </span>
+                            <span className="font-semibold text-[#40281d]">{user.preferredLanguage}</span>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {user.environmentalInterests && user.environmentalInterests.length > 0 && (
+                    <div className="p-3 rounded-xl bg-[#fbf7ed] border border-[#eadfce]">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-[#78675e] flex items-center gap-1 mb-1.5">
+                        <Heart className="w-3 h-3 text-[#46705b]" />
+                        <span>Environmental Interests</span>
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {user.environmentalInterests.map((interest) => (
+                          <span
+                            key={interest}
+                            className="px-2 py-0.5 rounded-full bg-[#dce8d8] text-[#365646] border border-[#c4d9bf] text-[10px] font-semibold"
+                          >
+                            {interest}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {safeLinks.length > 0 && (
+                    <div className="p-3 rounded-xl bg-[#fbf7ed] border border-[#eadfce]">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-[#78675e] flex items-center gap-1 mb-1.5">
+                        <LinkIcon className="w-3 h-3 text-[#8b6508]" />
+                        <span>Social Links</span>
+                      </span>
+                      <div className="flex flex-wrap gap-2">
+                        {safeLinks.map((item) => (
+                          <a
+                            key={item.key}
+                            href={item.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-[#eadfce] hover:border-[#e2a72e] text-[11px] font-semibold text-[#40281d]"
+                          >
+                            <span>{item.label}</span>
+                            <ExternalLink className="w-3 h-3 text-[#78675e]" />
+                          </a>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()
           )}
 
           {/* Read-Only Notice - User cannot edit another user's profile */}

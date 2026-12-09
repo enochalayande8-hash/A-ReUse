@@ -26,6 +26,8 @@ import {
   DEFAULT_ORGANIZATION_PROFILE,
   PaymentSettings,
   LeaderboardEntry,
+  ChallengeLeaderboardEntry,
+  RankingsResponse,
   AdminUserRecord,
   SystemStats,
   AppNotification,
@@ -44,6 +46,10 @@ import {
   getChallengeRemainingLabel,
   isMasterChallenge,
 } from '../../utils/challengeUtils';
+import {
+  normalizeProfilePrivacy,
+  sanitizeSocialLinks,
+} from '../../utils/profileUtils';
 import {
   classifyFirestoreError,
   clearFirestoreServiceStatus,
@@ -150,6 +156,17 @@ const OWNER_PROFILE_UPDATE_KEYS = [
   'profileImageUrl',
   'avatarUrl',
   'bio',
+  'nationality',
+  'countryOfResidence',
+  'gender',
+  'ageRange',
+  'dateOfBirth',
+  'institutionName',
+  'institutionCountry',
+  'environmentalInterests',
+  'preferredLanguage',
+  'socialLinks',
+  'profilePrivacy',
   'membershipCategory',
   'termsAccepted',
   'termsVersion',
@@ -453,6 +470,28 @@ export async function updateUserProfileFieldsInFirestore(
       ...(updates.profileImageUrl !== undefined ? { profileImageUrl: updates.profileImageUrl } : {}),
       ...(updates.avatarUrl !== undefined ? { avatarUrl: updates.avatarUrl } : {}),
       ...(updates.bio !== undefined ? { bio: String(updates.bio).slice(0, 1000) } : {}),
+      ...(updates.nationality !== undefined ? { nationality: String(updates.nationality).trim().slice(0, 80) } : {}),
+      ...(updates.countryOfResidence !== undefined ? { countryOfResidence: String(updates.countryOfResidence).trim().slice(0, 80) } : {}),
+      ...(updates.gender !== undefined ? { gender: String(updates.gender).trim().slice(0, 40) } : {}),
+      ...(updates.ageRange !== undefined ? { ageRange: String(updates.ageRange).trim().slice(0, 32) } : {}),
+      ...(updates.dateOfBirth !== undefined ? { dateOfBirth: String(updates.dateOfBirth).trim().slice(0, 32) } : {}),
+      ...(updates.institutionName !== undefined ? { institutionName: String(updates.institutionName).trim().slice(0, 150) } : {}),
+      ...(updates.institutionCountry !== undefined ? { institutionCountry: String(updates.institutionCountry).trim().slice(0, 80) } : {}),
+      ...(Array.isArray(updates.environmentalInterests)
+        ? {
+            environmentalInterests: updates.environmentalInterests
+              .map((v) => String(v).trim().slice(0, 60))
+              .filter(Boolean)
+              .slice(0, 12),
+          }
+        : {}),
+      ...(updates.preferredLanguage !== undefined ? { preferredLanguage: String(updates.preferredLanguage).trim().slice(0, 48) } : {}),
+      ...(updates.socialLinks !== undefined
+        ? { socialLinks: sanitizeSocialLinks(updates.socialLinks).links }
+        : {}),
+      ...(updates.profilePrivacy !== undefined
+        ? { profilePrivacy: normalizeProfilePrivacy(updates.profilePrivacy) }
+        : {}),
     });
 
     try {
@@ -486,6 +525,32 @@ export async function updateUserProfileFieldsInFirestore(
         if (cleanName) safePayload.fullName = cleanName;
       } else if (key === 'bio') {
         safePayload.bio = String(updatesRecord.bio || '').slice(0, 1000);
+      } else if (key === 'nationality' || key === 'countryOfResidence' || key === 'institutionCountry') {
+        safePayload[key] = String(updatesRecord[key] || '').trim().slice(0, 80);
+      } else if (key === 'gender') {
+        safePayload.gender = String(updatesRecord.gender || '').trim().slice(0, 40);
+      } else if (key === 'ageRange' || key === 'dateOfBirth') {
+        safePayload[key] = String(updatesRecord[key] || '').trim().slice(0, 32);
+      } else if (key === 'institutionName') {
+        safePayload.institutionName = String(updatesRecord.institutionName || '').trim().slice(0, 150);
+      } else if (key === 'preferredLanguage') {
+        safePayload.preferredLanguage = String(updatesRecord.preferredLanguage || '').trim().slice(0, 48);
+      } else if (key === 'environmentalInterests') {
+        safePayload.environmentalInterests = Array.isArray(updatesRecord.environmentalInterests)
+          ? updatesRecord.environmentalInterests
+              .map((v: any) => String(v).trim().slice(0, 60))
+              .filter(Boolean)
+              .slice(0, 12)
+          : [];
+      } else if (key === 'socialLinks') {
+        const sanitized = sanitizeSocialLinks(updatesRecord.socialLinks);
+        const firstErr = Object.values(sanitized.errors)[0];
+        if (firstErr) {
+          throw new Error(firstErr);
+        }
+        safePayload.socialLinks = sanitized.links;
+      } else if (key === 'profilePrivacy') {
+        safePayload.profilePrivacy = normalizeProfilePrivacy(updatesRecord.profilePrivacy);
       } else if (key === 'membershipCategory') {
         if (VALID_MEMBERSHIP_CATEGORY_SET.has(updatesRecord.membershipCategory)) {
           safePayload.membershipCategory = updatesRecord.membershipCategory;
@@ -1096,7 +1161,10 @@ export function subscribeToUserDoc(userId: string, callback: (user: Partial<User
 // SUBMISSIONS COLLECTION
 // ----------------------------------------------------
 
-export async function createSubmissionInFirestore(submission: ProofSubmission): Promise<void> {
+export async function createSubmissionInFirestore(
+  submission: ProofSubmission,
+  throwOnError = false
+): Promise<void> {
   if (!db || !submission?.id) return;
   try {
     const subRef = doc(db, 'submissions', submission.id);
@@ -1163,8 +1231,17 @@ export async function createSubmissionInFirestore(submission: ProofSubmission): 
     }
 
     await setDoc(subRef, stripOversizedDataUrls(cleanPayload));
-  } catch (err) {
+  } catch (err: any) {
     warnFirestore('createSubmission error', err);
+    if (throwOnError) {
+      const code = String(err?.code || '');
+      if (code.includes('permission-denied')) {
+        throw new Error(
+          'Submission could not be saved. Verify the challenge is still active and your Secret Group ID registration is valid.'
+        );
+      }
+      throw err instanceof Error ? err : new Error('Failed to save proof submission.');
+    }
   }
 }
 
@@ -1337,6 +1414,115 @@ export async function saveChallengeToFirestore(challenge: Challenge): Promise<vo
     console.warn('[Firestore] saveChallenge error:', err);
     throw err;
   }
+}
+
+export async function updateChallengeDetailsInFirestore(
+  challengeId: string,
+  updates: {
+    title: string;
+    description: string;
+    pointsReward: number;
+    eligibleCategories?: User['membershipCategory'][];
+    eligibilityRequirements?: string;
+    requiredActions?: string[];
+    rules?: string[];
+    startDate?: string;
+    status?: Challenge['status'];
+  },
+  adminUser?: User | null,
+  options?: { isTopAdmin?: boolean }
+): Promise<Challenge> {
+  if (!db || !challengeId) {
+    throw new Error('Database or challenge identifier unavailable.');
+  }
+  const cRef = doc(db, 'challenges', challengeId);
+  const snap = await getDoc(cRef);
+  if (!snap.exists()) {
+    throw new Error('Challenge not found.');
+  }
+  const existing = { id: snap.id, ...snap.data() } as Challenge;
+  const isMaster = isMasterChallenge(existing);
+  const callerIsTopAdmin =
+    options?.isTopAdmin === true || adminUser?.role === 'TOP_ADMIN';
+
+  if (isMaster && !callerIsTopAdmin) {
+    throw new Error('Only Top Admins can modify Master Challenges.');
+  }
+
+  const cleanTitle = String(updates.title || '').trim().slice(0, 200);
+  const cleanDescription = String(updates.description || '').slice(0, 10000);
+  const parsedPoints = Number(updates.pointsReward);
+  if (!cleanTitle || !cleanDescription.trim()) {
+    throw new Error('Challenge title and description are required.');
+  }
+  if (!Number.isFinite(parsedPoints) || parsedPoints < 1 || parsedPoints > 5000) {
+    throw new Error('Points per qualifying action must be between 1 and 5000.');
+  }
+
+  const safeCategories = Array.isArray(updates.eligibleCategories)
+    ? updates.eligibleCategories.filter((c): c is NonNullable<User['membershipCategory']> =>
+        VALID_MEMBERSHIP_CATEGORY_SET.has(String(c))
+      )
+    : existing.eligibleCategories || [];
+
+  if (safeCategories.length === 0) {
+    throw new Error('Please select at least one eligible participant category.');
+  }
+
+  const cleanStartIso = updates.startDate
+    ? new Date(updates.startDate).toISOString()
+    : existing.startDate || new Date().toISOString();
+  const cleanEndIso = isMaster
+    ? existing.endDate
+    : computeSevenDayEndDate(cleanStartIso);
+
+  const nextStatus =
+    updates.status === 'INACTIVE'
+      ? 'INACTIVE'
+      : Date.parse(cleanStartIso) > Date.now()
+      ? 'UPCOMING'
+      : updates.status || existing.status || 'ACTIVE';
+
+  // Strictly omit protected Master/peerReview keys when regular Admin edits a standard challenge
+  const updatePayload: Record<string, any> = stripUndefinedFields({
+    title: cleanTitle,
+    description: cleanDescription,
+    pointsReward: Math.round(parsedPoints),
+    eligibleCategories: safeCategories,
+    eligibilityRequirements:
+      updates.eligibilityRequirements?.trim() ||
+      `Eligible: ${safeCategories.join(', ')}`,
+    ...(Array.isArray(updates.requiredActions)
+      ? { requiredActions: updates.requiredActions.map((s) => s.trim()).filter(Boolean) }
+      : {}),
+    ...(Array.isArray(updates.rules)
+      ? { rules: updates.rules.map((s) => s.trim()).filter(Boolean) }
+      : {}),
+    startDate: cleanStartIso,
+    endDate: cleanEndIso,
+    status: nextStatus,
+  });
+
+  await updateDoc(cRef, updatePayload);
+  invalidateFirestoreCache('challenges');
+
+  // Best-effort immutable audit log entry for challenge edits (existing approved points remain preserved)
+  const auditId = `aud_chal_edit_${challengeId}_${Date.now()}`;
+  await setDoc(doc(db, 'auditLogs', auditId), {
+    id: auditId,
+    adminId: adminUser?.id || auth?.currentUser?.uid || 'admin',
+    adminEmail: adminUser?.email || auth?.currentUser?.email || 'admin',
+    action: 'CHALLENGE_UPDATED',
+    targetId: challengeId,
+    targetType: 'CHALLENGE',
+    details: `Updated challenge "${cleanTitle}" (pointsReward: ${existing.pointsReward} -> ${Math.round(parsedPoints)}; future submissions only, prior approved submissions preserved).`,
+    timestamp: new Date().toISOString(),
+  }).catch(() => {});
+
+  return {
+    ...existing,
+    ...updatePayload,
+  } as Challenge;
 }
 
 export async function syncChallengePeerReviewModeInFirestore(
@@ -2280,15 +2466,46 @@ export async function fetchMyMasterChallengeRegistrationsFromFirestore(
   userId?: string
 ): Promise<MasterChallengeRegistration[]> {
   const activeUid = auth?.currentUser?.uid || userId || '';
-  if (!db || !activeUid) return [];
+  const storageKey = activeUid ? `areuse_master_regs_${activeUid}` : '';
+  const readCached = (): MasterChallengeRegistration[] => {
+    if (!storageKey || typeof window === 'undefined') return [];
+    try {
+      const raw = window.localStorage.getItem(storageKey);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+  if (!db || !activeUid) return readCached();
   try {
-    const snap = await getDocs(
-      query(collection(db, 'masterChallengeRegistrations'), where('userId', '==', activeUid), limit(100))
+    const candidateUids = Array.from(new Set([activeUid, userId].filter((v): v is string => Boolean(v && v.trim()))));
+    const snaps = await Promise.all(
+      candidateUids.map((uid) =>
+        getDocs(query(collection(db!, 'masterChallengeRegistrations'), where('userId', '==', uid), limit(100)))
+      )
     );
-    return snap.docs.map((d) => ({ id: d.id, ...d.data() } as MasterChallengeRegistration));
+    const regMap = new Map<string, MasterChallengeRegistration>();
+    snaps.forEach((snap) => {
+      snap.docs.forEach((d) => {
+        const reg = { id: d.id, ...d.data() } as MasterChallengeRegistration;
+        if (reg.challengeId) {
+          regMap.set(reg.challengeId, reg);
+        }
+      });
+    });
+    const list = Array.from(regMap.values());
+    if (storageKey && typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(storageKey, JSON.stringify(list));
+      } catch {
+        // ignore storage quota errors
+      }
+    }
+    return list;
   } catch (err) {
     warnFirestore('fetchMyMasterChallengeRegistrations error', err);
-    return [];
+    return readCached();
   }
 }
 
@@ -3287,6 +3504,12 @@ export async function deleteChallengeFromFirestore(id: string): Promise<void> {
   if (!db || !id) return;
   try {
     await deleteDoc(doc(db, 'challenges', id));
+    const groupsSnap = await getDocs(
+      query(collection(db, 'masterChallengeGroups'), where('challengeId', '==', id), limit(200))
+    ).catch(() => null);
+    if (groupsSnap && !groupsSnap.empty) {
+      await Promise.all(groupsSnap.docs.map((d) => deleteDoc(d.ref).catch(() => {})));
+    }
     invalidateFirestoreCache('challenges');
   } catch (err) {
     console.warn('[Firestore] deleteChallenge error:', err);
@@ -4018,6 +4241,121 @@ export async function markAllNotificationsReadInFirestore(
     console.warn('[Firestore] markAllNotificationsRead error:', err);
   }
 }
+
+export async function computeRankingsFromFirestoreFallback(
+  challengesList?: Challenge[]
+): Promise<RankingsResponse> {
+  const [globalLeaderboard, challenges] = await Promise.all([
+    fetchLeaderboardFromFirestore().catch(() => [] as LeaderboardEntry[]),
+    challengesList ? Promise.resolve(challengesList) : fetchChallengesFromFirestore().catch(() => [] as Challenge[]),
+  ]);
+
+  const challengeLeaderboards: Record<string, ChallengeLeaderboardEntry[]> = {};
+  const masterChallengeLeaderboards: Record<string, ChallengeLeaderboardEntry[]> = {};
+  const participantCounts: Record<string, number> = {};
+
+  challenges.forEach((c) => {
+    participantCounts[c.id] = 0;
+    if (isMasterChallenge(c)) {
+      masterChallengeLeaderboards[c.id] = [];
+    } else {
+      challengeLeaderboards[c.id] = [];
+    }
+  });
+
+  if (!db) {
+    return {
+      globalLeaderboard,
+      challengeLeaderboards,
+      masterChallengeLeaderboards,
+      participantCounts,
+    };
+  }
+
+  // Client fallback aggregates any submissions & registrations visible under caller permissions
+  try {
+    const [subsSnap, usersList] = await Promise.all([
+      getDocs(query(collection(db, 'submissions'), where('status', '==', 'APPROVED'), limit(350))).catch(() => null),
+      fetchRegisteredUsersFromFirestore().catch(() => [] as User[]),
+    ]);
+    const userAvatarById = new Map<string, { avatar?: string; bio?: string; category?: User['membershipCategory'] }>();
+    usersList.forEach((u) => {
+      userAvatarById.set(u.id, {
+        avatar: u.profileImageUrl || u.avatarUrl,
+        bio: u.bio,
+        category: u.membershipCategory,
+      });
+    });
+
+    const participantSets = new Map<string, Set<string>>();
+    const groupedByChallenge = new Map<string, Map<string, ChallengeLeaderboardEntry>>();
+
+    (subsSnap?.docs || []).forEach((d) => {
+      const sub = d.data() as ProofSubmission;
+      if (sub.status !== 'APPROVED' || !sub.challengeId || !sub.userId) return;
+      const cid = sub.challengeId;
+      if (!participantSets.has(cid)) participantSets.set(cid, new Set());
+      participantSets.get(cid)!.add(sub.userId);
+
+      if (!groupedByChallenge.has(cid)) groupedByChallenge.set(cid, new Map());
+      const byUser = groupedByChallenge.get(cid)!;
+      const pts = Number(sub.creditedPoints ?? sub.pointsAwarded ?? 0);
+      const bags = Number(sub.bagsCountCredited ?? sub.bagsAvoided ?? 0);
+      const existing = byUser.get(sub.userId);
+      const profileMeta = userAvatarById.get(sub.userId);
+      if (existing) {
+        existing.challengePoints = Number((existing.challengePoints + pts).toFixed(2));
+        existing.approvedActionsCount += 1;
+        existing.bagsAvoided += bags;
+        if (!existing.masterGroupName && sub.masterGroupName) {
+          existing.masterGroupName = sub.masterGroupName;
+          existing.masterGroupId = sub.masterGroupId;
+        }
+      } else {
+        byUser.set(sub.userId, {
+          userId: sub.userId,
+          userName: sub.userName || 'Movement Member',
+          position: 0,
+          challengeId: cid,
+          challengePoints: Number(pts.toFixed(2)),
+          approvedActionsCount: 1,
+          bagsAvoided: bags,
+          profileImageUrl: sub.userProfileImageUrl || profileMeta?.avatar,
+          bio: profileMeta?.bio,
+          membershipCategory: profileMeta?.category,
+          ...(sub.masterGroupId ? { masterGroupId: sub.masterGroupId } : {}),
+          ...(sub.masterGroupName ? { masterGroupName: sub.masterGroupName } : {}),
+        });
+      }
+    });
+
+    challenges.forEach((c) => {
+      participantCounts[c.id] = participantSets.get(c.id)?.size || 0;
+      const mapForChallenge = groupedByChallenge.get(c.id);
+      const sorted = mapForChallenge
+        ? Array.from(mapForChallenge.values())
+            .filter((e) => e.challengePoints > 0 || e.approvedActionsCount > 0)
+            .sort((a, b) => b.challengePoints - a.challengePoints || b.approvedActionsCount - a.approvedActionsCount)
+            .map((e, i) => ({ ...e, position: i + 1 }))
+        : [];
+      if (isMasterChallenge(c)) {
+        masterChallengeLeaderboards[c.id] = sorted;
+      } else {
+        challengeLeaderboards[c.id] = sorted;
+      }
+    });
+  } catch (err) {
+    warnFirestore('computeRankingsFromFirestoreFallback note', err);
+  }
+
+  return {
+    globalLeaderboard,
+    challengeLeaderboards,
+    masterChallengeLeaderboards,
+    participantCounts,
+  };
+}
+
 
 
 

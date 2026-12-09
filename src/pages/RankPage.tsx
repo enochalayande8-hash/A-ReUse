@@ -1,23 +1,106 @@
-import React, { useState } from 'react';
-import { LeaderboardEntry, User } from '../types';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Challenge, ChallengeLeaderboardEntry, LeaderboardEntry, User } from '../types';
 import { useAuth } from '../services/auth/AuthContext';
 import { EmptyState } from '../components/EmptyState';
 import { UserProfileModal } from '../components/UserProfileModal';
 import { MembershipBadgeIcon } from '../components/MembershipBadgeIcon';
 import { UserAvatar } from '../components/UserAvatar';
-import { TrendingUp, Sparkles } from 'lucide-react';
+import { isChallengeActive, isMasterChallenge } from '../utils/challengeUtils';
+import { TrendingUp, Sparkles, Award, KeyRound } from 'lucide-react';
 
 interface RankPageProps {
   leaderboard?: LeaderboardEntry[];
+  challenges?: Challenge[];
+  challengeLeaderboards?: Record<string, ChallengeLeaderboardEntry[]>;
+  masterChallengeLeaderboards?: Record<string, ChallengeLeaderboardEntry[]>;
   onNavigateToProof: () => void;
 }
 
-export const RankPage: React.FC<RankPageProps> = ({ leaderboard = [], onNavigateToProof }) => {
-  const { user } = useAuth();
-  const [selectedUser, setSelectedUser] = useState<{ id: string; user?: Partial<User> } | null>(null);
-  const safeLeaderboard = Array.isArray(leaderboard) ? leaderboard : [];
+type RankCategory = 'GLOBAL' | 'CHALLENGE' | 'MASTER';
 
-  const handleOpenUserProfile = (entry: LeaderboardEntry) => {
+export const RankPage: React.FC<RankPageProps> = ({
+  leaderboard = [],
+  challenges = [],
+  challengeLeaderboards = {},
+  masterChallengeLeaderboards = {},
+  onNavigateToProof,
+}) => {
+  const { user } = useAuth();
+  const [category, setCategory] = useState<RankCategory>('GLOBAL');
+  const [selectedUser, setSelectedUser] = useState<{ id: string; user?: Partial<User> } | null>(null);
+
+  const safeLeaderboard = Array.isArray(leaderboard) ? leaderboard : [];
+  const safeChallenges = Array.isArray(challenges) ? challenges : [];
+
+  const ordinaryChallenges = useMemo(
+    () =>
+      safeChallenges
+        .filter((c) => !isMasterChallenge(c))
+        .sort((a, b) => {
+          const aAct = isChallengeActive(a) ? 0 : 1;
+          const bAct = isChallengeActive(b) ? 0 : 1;
+          if (aAct !== bAct) return aAct - bAct;
+          return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
+        }),
+    [safeChallenges]
+  );
+
+  const masterChallenges = useMemo(
+    () =>
+      safeChallenges
+        .filter((c) => isMasterChallenge(c))
+        .sort((a, b) => {
+          const aAct = isChallengeActive(a) ? 0 : 1;
+          const bAct = isChallengeActive(b) ? 0 : 1;
+          if (aAct !== bAct) return aAct - bAct;
+          return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
+        }),
+    [safeChallenges]
+  );
+
+  const [selectedChallengeId, setSelectedChallengeId] = useState<string>(
+    ordinaryChallenges[0]?.id || ''
+  );
+  const [selectedMasterChallengeId, setSelectedMasterChallengeId] = useState<string>(
+    masterChallenges[0]?.id || ''
+  );
+
+  useEffect(() => {
+    if (
+      ordinaryChallenges.length > 0 &&
+      (!selectedChallengeId || !ordinaryChallenges.some((c) => c.id === selectedChallengeId))
+    ) {
+      setSelectedChallengeId(ordinaryChallenges[0].id);
+    }
+  }, [ordinaryChallenges, selectedChallengeId]);
+
+  useEffect(() => {
+    if (
+      masterChallenges.length > 0 &&
+      (!selectedMasterChallengeId || !masterChallenges.some((c) => c.id === selectedMasterChallengeId))
+    ) {
+      setSelectedMasterChallengeId(masterChallenges[0].id);
+    }
+  }, [masterChallenges, selectedMasterChallengeId]);
+
+  const activeChallengeEntries: ChallengeLeaderboardEntry[] = selectedChallengeId
+    ? challengeLeaderboards[selectedChallengeId] || []
+    : [];
+
+  const activeMasterEntries: ChallengeLeaderboardEntry[] = selectedMasterChallengeId
+    ? masterChallengeLeaderboards[selectedMasterChallengeId] || []
+    : [];
+
+  const handleOpenUserProfile = (
+    entry: LeaderboardEntry | ChallengeLeaderboardEntry,
+    pointsOverride?: number
+  ) => {
+    const actionsCount =
+      'approvedActionsCount' in entry
+        ? entry.approvedActionsCount
+        : entry.verifiedActionsCount;
+    const bagsAvoided =
+      'bagsAvoided' in entry ? entry.bagsAvoided : entry.verifiedBagsAvoided;
     setSelectedUser({
       id: entry.userId,
       user: {
@@ -26,12 +109,125 @@ export const RankPage: React.FC<RankPageProps> = ({ leaderboard = [], onNavigate
         profileImageUrl: entry.profileImageUrl || (entry as any).avatarUrl,
         bio: entry.bio,
         membershipCategory: entry.membershipCategory,
-        verifiedPoints: entry.verifiedPoints,
-        verifiedActionsCount: entry.verifiedActionsCount,
-        verifiedBagsAvoided: entry.verifiedBagsAvoided,
+        verifiedPoints:
+          pointsOverride !== undefined
+            ? pointsOverride
+            : 'verifiedPoints' in entry
+            ? entry.verifiedPoints
+            : entry.challengePoints,
+        verifiedActionsCount: actionsCount,
+        verifiedBagsAvoided: bagsAvoided,
       },
     });
   };
+
+  const renderChallengeEntryRows = (
+    entries: ChallengeLeaderboardEntry[],
+    isMasterList: boolean
+  ) => (
+    <div className="app-card border border-[#eadfce] overflow-hidden shadow-2xs">
+      <div className="p-3 bg-[#fbf7ed]/80 border-b border-[#eadfce] text-[11px] font-semibold text-[#78675e] flex items-center justify-between gap-2 flex-wrap">
+        <span className="flex items-center gap-1.5">
+          <Sparkles className="w-3.5 h-3.5 text-[#e2a72e]" />
+          <span>
+            {isMasterList
+              ? 'Master Challenge standings sum approved submissions for this Master Challenge only'
+              : 'Challenge standings sum approved submissions for this challenge only'}
+          </span>
+        </span>
+        <span>
+          {entries.length} ranked {entries.length === 1 ? 'participant' : 'participants'}
+        </span>
+      </div>
+
+      <div className="divide-y divide-[#eadfce]">
+        {entries.map((entry) => {
+          const isCurrent = user?.id === entry.userId;
+          return (
+            <div
+              key={`${entry.challengeId}_${entry.userId}`}
+              className={`p-3.5 sm:p-4 flex items-center justify-between gap-3 transition-all ${
+                isCurrent ? 'bg-[#f4df9e]/30' : 'hover:bg-[#fbf7ed]'
+              }`}
+            >
+              <div className="flex items-center gap-3 min-w-0 flex-1">
+                <span
+                  className={`w-8 h-8 rounded-xl inline-flex items-center justify-center font-bold text-xs flex-shrink-0 ${
+                    entry.position === 1
+                      ? 'bg-[#e2a72e] text-[#40281d] shadow-xs'
+                      : entry.position === 2
+                      ? 'bg-[#eadfce] text-[#40281d]'
+                      : entry.position === 3
+                      ? 'bg-[#f4df9e]/70 text-[#5c463b]'
+                      : 'bg-[#fbf7ed] text-[#78675e] border border-[#eadfce]'
+                  }`}
+                >
+                  {entry.position}
+                </span>
+
+                <button
+                  type="button"
+                  onClick={() => handleOpenUserProfile(entry, entry.challengePoints)}
+                  className="relative flex-shrink-0 cursor-pointer group focus:outline-none"
+                  title={`View ${entry.userName}'s profile`}
+                >
+                  <UserAvatar
+                    src={entry.profileImageUrl}
+                    alt={entry.userName || 'Movement Member'}
+                    fallbackText={entry.userName}
+                    defaultInitial="M"
+                    imgClassName="w-10 h-10 rounded-xl object-cover border border-[#eadfce] group-hover:border-[#e2a72e] transition-colors"
+                    fallbackClassName="w-10 h-10 rounded-xl bg-[#f4df9e]/70 border border-[#e8ce82] flex items-center justify-center text-xs font-bold text-[#8b6508] font-serif-heading group-hover:border-[#e2a72e] transition-colors"
+                  />
+                </button>
+
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => handleOpenUserProfile(entry, entry.challengePoints)}
+                      className="font-bold text-sm text-[#40281d] hover:text-[#8b6508] hover:underline truncate cursor-pointer text-left transition-colors"
+                      title={`View ${entry.userName}'s profile`}
+                    >
+                      {entry.userName || 'Movement Member'}
+                    </button>
+                    <MembershipBadgeIcon category={entry.membershipCategory} size="sm" />
+                    {isMasterList && entry.masterGroupName && (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#40281d] text-[#f4df9e]">
+                        <KeyRound className="w-2.5 h-2.5 text-[#e2a72e]" />
+                        <span>{entry.masterGroupName}</span>
+                      </span>
+                    )}
+                    {isCurrent && (
+                      <span className="text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-[#40281d] text-[#fffdf8]">
+                        You
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[11px] text-[#78675e] block truncate">
+                    {entry.approvedActionsCount || 0} approved{' '}
+                    {entry.approvedActionsCount === 1 ? 'action' : 'actions'} • {entry.bagsAvoided || 0}{' '}
+                    bags saved
+                  </span>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => handleOpenUserProfile(entry, entry.challengePoints)}
+                className="text-right flex-shrink-0 cursor-pointer group"
+                title={`View ${entry.userName}'s profile`}
+              >
+                <span className="font-serif-heading font-bold text-sm sm:text-base text-[#40281d] bg-[#f4df9e]/60 group-hover:bg-[#f4df9e] px-2.5 py-1 rounded-xl border border-[#e8ce82] transition-colors">
+                  {entry.challengePoints || 0} pts
+                </span>
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
 
   return (
     <div className="space-y-6 animate-fadeIn pb-8">
@@ -42,113 +238,247 @@ export const RankPage: React.FC<RankPageProps> = ({ leaderboard = [], onNavigate
           <span>Movement Standings</span>
         </div>
         <h1 className="font-serif-heading text-2xl sm:text-3xl font-bold text-[#40281d] tracking-tight">
-          Global Impact Rankings
+          {category === 'GLOBAL'
+            ? 'Global Impact Rankings'
+            : category === 'CHALLENGE'
+            ? 'Challenge Leaderboard'
+            : 'Master Challenge Rankings'}
         </h1>
         <p className="text-xs sm:text-sm text-[#78675e] mt-1 max-w-xl leading-relaxed">
           Standings are calculated strictly from administrator-approved reusable actions. Tap any member&apos;s name to view their profile, impact stats, and earned badges!
         </p>
+
+        {/* 3 Ranking Category Switcher */}
+        <div className="grid grid-cols-3 gap-2 mt-4">
+          <button
+            type="button"
+            onClick={() => setCategory('GLOBAL')}
+            className={`px-3 py-2 rounded-xl text-xs font-bold border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+              category === 'GLOBAL'
+                ? 'bg-[#40281d] text-[#fffdf8] border-[#40281d] shadow-xs'
+                : 'bg-[#fffdf8] text-[#5c463b] border-[#eadfce] hover:bg-[#fbf7ed]'
+            }`}
+          >
+            <TrendingUp className={`w-3.5 h-3.5 ${category === 'GLOBAL' ? 'text-[#e2a72e]' : ''}`} />
+            <span className="truncate">Global Ranking</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setCategory('CHALLENGE')}
+            className={`px-3 py-2 rounded-xl text-xs font-bold border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+              category === 'CHALLENGE'
+                ? 'bg-[#40281d] text-[#fffdf8] border-[#40281d] shadow-xs'
+                : 'bg-[#fffdf8] text-[#5c463b] border-[#eadfce] hover:bg-[#fbf7ed]'
+            }`}
+          >
+            <Award className={`w-3.5 h-3.5 ${category === 'CHALLENGE' ? 'text-[#e2a72e]' : ''}`} />
+            <span className="truncate">Challenge Board</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setCategory('MASTER')}
+            className={`px-3 py-2 rounded-xl text-xs font-bold border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+              category === 'MASTER'
+                ? 'bg-[#40281d] text-[#fffdf8] border-[#40281d] shadow-xs'
+                : 'bg-[#fffdf8] text-[#5c463b] border-[#eadfce] hover:bg-[#fbf7ed]'
+            }`}
+          >
+            <KeyRound className={`w-3.5 h-3.5 ${category === 'MASTER' ? 'text-[#e2a72e]' : ''}`} />
+            <span className="truncate">Master Rankings</span>
+          </button>
+        </div>
       </div>
 
-      {safeLeaderboard.length === 0 ? (
-        <EmptyState
-          icon={TrendingUp}
-          title="No Rankings Yet"
-          description="There are no users with verified points in the movement database yet. Submit photographic evidence of reusable bag use to claim the first spot on the leaderboard!"
-          actionLabel="Submit Verified Action Proof"
-          onAction={onNavigateToProof}
-        />
-      ) : (
-        <div className="app-card border border-[#eadfce] overflow-hidden shadow-2xs">
-          <div className="p-3 bg-[#fbf7ed]/80 border-b border-[#eadfce] text-[11px] font-semibold text-[#78675e] flex items-center justify-between">
-            <span className="flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 text-[#e2a72e]" />
-              <span>Tap any member to view their public profile & badges</span>
-            </span>
-            <span>{safeLeaderboard.length} ranked {safeLeaderboard.length === 1 ? 'member' : 'members'}</span>
-          </div>
+      {/* Category 1: Global Ranking */}
+      {category === 'GLOBAL' &&
+        (safeLeaderboard.length === 0 ? (
+          <EmptyState
+            icon={TrendingUp}
+            title="No Rankings Yet"
+            description="There are no users with verified points in the movement database yet. Submit photographic evidence of reusable bag use to claim the first spot on the leaderboard!"
+            actionLabel="Submit Verified Action Proof"
+            onAction={onNavigateToProof}
+          />
+        ) : (
+          <div className="app-card border border-[#eadfce] overflow-hidden shadow-2xs">
+            <div className="p-3 bg-[#fbf7ed]/80 border-b border-[#eadfce] text-[11px] font-semibold text-[#78675e] flex items-center justify-between">
+              <span className="flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-[#e2a72e]" />
+                <span>Tap any member to view their public profile &amp; badges</span>
+              </span>
+              <span>
+                {safeLeaderboard.length} ranked {safeLeaderboard.length === 1 ? 'member' : 'members'}
+              </span>
+            </div>
 
-          <div className="divide-y divide-[#eadfce]">
-            {safeLeaderboard.map((entry) => {
-              const isCurrent = user?.id === entry.userId;
-              return (
-                <div
-                  key={entry.userId || Math.random().toString()}
-                  className={`p-3.5 sm:p-4 flex items-center justify-between gap-3 transition-all ${
-                    isCurrent ? 'bg-[#f4df9e]/30' : 'hover:bg-[#fbf7ed]'
-                  }`}
-                >
-                  <div className="flex items-center gap-3 min-w-0 flex-1">
-                    {/* Rank Badge */}
-                    <span
-                      className={`w-8 h-8 rounded-xl inline-flex items-center justify-center font-bold text-xs flex-shrink-0 ${
-                        entry.position === 1
-                          ? 'bg-[#e2a72e] text-[#40281d] shadow-xs'
-                          : entry.position === 2
-                          ? 'bg-[#eadfce] text-[#40281d]'
-                          : entry.position === 3
-                          ? 'bg-[#f4df9e]/70 text-[#5c463b]'
-                          : 'bg-[#fbf7ed] text-[#78675e] border border-[#eadfce]'
-                      }`}
-                    >
-                      {entry.position}
-                    </span>
+            <div className="divide-y divide-[#eadfce]">
+              {safeLeaderboard.map((entry) => {
+                const isCurrent = user?.id === entry.userId;
+                return (
+                  <div
+                    key={entry.userId || Math.random().toString()}
+                    className={`p-3.5 sm:p-4 flex items-center justify-between gap-3 transition-all ${
+                      isCurrent ? 'bg-[#f4df9e]/30' : 'hover:bg-[#fbf7ed]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <span
+                        className={`w-8 h-8 rounded-xl inline-flex items-center justify-center font-bold text-xs flex-shrink-0 ${
+                          entry.position === 1
+                            ? 'bg-[#e2a72e] text-[#40281d] shadow-xs'
+                            : entry.position === 2
+                            ? 'bg-[#eadfce] text-[#40281d]'
+                            : entry.position === 3
+                            ? 'bg-[#f4df9e]/70 text-[#5c463b]'
+                            : 'bg-[#fbf7ed] text-[#78675e] border border-[#eadfce]'
+                        }`}
+                      >
+                        {entry.position}
+                      </span>
 
-                    {/* Member Avatar (Tappable) */}
+                      <button
+                        type="button"
+                        onClick={() => handleOpenUserProfile(entry)}
+                        className="relative flex-shrink-0 cursor-pointer group focus:outline-none"
+                        title={`View ${entry.userName}'s profile`}
+                      >
+                        <UserAvatar
+                          src={entry.profileImageUrl || (entry as any).avatarUrl}
+                          alt={entry.userName || 'Movement Member'}
+                          fallbackText={entry.userName}
+                          defaultInitial="M"
+                          imgClassName="w-10 h-10 rounded-xl object-cover border border-[#eadfce] group-hover:border-[#e2a72e] transition-colors"
+                          fallbackClassName="w-10 h-10 rounded-xl bg-[#f4df9e]/70 border border-[#e8ce82] flex items-center justify-center text-xs font-bold text-[#8b6508] font-serif-heading group-hover:border-[#e2a72e] transition-colors"
+                        />
+                      </button>
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenUserProfile(entry)}
+                            className="font-bold text-sm text-[#40281d] hover:text-[#8b6508] hover:underline truncate cursor-pointer text-left transition-colors"
+                            title={`View ${entry.userName}'s profile`}
+                          >
+                            {entry.userName || 'Movement Member'}
+                          </button>
+                          <MembershipBadgeIcon category={entry.membershipCategory} size="sm" />
+                          {isCurrent && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-[#40281d] text-[#fffdf8]">
+                              You
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[11px] text-[#78675e] block truncate">
+                          {entry.verifiedActionsCount || 0} actions • {entry.verifiedBagsAvoided || 0} bags saved
+                        </span>
+                      </div>
+                    </div>
+
                     <button
                       type="button"
                       onClick={() => handleOpenUserProfile(entry)}
-                      className="relative flex-shrink-0 cursor-pointer group focus:outline-none"
+                      className="text-right flex-shrink-0 cursor-pointer group"
                       title={`View ${entry.userName}'s profile`}
                     >
-                      <UserAvatar
-                        src={entry.profileImageUrl || (entry as any).avatarUrl}
-                        alt={entry.userName || 'Movement Member'}
-                        fallbackText={entry.userName}
-                        defaultInitial="M"
-                        imgClassName="w-10 h-10 rounded-xl object-cover border border-[#eadfce] group-hover:border-[#e2a72e] transition-colors"
-                        fallbackClassName="w-10 h-10 rounded-xl bg-[#f4df9e]/70 border border-[#e8ce82] flex items-center justify-center text-xs font-bold text-[#8b6508] font-serif-heading group-hover:border-[#e2a72e] transition-colors"
-                      />
-                    </button>
-
-                    {/* Member Name and Stats (Tappable) */}
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <button
-                          type="button"
-                          onClick={() => handleOpenUserProfile(entry)}
-                          className="font-bold text-sm text-[#40281d] hover:text-[#8b6508] hover:underline truncate cursor-pointer text-left transition-colors"
-                          title={`View ${entry.userName}'s profile`}
-                        >
-                          {entry.userName || 'Movement Member'}
-                        </button>
-                        <MembershipBadgeIcon category={entry.membershipCategory} size="sm" />
-                        {isCurrent && (
-                          <span className="text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-[#40281d] text-[#fffdf8]">
-                            You
-                          </span>
-                        )}
-                      </div>
-                      <span className="text-[11px] text-[#78675e] block truncate">
-                        {entry.verifiedActionsCount || 0} actions • {entry.verifiedBagsAvoided || 0} bags saved
+                      <span className="font-serif-heading font-bold text-sm sm:text-base text-[#40281d] bg-[#f4df9e]/60 group-hover:bg-[#f4df9e] px-2.5 py-1 rounded-xl border border-[#e8ce82] transition-colors">
+                        {entry.verifiedPoints || 0} pts
                       </span>
-                    </div>
+                    </button>
                   </div>
-
-                  {/* Points Pill (Tappable) */}
-                  <button
-                    type="button"
-                    onClick={() => handleOpenUserProfile(entry)}
-                    className="text-right flex-shrink-0 cursor-pointer group"
-                    title={`View ${entry.userName}'s profile`}
-                  >
-                    <span className="font-serif-heading font-bold text-sm sm:text-base text-[#40281d] bg-[#f4df9e]/60 group-hover:bg-[#f4df9e] px-2.5 py-1 rounded-xl border border-[#e8ce82] transition-colors">
-                      {entry.verifiedPoints || 0} pts
-                    </span>
-                  </button>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
+        ))}
+
+      {/* Category 2: Ordinary Challenge Leaderboard */}
+      {category === 'CHALLENGE' && (
+        <div className="space-y-4">
+          {ordinaryChallenges.length === 0 ? (
+            <EmptyState
+              icon={Award}
+              title="No Standard Challenges Yet"
+              description="Once an administrator publishes a movement challenge, its challenge-specific standings will appear here starting at 0."
+              actionLabel="Submit Action Proof"
+              onAction={onNavigateToProof}
+            />
+          ) : (
+            <>
+              <div className="app-card p-3.5 border border-[#eadfce] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <span className="text-xs font-bold text-[#40281d]">Select Challenge Leaderboard:</span>
+                <select
+                  value={selectedChallengeId}
+                  onChange={(e) => setSelectedChallengeId(e.target.value)}
+                  className="px-3 py-2 rounded-xl bg-[#fbf7ed] border border-[#eadfce] text-xs font-bold text-[#40281d]"
+                >
+                  {ordinaryChallenges.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.title} ({isChallengeActive(c) ? 'Active' : 'Concluded'})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {activeChallengeEntries.length === 0 ? (
+                <EmptyState
+                  icon={Award}
+                  title="Challenge Standings Start at 0"
+                  description="No submissions for this challenge have been approved yet. Submit proof for this challenge to claim the top rank!"
+                  actionLabel="Submit Challenge Proof"
+                  onAction={onNavigateToProof}
+                />
+              ) : (
+                renderChallengeEntryRows(activeChallengeEntries, false)
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Category 3: Master Challenge Rankings */}
+      {category === 'MASTER' && (
+        <div className="space-y-4">
+          {masterChallenges.length === 0 ? (
+            <EmptyState
+              icon={KeyRound}
+              title="No Master Challenges Yet"
+              description="When Top Admin publishes a Master Challenge, group-attributed standings for that challenge will appear here starting at 0."
+              actionLabel="Submit Action Proof"
+              onAction={onNavigateToProof}
+            />
+          ) : (
+            <>
+              <div className="app-card p-3.5 border border-[#eadfce] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <span className="text-xs font-bold text-[#40281d]">Select Master Challenge:</span>
+                <select
+                  value={selectedMasterChallengeId}
+                  onChange={(e) => setSelectedMasterChallengeId(e.target.value)}
+                  className="px-3 py-2 rounded-xl bg-[#fbf7ed] border border-[#eadfce] text-xs font-bold text-[#40281d]"
+                >
+                  {masterChallenges.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.title} ({isChallengeActive(c) ? 'Active' : 'Concluded'})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {activeMasterEntries.length === 0 ? (
+                <EmptyState
+                  icon={KeyRound}
+                  title="Master Challenge Standings Start at 0"
+                  description="No submissions for this Master Challenge have been approved yet. Register with your group ID and submit proof to appear on this leaderboard!"
+                  actionLabel="Submit Challenge Proof"
+                  onAction={onNavigateToProof}
+                />
+              ) : (
+                renderChallengeEntryRows(activeMasterEntries, true)
+              )}
+            </>
+          )}
         </div>
       )}
 

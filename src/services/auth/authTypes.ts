@@ -1,4 +1,4 @@
-import { MembershipCategory, User } from '../../types';
+import { MembershipCategory, ProfilePrivacySettings, ProfileSocialLinks, User } from '../../types';
 import { FirestoreServiceErrorState } from '../../utils/firestoreErrors';
 
 export interface AuthState {
@@ -16,6 +16,17 @@ export interface ProfileUpdatePayload {
   profileImageUrl?: string;
   avatarUrl?: string;
   bio?: string;
+  nationality?: string;
+  countryOfResidence?: string;
+  gender?: string;
+  ageRange?: string;
+  dateOfBirth?: string;
+  institutionName?: string;
+  institutionCountry?: string;
+  environmentalInterests?: string[];
+  preferredLanguage?: string;
+  socialLinks?: ProfileSocialLinks;
+  profilePrivacy?: ProfilePrivacySettings;
   membershipCategory?: MembershipCategory;
   termsAccepted?: boolean;
   termsVersion?: string;

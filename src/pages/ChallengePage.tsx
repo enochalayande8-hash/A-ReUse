@@ -23,6 +23,7 @@ import { UserAvatar } from '../components/UserAvatar';
 import {
   INELIGIBLE_CHALLENGE_MESSAGE,
   isChallengeActive,
+  isChallengeUpcoming,
   isChallengeExpiringSoon,
   getChallengeRemainingLabel,
   getChallengeStartMs,
@@ -62,6 +63,8 @@ interface ChallengePageProps {
   challenges?: Challenge[];
   userSubmissions?: ProofSubmission[];
   isActive?: boolean;
+  focusedChallengeId?: string | null;
+  onClearFocusedChallenge?: () => void;
   onNavigateToProof: () => void;
   onSelectChallengeForProof?: (challengeId: string) => void;
   onNavigateToTopAdmin?: () => void;
@@ -74,6 +77,8 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
   challenges = [],
   userSubmissions = [],
   isActive = true,
+  focusedChallengeId = null,
+  onClearFocusedChallenge,
   onNavigateToProof,
   onSelectChallengeForProof,
   onNavigateToTopAdmin,
@@ -85,6 +90,9 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
   const safeChallenges = Array.isArray(challenges) ? challenges : [];
   // Feature 5: Expired challenges (>7 days) automatically disappear from active challenges view
   const activeChallenges = safeChallenges.filter((c) => isChallengeActive(c));
+  const upcomingMasterChallenges = safeChallenges.filter(
+    (c) => isMasterChallenge(c) && isChallengeUpcoming(c)
+  );
 
   const [selectedChallengeId, setSelectedChallengeId] = useState<string | null>(
     activeChallenges.length > 0 ? activeChallenges[0].id : null
@@ -142,13 +150,14 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
       setMasterRegs([]);
       return;
     }
-    try {
-      const res = await api.getMyMasterChallengeRegistrations();
-      setMasterRegs(res?.registrations || []);
-    } catch {
-      const fsRegs = await fetchMyMasterChallengeRegistrationsFromFirestore(user.id).catch(() => []);
-      setMasterRegs(fsRegs);
-    }
+    const [apiRes, fsRegs] = await Promise.all([
+      api.getMyMasterChallengeRegistrations().catch(() => null),
+      fetchMyMasterChallengeRegistrationsFromFirestore(user.id).catch(() => [] as MasterChallengeRegistration[]),
+    ]);
+    const merged = new Map<string, MasterChallengeRegistration>();
+    (apiRes?.registrations || []).forEach((r) => r?.challengeId && merged.set(r.challengeId, r));
+    (fsRegs || []).forEach((r) => r?.challengeId && merged.set(r.challengeId, r));
+    setMasterRegs(Array.from(merged.values()));
   }, [isAuthenticated, user?.id]);
 
   const loadPeerReviewQueue = useCallback(async () => {
@@ -278,8 +287,29 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
     if (isActive) {
       loadPeerReviewQueue();
       loadMasterRegistrations();
+    } else if (isAuthenticated && user?.id) {
+      loadMasterRegistrations();
     }
-  }, [isActive, loadPeerReviewQueue, loadMasterRegistrations]);
+  }, [isActive, isAuthenticated, user?.id, loadPeerReviewQueue, loadMasterRegistrations]);
+
+  useEffect(() => {
+    if (focusedChallengeId && activeChallenges.some((c) => c.id === focusedChallengeId)) {
+      setSelectedChallengeId(focusedChallengeId);
+      setEligibilityError(null);
+      setGroupJoinError(null);
+      setGroupJoinSuccess(null);
+      onClearFocusedChallenge?.();
+      if (typeof window !== 'undefined') {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    } else if (
+      selectedChallengeId &&
+      activeChallenges.length > 0 &&
+      !activeChallenges.some((c) => c.id === selectedChallengeId)
+    ) {
+      setSelectedChallengeId(activeChallenges[0].id);
+    }
+  }, [focusedChallengeId, activeChallenges, selectedChallengeId, onClearFocusedChallenge]);
 
   const scrollToPeerReview = useCallback(() => {
     peerReviewSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -869,6 +899,61 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
               <strong className="text-[#40281d]">Stay Aware ({dailyFact.source}):</strong>{' '}
               <span>{dailyFact.fact}</span>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Scheduled Upcoming Master Challenges (Read-Only Until Start Time) */}
+      {upcomingMasterChallenges.length > 0 && (
+        <div className="space-y-2.5">
+          <h3 className="text-xs font-bold text-[#40281d] uppercase tracking-wider flex items-center gap-1.5">
+            <Clock className="w-3.5 h-3.5 text-[#8b6508]" />
+            <span>Scheduled Master Challenges ({upcomingMasterChallenges.length})</span>
+          </h3>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {upcomingMasterChallenges.map((c) => (
+              <div
+                key={c.id}
+                className="p-4 rounded-2xl bg-[#fffdf8] border border-[#e8ce82] space-y-2"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-full bg-[#40281d] text-[#e2a72e]">
+                      Master Challenge
+                    </span>
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#f4df9e]/70 text-[#694c03] border border-[#e8ce82]">
+                      {getChallengeRemainingLabel(c)}
+                    </span>
+                  </div>
+                  <span className="text-xs font-bold text-[#8b6508]">
+                    +{c.pointsReward || 0} Pts
+                  </span>
+                </div>
+                <h4 className="font-bold text-sm text-[#40281d]">{c.title}</h4>
+                <p className="text-[11px] text-[#5c463b]">
+                  Opens{' '}
+                  <strong>
+                    {new Date(getChallengeStartMs(c)).toLocaleString([], {
+                      month: 'short',
+                      day: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </strong>{' '}
+                  • Closes{' '}
+                  {new Date(getChallengeExpirationMs(c)).toLocaleString([], {
+                    month: 'short',
+                    day: 'numeric',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}
+                </p>
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#78675e]">
+                  <Lock className="w-3 h-3 text-[#8b6508]" />
+                  <span>Secret Group ID registration and submissions open automatically at start time.</span>
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       )}
