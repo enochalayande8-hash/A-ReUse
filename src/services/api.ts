@@ -58,7 +58,51 @@ async function resolveAuthToken(forceRefresh = false): Promise<string | null> {
   return getStoredToken();
 }
 
+export class ApiHttpError extends Error {
+  public readonly status: number;
+  public readonly code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiHttpError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+let legacyExpressRoutesUnavailable = false;
+
+function isExpressOnlyLegacyEndpoint(endpoint: string): boolean {
+  const path = endpoint.split('?')[0];
+  if (path === '/api/admin/organization/upload-logo') {
+    return false;
+  }
+  if (path === '/api/notifications') {
+    return true;
+  }
+  return (
+    path === '/api/challenges' ||
+    path === '/api/prizes' ||
+    path === '/api/rank' ||
+    path === '/api/stats' ||
+    path === '/api/community/posts' ||
+    path === '/api/community/gamechangers' ||
+    path === '/api/proof/my' ||
+    path.startsWith('/api/proof/secure-image/') ||
+    path === '/api/peer-reviews/queue' ||
+    path.startsWith('/api/config/') ||
+    path.startsWith('/api/auth/') ||
+    path.startsWith('/api/admin/') ||
+    path.startsWith('/api/users/')
+  );
+}
+
 async function request<T>(endpoint: string, options: RequestInit = {}, retried = false): Promise<T> {
+  const isLegacyExpress = isExpressOnlyLegacyEndpoint(endpoint);
+  if (isLegacyExpress && legacyExpressRoutesUnavailable) {
+    throw new ApiHttpError('Service endpoint not found.', 404, 'LEGACY_ROUTE_UNAVAILABLE');
+  }
+
   const incomingHeaders = (options.headers as Record<string, string>) || {};
   const hasExplicitAuth = Boolean(incomingHeaders['Authorization'] || incomingHeaders['authorization']);
   const headers: Record<string, string> = {
@@ -80,7 +124,11 @@ async function request<T>(endpoint: string, options: RequestInit = {}, retried =
       headers,
     });
   } catch {
-    throw new Error('Network connection failed. Please check your internet connection.');
+    throw new ApiHttpError(
+      'Network connection failed. Please check your internet connection.',
+      0,
+      'NETWORK_ERROR'
+    );
   }
 
   if (response.status === 401 && !retried && !hasExplicitAuth && auth?.currentUser) {
@@ -110,8 +158,11 @@ async function request<T>(endpoint: string, options: RequestInit = {}, retried =
   }
 
   if (!response.ok || !isJson) {
+    if (isLegacyExpress && (response.status === 404 || (!isJson && response.status === 200))) {
+      legacyExpressRoutesUnavailable = true;
+    }
     if (!isJson && response.status === 200) {
-      throw new Error('API route is not configured on this static host.');
+      throw new ApiHttpError('API route is not configured on this static host.', 404, 'NON_JSON_RESPONSE');
     }
     const errorMsg =
       data?.error ||
@@ -123,7 +174,11 @@ async function request<T>(endpoint: string, options: RequestInit = {}, retried =
         : response.status === 403
         ? 'Access forbidden.'
         : response.statusText || 'Unable to complete request.');
-    throw new Error(errorMsg);
+    throw new ApiHttpError(
+      errorMsg,
+      response.status,
+      typeof data?.code === 'string' ? data.code : undefined
+    );
   }
 
   return data as T;

@@ -50,6 +50,7 @@ interface ProofPageProps {
   userSubmissions?: ProofSubmission[];
   challenges?: Challenge[];
   masterRegistrations?: MasterChallengeRegistration[];
+  isChallengesUnavailable?: boolean;
   preselectedChallengeId?: string | null;
   onClearPreselectedChallenge?: () => void;
   onSubmissionSuccess: () => void;
@@ -62,6 +63,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
   userSubmissions = [],
   challenges = [],
   masterRegistrations: propMasterRegistrations,
+  isChallengesUnavailable = false,
   preselectedChallengeId,
   onClearPreselectedChallenge,
   onSubmissionSuccess,
@@ -689,6 +691,8 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                     >
                       {activeChallenges.length > 0
                         ? `${activeChallenges.length} active challenge(s)`
+                        : isChallengesUnavailable
+                        ? 'Temporarily unavailable'
                         : 'No active challenge'}
                     </div>
                   </button>
@@ -703,7 +707,9 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                   </label>
                   {activeChallenges.length === 0 ? (
                     <p className="text-xs text-[#78675e]">
-                      No active challenges are currently running. Switch to Personal Activity to log a standard reusable bag action.
+                      {isChallengesUnavailable
+                        ? 'Active challenges could not be loaded right now due to temporary database capacity limits. Switch to Personal Activity to log a standard reusable bag action.'
+                        : 'No active challenges are currently running. Switch to Personal Activity to log a standard reusable bag action.'}
                     </p>
                   ) : (
                     <>

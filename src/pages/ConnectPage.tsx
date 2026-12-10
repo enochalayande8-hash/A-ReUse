@@ -46,6 +46,7 @@ import {
 
 interface ConnectPageProps {
   posts?: CommunityPost[];
+  isDataUnavailable?: boolean;
   onPostCreated: () => void;
   onNavigateToAuth: () => void;
 }
@@ -54,6 +55,7 @@ const REACTION_EMOJIS = ['👍', '❤️', '🌱', '👏', '🔥'] as const;
 
 export const ConnectPage: React.FC<ConnectPageProps> = ({
   posts = [],
+  isDataUnavailable = false,
   onPostCreated,
   onNavigateToAuth,
 }) => {
@@ -928,8 +930,16 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
       {localPosts.length === 0 ? (
         <EmptyState
           icon={MessageSquare}
-          title="No Community Discussions Yet"
-          description="Be the first to share an update, tip, or question with fellow environmental movement members. Discussions help unite and educate people around single-use plastic reduction."
+          title={
+            isDataUnavailable
+              ? 'Community Feed Temporarily Unavailable'
+              : 'No Community Discussions Yet'
+          }
+          description={
+            isDataUnavailable
+              ? 'Community discussions could not be loaded right now because database capacity was temporarily reached. Your saved profile and points remain safe.'
+              : 'Be the first to share an update, tip, or question with fellow environmental movement members. Discussions help unite and educate people around single-use plastic reduction.'
+          }
           actionLabel={isAuthenticated ? 'Start First Discussion' : 'Log In to Post'}
           onAction={isAuthenticated ? () => setShowCreateModal(true) : onNavigateToAuth}
         />

@@ -61,6 +61,8 @@ import {
   reportFirestoreError,
 } from '../../utils/firestoreErrors';
 
+import { readSafeJson, writeSafeJson } from './safeStorage';
+
 function warnFirestore(context: string, error: unknown) {
   console.warn(`[Firestore] ${context}:`, error);
 }
@@ -83,10 +85,10 @@ function stripOversizedDataUrls<T extends Record<string, any>>(payload: T): T {
 }
 
 // Tuned in-memory cache + in-flight deduplication to avoid duplicate collection reads
-const FS_CACHE_TTL_MS = 90_000;
-const FS_SETTINGS_TTL_MS = 300_000;
-const FS_USER_TTL_MS = 30_000;
-const FS_USER_DATA_TTL_MS = 45_000;
+const FS_CACHE_TTL_MS = 180_000;
+const FS_SETTINGS_TTL_MS = 600_000;
+const FS_USER_TTL_MS = 60_000;
+const FS_USER_DATA_TTL_MS = 120_000;
 const fsValueCache = new Map<string, { value: any; expiresAt: number }>();
 const fsInFlightCache = new Map<string, Promise<any>>();
 
@@ -1398,7 +1400,17 @@ export async function fetchUserSubmissionsFromFirestore(
 // CHALLENGES COLLECTION
 // ----------------------------------------------------
 
-const sweptChallengeCycleKeys = new Set<string>();
+const SWEPT_CHALLENGE_KEYS_STORAGE = 'agm_swept_challenge_keys_v1';
+const sweptChallengeCycleKeys = new Set<string>(
+  readSafeJson<string[]>(SWEPT_CHALLENGE_KEYS_STORAGE) || []
+);
+
+function markChallengeCycleSwept(key: string): void {
+  if (sweptChallengeCycleKeys.has(key)) return;
+  sweptChallengeCycleKeys.add(key);
+  const recent = Array.from(sweptChallengeCycleKeys).slice(-200);
+  writeSafeJson(SWEPT_CHALLENGE_KEYS_STORAGE, recent);
+}
 
 export async function fetchChallengesFromFirestore(throwOnError = false): Promise<Challenge[]> {
   if (!db) return [];
@@ -1444,7 +1456,7 @@ export async function sweepChallengeExpirationsInFirestore(challengesList?: Chal
       if (isChallengeExpired(ch, now)) {
         nextStatus = 'COMPLETED';
         if (ch.status !== 'COMPLETED' && canPersistSweeps && !sweptChallengeCycleKeys.has(`exp_${cycleKey}`)) {
-          sweptChallengeCycleKeys.add(`exp_${cycleKey}`);
+          markChallengeCycleSwept(`exp_${cycleKey}`);
           await setDoc(
             doc(db, 'challenges', ch.id),
             {
@@ -1474,7 +1486,7 @@ export async function sweepChallengeExpirationsInFirestore(challengesList?: Chal
       } else if (!Number.isNaN(startMs) && startMs <= now && ch.status === 'UPCOMING') {
         nextStatus = 'ACTIVE';
         if (canPersistSweeps && !sweptChallengeCycleKeys.has(`act_${cycleKey}`)) {
-          sweptChallengeCycleKeys.add(`act_${cycleKey}`);
+          markChallengeCycleSwept(`act_${cycleKey}`);
           await setDoc(
             doc(db, 'challenges', ch.id),
             { status: 'ACTIVE', ...(isMaster ? {} : { endDate: effectiveEndDate }) },
@@ -1489,7 +1501,7 @@ export async function sweepChallengeExpirationsInFirestore(challengesList?: Chal
         canPersistSweeps &&
         !sweptChallengeCycleKeys.has(`soon_${cycleKey}`)
       ) {
-        sweptChallengeCycleKeys.add(`soon_${cycleKey}`);
+        markChallengeCycleSwept(`soon_${cycleKey}`);
         const remaining = getChallengeRemainingLabel(ch, now);
         await createNotificationInFirestore({
           id: `notif_ALL_chal_expiring_${ch.id}_${ch.renewalCount || 0}`,
@@ -1793,28 +1805,36 @@ export async function fetchCommunityPostsFromFirestore(throwOnError = false): Pr
   if (!db) return [];
   try {
     return await cachedFirestoreRead('communityPosts', async () => {
-      const snap = await getDocs(query(collection(db!, 'communityPosts'), limit(200)));
+      const snap = await getDocs(query(collection(db!, 'communityPosts'), limit(120)));
       const rawPosts = snap.docs.map((d) => ({ id: d.id, ...d.data() } as CommunityPost));
 
-      const needsUserEnrichment =
-        Boolean(auth?.currentUser) &&
-        rawPosts.some(
-          (p) =>
-            Boolean(p.userId) &&
-            ((!p.userProfileImageUrl && !p.userAvatarUrl) ||
-              isGenericDisplayName(p.userName) ||
-              !p.userMembershipCategory)
-        );
-
-      const users = needsUserEnrichment
-        ? await fetchRegisteredUsersFromFirestore().catch(() => [] as User[])
-        : [];
-
       const userById = new Map<string, User>();
-      users.forEach((u) => {
-        if (u.id) userById.set(u.id, u);
-        if (u.firebaseUid) userById.set(u.firebaseUid, u);
-      });
+      if (auth?.currentUser) {
+        const missingAuthorIds = Array.from(
+          new Set(
+            rawPosts
+              .filter(
+                (p) =>
+                  Boolean(p.userId) &&
+                  ((!p.userProfileImageUrl && !p.userAvatarUrl) ||
+                    isGenericDisplayName(p.userName) ||
+                    !p.userMembershipCategory)
+              )
+              .map((p) => p.userId)
+          )
+        ).slice(0, 10);
+
+        if (missingAuthorIds.length > 0) {
+          const resolvedAuthors = await Promise.all(
+            missingAuthorIds.map((uid) => getUserFromFirestore(uid).catch(() => null))
+          );
+          resolvedAuthors.forEach((u) => {
+            if (!u) return;
+            if (u.id) userById.set(u.id, u);
+            if (u.firebaseUid) userById.set(u.firebaseUid, u);
+          });
+        }
+      }
 
       const docsData = rawPosts.map((post) => {
         const author = post.userId ? userById.get(post.userId) : undefined;
@@ -2708,10 +2728,12 @@ export async function fetchMasterChallengeGroupsFromFirestore(
 export async function fetchPeerReviewQueueFromFirestore(
   userId: string,
   challengeId?: string,
-  userEmail?: string
+  userEmail?: string,
+  existingChallenges?: Challenge[]
 ): Promise<{
   assignments: PeerReviewQueueItem[];
   obligations: Record<string, { completed: number; required: number; challengeTitle: string }>;
+  degraded?: boolean;
 }> {
   if (!db || !userId) return { assignments: [], obligations: {} };
   const activeUid = auth?.currentUser?.uid || userId;
@@ -2742,15 +2764,21 @@ export async function fetchPeerReviewQueueFromFirestore(
       where('userId', '==', activeUid),
       limit(50)
     );
+    const ownPeerVotesQuery = query(
+      collection(db!, 'peerReviews'),
+      where('reviewerId', '==', activeUid),
+      limit(150)
+    );
 
-    const [peerSnap, personalSnap, ownSnap, reviewsSnap, challengesList, usersList, myMasterRegs] =
+    const [peerSnap, personalSnap, ownSnap, reviewsSnap, challengesList, myMasterRegs] =
       await Promise.all([
-        getDocs(peerEnabledQuery).catch(() => ({ docs: [] })),
-        getDocs(personalSubsQuery).catch(() => ({ docs: [] })),
-        getDocs(ownSubsQuery).catch(() => ({ docs: [] })),
-        getDocs(query(collection(db!, 'peerReviews'), limit(150))).catch(() => ({ docs: [] })),
-        fetchChallengesFromFirestore().catch(() => [] as Challenge[]),
-        fetchRegisteredUsersFromFirestore().catch(() => [] as User[]),
+        getDocs(peerEnabledQuery),
+        getDocs(personalSubsQuery),
+        getDocs(ownSubsQuery),
+        getDocs(ownPeerVotesQuery),
+        existingChallenges && existingChallenges.length > 0
+          ? Promise.resolve(existingChallenges)
+          : fetchChallengesFromFirestore(true),
         fetchMyMasterChallengeRegistrationsFromFirestore(activeUid).catch(() => [] as MasterChallengeRegistration[]),
       ]);
 
@@ -2759,14 +2787,6 @@ export async function fetchPeerReviewQueueFromFirestore(
       if (reg.challengeId) {
         myMasterRegByChallenge.set(reg.challengeId, reg);
       }
-    });
-
-    const userById = new Map<string, User>();
-    const userByEmail = new Map<string, User>();
-    usersList.forEach((u) => {
-      if (u.id) userById.set(u.id, u);
-      if (u.firebaseUid) userById.set(u.firebaseUid, u);
-      if (u.email) userByEmail.set(u.email.toLowerCase().trim(), u);
     });
 
     const subMap = new Map<string, ProofSubmission>();
@@ -2844,12 +2864,35 @@ export async function fetchPeerReviewQueueFromFirestore(
         return new Date(a.submittedAt || 0).getTime() - new Date(b.submittedAt || 0).getTime();
       });
 
+    // Resolve missing owner names/avatars only for the few eligible items via cached single-doc reads (never a 300-user scan)
+    const userById = new Map<string, User>();
+    const missingOwnerIds = Array.from(
+      new Set(
+        eligibleToReview
+          .filter(
+            (s) =>
+              Boolean(s.userId) &&
+              (isGenericDisplayName(s.userName, s.userEmail) || !s.userProfileImageUrl)
+          )
+          .map((s) => s.userId)
+      )
+    ).slice(0, 10);
+
+    if (missingOwnerIds.length > 0) {
+      const owners = await Promise.all(
+        missingOwnerIds.map((uid) => getUserFromFirestore(uid).catch(() => null))
+      );
+      owners.forEach((u) => {
+        if (!u) return;
+        if (u.id) userById.set(u.id, u);
+        if (u.firebaseUid) userById.set(u.firebaseUid, u);
+      });
+    }
+
     const assignments: PeerReviewQueueItem[] = eligibleToReview.map((s) => {
       const isPersonal =
         s.submissionCategory === 'PERSONAL' || (!s.challengeId && s.submissionCategory !== 'CHALLENGE');
-      const owner =
-        userById.get(s.userId) ||
-        (s.userEmail ? userByEmail.get(s.userEmail.toLowerCase().trim()) : undefined);
+      const owner = userById.get(s.userId);
       const resolvedOwnerName = !isGenericDisplayName(s.userName, s.userEmail)
         ? s.userName
         : owner?.fullName && !isGenericDisplayName(owner.fullName, owner.email)
@@ -2893,7 +2936,7 @@ export async function fetchPeerReviewQueueFromFirestore(
       reportFirestoreError(err, 'fetchPeerReviewQueueFromFirestore');
     }
     console.warn('[Firestore] fetchPeerReviewQueue error:', err);
-    return { assignments: [], obligations: {} };
+    return { assignments: [], obligations: {}, degraded: true };
   }
 }
 
@@ -3737,39 +3780,13 @@ export async function fetchLeaderboardFromFirestore(throwOnError = false): Promi
   try {
     return await cachedFirestoreRead('leaderboard', async () => {
       const users = await fetchRegisteredUsersFromFirestore(true);
-      const posts = await fetchCommunityPostsFromFirestore().catch(() => []);
-      const avatarByUser = new Map<string, string>();
-      const nameByUser = new Map<string, string>();
-      const categoryByUser = new Map<string, NonNullable<CommunityPost['userMembershipCategory']>>();
-
-      posts.forEach((p) => {
-        if (!p.userId) return;
-        const postAvatar = p.userProfileImageUrl || p.userAvatarUrl;
-        if (postAvatar && !avatarByUser.has(p.userId)) {
-          avatarByUser.set(p.userId, postAvatar);
-        }
-        if (p.userName && !isGenericDisplayName(p.userName) && !nameByUser.has(p.userId)) {
-          nameByUser.set(p.userId, p.userName);
-        }
-        if (p.userMembershipCategory && !categoryByUser.has(p.userId)) {
-          categoryByUser.set(p.userId, p.userMembershipCategory);
-        }
-      });
-
       return users
         .filter((u) => (u.verifiedPoints || 0) > 0 || (u.verifiedActionsCount || 0) > 0)
         .sort((a, b) => (b.verifiedPoints || 0) - (a.verifiedPoints || 0))
         .map((u, index) => {
-          const fallbackAvatar =
-            avatarByUser.get(u.id) || (u.firebaseUid ? avatarByUser.get(u.firebaseUid) : undefined);
-          const fallbackName =
-            nameByUser.get(u.id) || (u.firebaseUid ? nameByUser.get(u.firebaseUid) : undefined);
-          const fallbackCategory =
-            categoryByUser.get(u.id) || (u.firebaseUid ? categoryByUser.get(u.firebaseUid) : undefined);
-
           const safeName = !isGenericDisplayName(u.fullName, u.email)
             ? u.fullName
-            : fallbackName || u.fullName || (u.email ? u.email.split('@')[0] : 'Member');
+            : u.fullName || (u.email ? u.email.split('@')[0] : 'Member');
           return {
             userId: u.id,
             userName: safeName,
@@ -3778,9 +3795,9 @@ export async function fetchLeaderboardFromFirestore(throwOnError = false): Promi
             verifiedActionsCount: u.verifiedActionsCount || 0,
             verifiedBagsAvoided: u.verifiedBagsAvoided || 0,
             profileImageUrl:
-              u.profileImageUrl || u.avatarUrl || (u as any).photoURL || fallbackAvatar,
+              u.profileImageUrl || u.avatarUrl || (u as any).photoURL,
             bio: u.bio,
-            membershipCategory: u.membershipCategory || fallbackCategory,
+            membershipCategory: u.membershipCategory,
           };
         });
     });
@@ -4331,9 +4348,9 @@ export async function fetchUserNotificationsFromFirestore(
   try {
     const notifCol = collection(db, 'notifications');
     const queries = [
-      getDocs(query(notifCol, where('userId', '==', 'ALL'), limit(40))).catch(() => ({ docs: [] })),
+      getDocs(query(notifCol, where('userId', '==', 'ALL'), limit(25))).catch(() => ({ docs: [] })),
       ...candidateIds.map((uid) =>
-        getDocs(query(notifCol, where('userId', '==', uid), limit(40))).catch(() => ({ docs: [] }))
+        getDocs(query(notifCol, where('userId', '==', uid), limit(25))).catch(() => ({ docs: [] }))
       ),
     ];
 
@@ -4386,7 +4403,7 @@ export function subscribeToUserNotificationsInFirestore(
     const bucket = new Map<string, AppNotification>();
     sourceMaps.set(targetId, bucket);
     try {
-      const q = query(notifCol, where('userId', '==', targetId), limit(40));
+      const q = query(notifCol, where('userId', '==', targetId), limit(25));
       const unsub = onSnapshot(
         q,
         (snap) => {
@@ -4459,7 +4476,8 @@ export async function markAllNotificationsReadInFirestore(
 }
 
 export async function computeRankingsFromFirestoreFallback(
-  challengesList?: Challenge[]
+  challengesList?: Challenge[],
+  isAdminCaller = false
 ): Promise<RankingsResponse> {
   const [globalLeaderboard, challenges] = await Promise.all([
     fetchLeaderboardFromFirestore().catch(() => [] as LeaderboardEntry[]),
@@ -4479,7 +4497,9 @@ export async function computeRankingsFromFirestoreFallback(
     }
   });
 
-  if (!db || (auth && !auth.currentUser)) {
+  // Security rules restrict listing all APPROVED challenge submissions to admins only;
+  // skip the guaranteed permission-denied scan for non-admins.
+  if (!db || (auth && !auth.currentUser) || !isAdminCaller) {
     return {
       globalLeaderboard,
       challengeLeaderboards,
@@ -4488,7 +4508,7 @@ export async function computeRankingsFromFirestoreFallback(
     };
   }
 
-  // Client fallback aggregates any submissions & registrations visible under caller permissions
+  // Admin fallback aggregates submissions & registrations under admin permissions
   try {
     const [subsSnap, usersList] = await Promise.all([
       getDocs(query(collection(db, 'submissions'), where('status', '==', 'APPROVED'), limit(350))).catch(() => null),

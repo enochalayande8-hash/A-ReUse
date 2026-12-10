@@ -46,7 +46,11 @@ export function classifyFirestoreError(err: unknown): FirestoreErrorCategory {
 
   // Strictly match Firebase/Firestore error codes first so auth/permission/network
   // errors are NEVER misclassified as quota exhaustion.
-  if (code === 'resource-exhausted' || code === 'firestore/resource-exhausted') {
+  if (
+    code === 'resource-exhausted' ||
+    code === 'firestore/resource-exhausted' ||
+    code === 'quota_exceeded'
+  ) {
     return 'QUOTA_EXCEEDED';
   }
   if (code === 'permission-denied' || code === 'firestore/permission-denied') {

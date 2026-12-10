@@ -159,7 +159,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
         }
       })
       .catch(() => {
-        lastBadgeSyncSigRef.current = '';
+        // Keep current signature cached so transient/quota errors do not trigger immediate retry loops
       });
     return () => {
       cancelled = true;

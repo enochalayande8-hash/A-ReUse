@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
 import { MembershipCategory, User } from '../../types';
 import { AuthContextValue, ProfileUpdatePayload } from './authTypes';
 import {
@@ -669,6 +669,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       unsubUser = onSnapshot(
         uRef,
         (snap) => {
+          if (!snap.metadata?.fromCache && getCurrentFirestoreServiceStatus()) {
+            clearFirestoreServiceStatus();
+            setProfileReadDegraded(false);
+          }
           if (snap.exists()) {
             const data = snap.data();
             setUser((prev) => {
@@ -1194,7 +1198,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const refreshUser = async (bypassCache = false) => {
+  const refreshUser = useCallback(async (bypassCache = false) => {
     if (auth?.currentUser) {
       if (bypassCache) {
         reconciledSessionUidSet.delete(auth.currentUser.uid);
@@ -1227,13 +1231,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch {
       // ignore
     }
-  };
+  }, []);
 
-  const clearServiceError = () => {
+  const clearServiceError = useCallback(() => {
     clearFirestoreServiceStatus();
     setServiceError(null);
     setProfileReadDegraded(false);
-  };
+  }, []);
 
   const skipAgreementPrompt = () => {
     const targetUid = auth?.currentUser?.uid || user?.id || (user as any)?.firebaseUid;

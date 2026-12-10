@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { Challenge, MembershipCategory, ProofSubmission } from '../types';
 import { useAuth } from '../services/auth/AuthContext';
 import { auth } from '../services/firebase/firebaseConfig';
@@ -60,9 +60,7 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
 }) => {
   const { user, isAdmin } = useAuth();
   const [adminTab, setAdminTab] = useState<'reviews' | 'challenges'>('reviews');
-  const [submissions, setSubmissions] = useState<ProofSubmission[]>([]);
-  const [peerPendingSubmissionsCount, setPeerPendingSubmissionsCount] = useState<number>(0);
-  const [peerHeldObligationCount, setPeerHeldObligationCount] = useState<number>(0);
+  const [allSubmissions, setAllSubmissions] = useState<ProofSubmission[]>([]);
   const [challengesList, setChallengesList] = useState<Challenge[]>(propChallenges);
   const [filter, setFilter] = useState<
     | 'ALL'
@@ -125,14 +123,12 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
     setChallengesList(propChallenges);
   }, [propChallenges]);
 
-  const fetchSubmissions = async () => {
+  const fetchSubmissions = useCallback(async () => {
     setIsLoading(true);
-    const isStatusFilter = filter === 'PENDING' || filter === 'APPROVED' || filter === 'REJECTED';
-    const filterArg = isStatusFilter ? filter : undefined;
     try {
       const mergedMap = new Map<string, ProofSubmission>();
 
-      // Load default personal points formula
+      // Load default personal points formula (cached via Firestore settings TTL)
       const settingsRes = await api
         .getImpactSettings()
         .then((r) => r.settings)
@@ -148,7 +144,7 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
         }
       }
 
-      // Fetch all submissions from Firestore & API so peer-review reminders stay accurate across filters
+      // Fetch all submissions once from Firestore & API and filter client-side
       try {
         const fsAll = await fetchAdminSubmissionsFromFirestore();
         (fsAll || []).forEach((s) => mergedMap.set(s.id, s));
@@ -169,55 +165,61 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
         // Backend unavailable or running standalone client
       }
 
-      const challengeMap = new Map<string, Challenge>();
-      (challengesList.length > 0 ? challengesList : propChallenges).forEach((c) => {
-        if (c?.id) challengeMap.set(c.id, c);
-      });
-
-      const isActivePeerChallengeSub = (s: ProofSubmission): boolean => {
-        const isChallengeSub = s.submissionCategory === 'CHALLENGE' || Boolean(s.challengeId);
-        if (!isChallengeSub) return false;
-        const parentCh = s.challengeId ? challengeMap.get(s.challengeId) : undefined;
-        return parentCh ? parentCh.peerReviewEnabled === true : s.peerReviewEnabled === true;
-      };
-
       const combined = Array.from(mergedMap.values()).sort(
         (a, b) => new Date(b.submittedAt || 0).getTime() - new Date(a.submittedAt || 0).getTime()
       );
-
-      const peerAwaiting = combined.filter(
-        (s) =>
-          isActivePeerChallengeSub(s) &&
-          (s.peerReviewCompletedCount || 0) < 5 &&
-          s.peerReviewStatus !== 'OVERRIDDEN'
-      );
-      const peerHeld = combined.filter(
-        (s) => isActivePeerChallengeSub(s) && s.pointsEntitlementStatus === 'PENDING_OBLIGATION'
-      );
-      setPeerPendingSubmissionsCount(peerAwaiting.length);
-      setPeerHeldObligationCount(peerHeld.length);
-
-      const finalFiltered = combined.filter((s) => {
-        if (filter === 'ALL') return true;
-        if (filter === 'PEER_REVIEW') return isActivePeerChallengeSub(s);
-        if (filterArg) return s.status === filterArg;
-        const mon = classifySubmissionMonitoringState(s);
-        if (filter === 'UNREVIEWED') return mon.bucket === 'UNREVIEWED';
-        if (filter === 'PARTIAL') return mon.bucket === 'PARTIALLY_REVIEWED';
-        if (filter === 'FULLY_REVIEWED') return mon.bucket === 'FULLY_REVIEWED';
-        if (filter === 'ESCALATION') return mon.escalation !== 'NONE';
-        if (filter === 'INTEGRITY') return mon.hasIntegrityFlag;
-        return true;
-      });
-
-      setSubmissions(finalFiltered);
+      setAllSubmissions(combined);
     } catch (err) {
       console.error('Error fetching submissions for admin review:', err);
-      setSubmissions([]);
+      setAllSubmissions([]);
     } finally {
       setIsLoading(false);
     }
-  };
+  }, []);
+
+  const { submissions, peerPendingSubmissionsCount, peerHeldObligationCount } = useMemo(() => {
+    const challengeMap = new Map<string, Challenge>();
+    (challengesList.length > 0 ? challengesList : propChallenges).forEach((c) => {
+      if (c?.id) challengeMap.set(c.id, c);
+    });
+
+    const isActivePeerChallengeSub = (s: ProofSubmission): boolean => {
+      const isChallengeSub = s.submissionCategory === 'CHALLENGE' || Boolean(s.challengeId);
+      if (!isChallengeSub) return false;
+      const parentCh = s.challengeId ? challengeMap.get(s.challengeId) : undefined;
+      return parentCh ? parentCh.peerReviewEnabled === true : s.peerReviewEnabled === true;
+    };
+
+    const peerAwaiting = allSubmissions.filter(
+      (s) =>
+        isActivePeerChallengeSub(s) &&
+        (s.peerReviewCompletedCount || 0) < 5 &&
+        s.peerReviewStatus !== 'OVERRIDDEN'
+    );
+    const peerHeld = allSubmissions.filter(
+      (s) => isActivePeerChallengeSub(s) && s.pointsEntitlementStatus === 'PENDING_OBLIGATION'
+    );
+
+    const isStatusFilter = filter === 'PENDING' || filter === 'APPROVED' || filter === 'REJECTED';
+    const finalFiltered = allSubmissions.filter((s) => {
+      if (filter === 'ALL') return true;
+      if (filter === 'PEER_REVIEW') return isActivePeerChallengeSub(s);
+      if (isStatusFilter) return s.status === filter;
+      const mon = classifySubmissionMonitoringState(s);
+      if (filter === 'UNREVIEWED') return mon.bucket === 'UNREVIEWED';
+      if (filter === 'PARTIAL') return mon.bucket === 'PARTIALLY_REVIEWED';
+      if (filter === 'FULLY_REVIEWED') return mon.bucket === 'FULLY_REVIEWED';
+      if (filter === 'ESCALATION') return mon.escalation !== 'NONE';
+      if (filter === 'INTEGRITY') return mon.hasIntegrityFlag;
+      return true;
+    });
+
+    return {
+      submissions: finalFiltered,
+      peerPendingSubmissionsCount: peerAwaiting.length,
+      peerHeldObligationCount: peerHeld.length,
+    };
+  }, [allSubmissions, filter, challengesList, propChallenges]);
 
   const refreshAdminChallenges = async () => {
     try {
@@ -235,7 +237,7 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
 
   useEffect(() => {
     fetchSubmissions();
-  }, [filter]);
+  }, [fetchSubmissions]);
 
   useEffect(() => {
     setImageLoadError(false);
@@ -369,7 +371,7 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
       }
 
       setFeedback({ type: 'success', text: reviewResultMsg });
-      setSubmissions((prev) =>
+      setAllSubmissions((prev) =>
         prev.map((s) =>
           s.id === selectedSubmission.id
             ? {

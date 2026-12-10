@@ -13,6 +13,7 @@ interface RankPageProps {
   challenges?: Challenge[];
   challengeLeaderboards?: Record<string, ChallengeLeaderboardEntry[]>;
   masterChallengeLeaderboards?: Record<string, ChallengeLeaderboardEntry[]>;
+  isDataUnavailable?: boolean;
   onNavigateToProof: () => void;
 }
 
@@ -23,6 +24,7 @@ export const RankPage: React.FC<RankPageProps> = ({
   challenges = [],
   challengeLeaderboards = {},
   masterChallengeLeaderboards = {},
+  isDataUnavailable = false,
   onNavigateToProof,
 }) => {
   const { user } = useAuth();
@@ -296,8 +298,12 @@ export const RankPage: React.FC<RankPageProps> = ({
         (safeLeaderboard.length === 0 ? (
           <EmptyState
             icon={TrendingUp}
-            title="No Rankings Yet"
-            description="There are no users with verified points in the movement database yet. Submit photographic evidence of reusable bag use to claim the first spot on the leaderboard!"
+            title={isDataUnavailable ? 'Rankings Temporarily Unavailable' : 'No Rankings Yet'}
+            description={
+              isDataUnavailable
+                ? 'Leaderboard standings could not be loaded right now because database capacity was temporarily reached. Your verified points remain safe.'
+                : 'There are no users with verified points in the movement database yet. Submit photographic evidence of reusable bag use to claim the first spot on the leaderboard!'
+            }
             actionLabel="Submit Verified Action Proof"
             onAction={onNavigateToProof}
           />
@@ -400,8 +406,16 @@ export const RankPage: React.FC<RankPageProps> = ({
           {ordinaryChallenges.length === 0 ? (
             <EmptyState
               icon={Award}
-              title="No Standard Challenges Yet"
-              description="Once an administrator publishes a movement challenge, its challenge-specific standings will appear here starting at 0."
+              title={
+                isDataUnavailable
+                  ? 'Challenge Rankings Temporarily Unavailable'
+                  : 'No Standard Challenges Yet'
+              }
+              description={
+                isDataUnavailable
+                  ? 'Challenge standings could not be loaded right now due to temporary database capacity limits.'
+                  : 'Once an administrator publishes a movement challenge, its challenge-specific standings will appear here starting at 0.'
+              }
               actionLabel="Submit Action Proof"
               onAction={onNavigateToProof}
             />
@@ -425,8 +439,16 @@ export const RankPage: React.FC<RankPageProps> = ({
               {activeChallengeEntries.length === 0 ? (
                 <EmptyState
                   icon={Award}
-                  title="Challenge Standings Start at 0"
-                  description="No submissions for this challenge have been approved yet. Submit proof for this challenge to claim the top rank!"
+                  title={
+                    isDataUnavailable
+                      ? 'Challenge Rankings Temporarily Unavailable'
+                      : 'Challenge Standings Start at 0'
+                  }
+                  description={
+                    isDataUnavailable
+                      ? 'Challenge standings could not be refreshed right now due to temporary database capacity limits.'
+                      : 'No submissions for this challenge have been approved yet. Submit proof for this challenge to claim the top rank!'
+                  }
                   actionLabel="Submit Challenge Proof"
                   onAction={onNavigateToProof}
                 />
@@ -444,8 +466,16 @@ export const RankPage: React.FC<RankPageProps> = ({
           {masterChallenges.length === 0 ? (
             <EmptyState
               icon={KeyRound}
-              title="No Master Challenges Yet"
-              description="When Top Admin publishes a Master Challenge, group-attributed standings for that challenge will appear here starting at 0."
+              title={
+                isDataUnavailable
+                  ? 'Master Rankings Temporarily Unavailable'
+                  : 'No Master Challenges Yet'
+              }
+              description={
+                isDataUnavailable
+                  ? 'Master Challenge standings could not be loaded right now due to temporary database capacity limits.'
+                  : 'When Top Admin publishes a Master Challenge, group-attributed standings for that challenge will appear here starting at 0.'
+              }
               actionLabel="Submit Action Proof"
               onAction={onNavigateToProof}
             />

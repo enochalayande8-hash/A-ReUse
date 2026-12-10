@@ -11,7 +11,7 @@ import { api } from '../services/api';
 import {
   fetchMyMasterChallengeRegistrationsFromFirestore,
   fetchPeerReviewQueueFromFirestore,
-  fetchUserSubmissionsFromFirestore,
+  invalidateFirestoreCache,
   submitPeerReviewInFirestore,
 } from '../services/firebase/firestoreService';
 import { EmptyState } from '../components/EmptyState';
@@ -63,6 +63,7 @@ interface ChallengePageProps {
   challenges?: Challenge[];
   userSubmissions?: ProofSubmission[];
   masterRegistrations?: MasterChallengeRegistration[];
+  isDataUnavailable?: boolean;
   isActive?: boolean;
   focusedChallengeId?: string | null;
   onClearFocusedChallenge?: () => void;
@@ -82,6 +83,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
   challenges = [],
   userSubmissions = [],
   masterRegistrations: propMasterRegistrations,
+  isDataUnavailable = false,
   isActive = true,
   focusedChallengeId = null,
   onClearFocusedChallenge,
@@ -97,6 +99,12 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
   const safeChallenges = Array.isArray(challenges) ? challenges : [];
   const challengesRef = useRef<Challenge[]>(safeChallenges);
   challengesRef.current = safeChallenges;
+  const userSubmissionsRef = useRef<ProofSubmission[]>(
+    Array.isArray(userSubmissions) ? userSubmissions : []
+  );
+  userSubmissionsRef.current = Array.isArray(userSubmissions) ? userSubmissions : [];
+  const queueLoadInFlightRef = useRef<Promise<void> | null>(null);
+  const lastQueueLoadAtRef = useRef<number>(0);
   const refreshUserRef = useRef(refreshUser);
   refreshUserRef.current = refreshUser;
   const onChallengeDataUpdatedRef = useRef(onChallengeDataUpdated);
@@ -185,132 +193,159 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
     setMasterRegs(Array.from(merged.values()));
   }, [isAuthenticated, user?.id, propMasterRegistrations]);
 
-  const loadPeerReviewQueue = useCallback(async () => {
-    if (!isAuthenticated || !user?.id) {
-      setQueueItems([]);
-      setObligations({});
-      return;
-    }
+  const loadPeerReviewQueue = useCallback(
+    async (force = false) => {
+      if (!isAuthenticated || !user?.id) {
+        setQueueItems([]);
+        setObligations({});
+        return;
+      }
+      const now = Date.now();
+      if (!force) {
+        if (queueLoadInFlightRef.current) {
+          return queueLoadInFlightRef.current;
+        }
+        if (lastQueueLoadAtRef.current > 0 && now - lastQueueLoadAtRef.current < 10_000) {
+          return;
+        }
+      }
 
-    setIsLoadingQueue(true);
-    try {
-      const [apiRes, fsRes, mySubs] = await Promise.all([
-        api.getPeerReviewQueue().catch(() => null),
-        fetchPeerReviewQueueFromFirestore(user.id, undefined, user.email).catch(() => null),
-        fetchUserSubmissionsFromFirestore(user.id).catch(() => [] as ProofSubmission[]),
-      ]);
+      const run = async () => {
+        setIsLoadingQueue(true);
+        try {
+          const [apiRes, fsRes] = await Promise.all([
+            api.getPeerReviewQueue().catch(() => null),
+            fetchPeerReviewQueueFromFirestore(
+              user.id,
+              undefined,
+              user.email,
+              challengesRef.current
+            ).catch(() => null),
+          ]);
+          const mySubs = userSubmissionsRef.current;
 
-      const challengeById = new Map<string, Challenge>();
-      challengesRef.current.forEach((c) => c?.id && challengeById.set(c.id, c));
-      const isItemEligibleForPeerQueue = (item: PeerReviewQueueItem) => {
-        const sub = item?.submission;
-        if (!sub?.id) return false;
-        const isPersonal =
-          sub.submissionCategory === 'PERSONAL' ||
-          (!sub.challengeId && sub.submissionCategory !== 'CHALLENGE');
-        if (isPersonal) return sub.status === 'PENDING';
-        const ch = sub.challengeId ? challengeById.get(sub.challengeId) : undefined;
-        return Boolean(ch ? ch.peerReviewEnabled === true : sub.peerReviewEnabled === true);
+          const challengeById = new Map<string, Challenge>();
+          challengesRef.current.forEach((c) => c?.id && challengeById.set(c.id, c));
+          const isItemEligibleForPeerQueue = (item: PeerReviewQueueItem) => {
+            const sub = item?.submission;
+            if (!sub?.id) return false;
+            const isPersonal =
+              sub.submissionCategory === 'PERSONAL' ||
+              (!sub.challengeId && sub.submissionCategory !== 'CHALLENGE');
+            if (isPersonal) return sub.status === 'PENDING';
+            const ch = sub.challengeId ? challengeById.get(sub.challengeId) : undefined;
+            return Boolean(ch ? ch.peerReviewEnabled === true : sub.peerReviewEnabled === true);
+          };
+
+          const mergedBySubId = new Map<string, PeerReviewQueueItem>();
+          if (apiRes && Array.isArray(apiRes.assignments)) {
+            for (const item of apiRes.assignments) {
+              if (isItemEligibleForPeerQueue(item)) {
+                mergedBySubId.set(item.submission.id, item);
+              }
+            }
+          }
+          if (fsRes && Array.isArray(fsRes.assignments)) {
+            for (const item of fsRes.assignments) {
+              if (isItemEligibleForPeerQueue(item)) {
+                // Firestore holds authoritative persistent vote counts
+                mergedBySubId.set(item.submission.id, item);
+              }
+            }
+          }
+
+          const mergedObligations: Record<string, { completed: number; required: number; challengeTitle: string }> = {};
+          if (apiRes?.obligations) {
+            for (const [cId, ob] of Object.entries(apiRes.obligations)) {
+              const ch = challengeById.get(cId);
+              if (!ch || ch.peerReviewEnabled === true) {
+                mergedObligations[cId] = ob;
+              }
+            }
+          }
+          if (fsRes?.obligations) {
+            for (const [cId, ob] of Object.entries(fsRes.obligations)) {
+              const ch = challengeById.get(cId);
+              if (ch && ch.peerReviewEnabled !== true) continue;
+              const prev = mergedObligations[cId];
+              mergedObligations[cId] = prev
+                ? {
+                    completed: Math.max(prev.completed, ob.completed),
+                    required: ob.required || prev.required,
+                    challengeTitle: ob.challengeTitle || prev.challengeTitle,
+                  }
+                : ob;
+            }
+          }
+
+          const sortedMerged = Array.from(mergedBySubId.values()).sort((a, b) => {
+            const under5A = a.completedReviews < 5 ? 0 : 1;
+            const under5B = b.completedReviews < 5 ? 0 : 1;
+            if (under5A !== under5B) return under5A - under5B;
+            if (a.completedReviews !== b.completedReviews) {
+              return a.completedReviews - b.completedReviews;
+            }
+            return (
+              new Date(a.submission.submittedAt || 0).getTime() -
+              new Date(b.submission.submittedAt || 0).getTime()
+            );
+          });
+
+          const waitMap: Record<string, ReviewerAvailabilityWaitInfo> = {};
+          for (const [cId, ob] of Object.entries(mergedObligations)) {
+            const availableForChallenge = sortedMerged.filter(
+              (item) => item.submission.challengeId === cId
+            ).length;
+            const heldForChallenge = mySubs.filter((s) => s.challengeId === cId);
+            waitMap[cId] = computeReviewerAvailabilityWaitInfo(
+              cId,
+              ob.challengeTitle,
+              ob.completed,
+              availableForChallenge,
+              heldForChallenge
+            );
+          }
+
+          // Trigger background 6-hour wait start / release / fallback evaluation with cooldown
+          if (Object.keys(mergedObligations).length > 0 || mySubs.some((s) => s.peerReviewEnabled)) {
+            const lastCheck = lastFallbackCheckByUid.get(user.id) || 0;
+            if (Date.now() - lastCheck >= FALLBACK_CHECK_COOLDOWN_MS) {
+              lastFallbackCheckByUid.set(user.id, Date.now());
+              api
+                .checkPeerReviewFallback()
+                .then((fbRes) => {
+                  if (
+                    (fbRes?.releasedSubmissionIds?.length || 0) > 0 ||
+                    (fbRes?.fallbackFinalizedIds?.length || 0) > 0
+                  ) {
+                    void refreshUserRef.current();
+                    onChallengeDataUpdatedRef.current?.();
+                  }
+                })
+                .catch(() => {});
+            }
+          }
+
+          if (!fsRes?.degraded || sortedMerged.length > 0) {
+            setQueueItems(sortedMerged);
+            setObligations(mergedObligations);
+            setAvailabilityWaits(waitMap);
+          }
+          lastQueueLoadAtRef.current = Date.now();
+        } catch (err) {
+          console.warn('[ChallengePage] Unable to load peer review queue:', err);
+        } finally {
+          setIsLoadingQueue(false);
+          queueLoadInFlightRef.current = null;
+        }
       };
 
-      const mergedBySubId = new Map<string, PeerReviewQueueItem>();
-      if (apiRes && Array.isArray(apiRes.assignments)) {
-        for (const item of apiRes.assignments) {
-          if (isItemEligibleForPeerQueue(item)) {
-            mergedBySubId.set(item.submission.id, item);
-          }
-        }
-      }
-      if (fsRes && Array.isArray(fsRes.assignments)) {
-        for (const item of fsRes.assignments) {
-          if (isItemEligibleForPeerQueue(item)) {
-            // Firestore holds authoritative persistent vote counts
-            mergedBySubId.set(item.submission.id, item);
-          }
-        }
-      }
-
-      const mergedObligations: Record<string, { completed: number; required: number; challengeTitle: string }> = {};
-      if (apiRes?.obligations) {
-        for (const [cId, ob] of Object.entries(apiRes.obligations)) {
-          const ch = challengeById.get(cId);
-          if (!ch || ch.peerReviewEnabled === true) {
-            mergedObligations[cId] = ob;
-          }
-        }
-      }
-      if (fsRes?.obligations) {
-        for (const [cId, ob] of Object.entries(fsRes.obligations)) {
-          const ch = challengeById.get(cId);
-          if (ch && ch.peerReviewEnabled !== true) continue;
-          const prev = mergedObligations[cId];
-          mergedObligations[cId] = prev
-            ? {
-                completed: Math.max(prev.completed, ob.completed),
-                required: ob.required || prev.required,
-                challengeTitle: ob.challengeTitle || prev.challengeTitle,
-              }
-            : ob;
-        }
-      }
-
-      const sortedMerged = Array.from(mergedBySubId.values()).sort((a, b) => {
-        const under5A = a.completedReviews < 5 ? 0 : 1;
-        const under5B = b.completedReviews < 5 ? 0 : 1;
-        if (under5A !== under5B) return under5A - under5B;
-        if (a.completedReviews !== b.completedReviews) {
-          return a.completedReviews - b.completedReviews;
-        }
-        return (
-          new Date(a.submission.submittedAt || 0).getTime() -
-          new Date(b.submission.submittedAt || 0).getTime()
-        );
-      });
-
-      const waitMap: Record<string, ReviewerAvailabilityWaitInfo> = {};
-      for (const [cId, ob] of Object.entries(mergedObligations)) {
-        const availableForChallenge = sortedMerged.filter(
-          (item) => item.submission.challengeId === cId
-        ).length;
-        const heldForChallenge = mySubs.filter((s) => s.challengeId === cId);
-        waitMap[cId] = computeReviewerAvailabilityWaitInfo(
-          cId,
-          ob.challengeTitle,
-          ob.completed,
-          availableForChallenge,
-          heldForChallenge
-        );
-      }
-
-      // Trigger background 6-hour wait start / release / fallback evaluation with cooldown
-      if (Object.keys(mergedObligations).length > 0 || mySubs.some((s) => s.peerReviewEnabled)) {
-        const lastCheck = lastFallbackCheckByUid.get(user.id) || 0;
-        if (Date.now() - lastCheck >= FALLBACK_CHECK_COOLDOWN_MS) {
-          lastFallbackCheckByUid.set(user.id, Date.now());
-          api
-            .checkPeerReviewFallback()
-            .then((fbRes) => {
-              if (
-                (fbRes?.releasedSubmissionIds?.length || 0) > 0 ||
-                (fbRes?.fallbackFinalizedIds?.length || 0) > 0
-              ) {
-                void refreshUserRef.current();
-                onChallengeDataUpdatedRef.current?.();
-              }
-            })
-            .catch(() => {});
-        }
-      }
-
-      setQueueItems(sortedMerged);
-      setObligations(mergedObligations);
-      setAvailabilityWaits(waitMap);
-    } catch (err) {
-      console.warn('[ChallengePage] Unable to load peer review queue:', err);
-    } finally {
-      setIsLoadingQueue(false);
-    }
-  }, [isAuthenticated, user?.id, user?.email]);
+      const promise = run();
+      queueLoadInFlightRef.current = promise;
+      return promise;
+    },
+    [isAuthenticated, user?.id, user?.email]
+  );
 
   useEffect(() => {
     if (!isActive) return;
@@ -396,7 +431,8 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
         setGroupJoinSuccess(
           `Registered to "${res.registration.groupName}". Your group membership is locked for this Master Challenge.`
         );
-        await loadPeerReviewQueue();
+        invalidateFirestoreCache('peerReviewQueue_');
+        await loadPeerReviewQueue(true);
         onChallengeDataUpdated?.();
       }
     } catch (err: any) {
@@ -493,7 +529,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
           delete next[submissionId];
           return next;
         });
-        await loadPeerReviewQueue();
+        await loadPeerReviewQueue(true);
         await refreshUser();
         void api.syncBadges().catch(() => {});
         onChallengeDataUpdated?.();
@@ -560,8 +596,12 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
       {activeChallenges.length === 0 ? (
         <EmptyState
           icon={Award}
-          title="No Active Challenges Right Now"
-          description="There are currently no active movement challenges running. New campaigns are launched regularly by authorized administrators."
+          title={isDataUnavailable ? 'Challenges Temporarily Unavailable' : 'No Active Challenges Right Now'}
+          description={
+            isDataUnavailable
+              ? 'Active challenges could not be loaded right now because database capacity was temporarily reached. Your saved registration and verified points are safe.'
+              : 'There are currently no active movement challenges running. New campaigns are launched regularly by authorized administrators.'
+          }
           actionLabel="Submit Personal Reusable Bag Proof"
           onAction={onNavigateToProof}
           secondaryLabel={isTopAdmin ? 'Create Challenge in Admin Panel' : undefined}

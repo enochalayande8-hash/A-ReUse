@@ -24,9 +24,20 @@ import { MembershipAndTermsModal } from './components/MembershipAndTermsModal';
 import { ServiceUnavailableBanner } from './components/ServiceUnavailableBanner';
 import { CURRENT_TERMS_VERSION } from './utils/communityPolicy';
 import { isChallengeActive } from './utils/challengeUtils';
-import { isTransientOrQuotaFirestoreError, reportFirestoreError } from './utils/firestoreErrors';
+import {
+  clearFirestoreServiceStatus,
+  getCurrentFirestoreServiceStatus,
+  isTransientOrQuotaFirestoreError,
+  reportFirestoreError,
+} from './utils/firestoreErrors';
+import {
+  readPublicSnapshot,
+  writePublicSnapshot,
+  readUserSnapshot,
+  writeUserSnapshot,
+} from './utils/offlineSnapshotCache';
 import { subscribeForegroundPushMessages } from './services/firebase/messagingService';
-import { api } from './services/api';
+import { api, ApiHttpError } from './services/api';
 import {
   fetchChallengesFromFirestore,
   fetchPrizesFromFirestore,
@@ -81,20 +92,39 @@ const MainContent: React.FC = () => {
   const [notificationsModalOpen, setNotificationsModalOpen] = useState<boolean>(false);
   const [unreadNotificationsCount, setUnreadNotificationsCount] = useState<number>(0);
 
-  // Application Data
-  const [challenges, setChallenges] = useState<Challenge[]>([]);
-  const [prizes, setPrizes] = useState<Prize[]>([]);
-  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
-  const [challengeLeaderboards, setChallengeLeaderboards] = useState<Record<string, ChallengeLeaderboardEntry[]>>({});
-  const [masterChallengeLeaderboards, setMasterChallengeLeaderboards] = useState<Record<string, ChallengeLeaderboardEntry[]>>({});
-  const [participantCounts, setParticipantCounts] = useState<Record<string, number>>({});
-  const [communityPosts, setCommunityPosts] = useState<CommunityPost[]>([]);
+  // Application Data (hydrated from bounded local snapshots so temporary quota limits never blank active views)
+  const [initialPublicSnapshot] = useState(() => readPublicSnapshot());
+  const [challenges, setChallenges] = useState<Challenge[]>(
+    () => initialPublicSnapshot?.challenges || []
+  );
+  const [prizes, setPrizes] = useState<Prize[]>(() => initialPublicSnapshot?.prizes || []);
+  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>(
+    () => initialPublicSnapshot?.leaderboard || []
+  );
+  const [challengeLeaderboards, setChallengeLeaderboards] = useState<
+    Record<string, ChallengeLeaderboardEntry[]>
+  >(() => initialPublicSnapshot?.challengeLeaderboards || {});
+  const [masterChallengeLeaderboards, setMasterChallengeLeaderboards] = useState<
+    Record<string, ChallengeLeaderboardEntry[]>
+  >(() => initialPublicSnapshot?.masterChallengeLeaderboards || {});
+  const [participantCounts, setParticipantCounts] = useState<Record<string, number>>(
+    () => initialPublicSnapshot?.participantCounts || {}
+  );
+  const [communityPosts, setCommunityPosts] = useState<CommunityPost[]>(
+    () => initialPublicSnapshot?.communityPosts || []
+  );
   const [userSubmissions, setUserSubmissions] = useState<ProofSubmission[]>([]);
   const [masterRegistrations, setMasterRegistrations] = useState<MasterChallengeRegistration[]>([]);
   const [pendingReviewsCount, setPendingReviewsCount] = useState<number>(0);
   const [peerQueueItems, setPeerQueueItems] = useState<PeerReviewQueueItem[]>([]);
   const [focusPeerReview, setFocusPeerReview] = useState<boolean>(false);
-  const [orgProfile, setOrgProfile] = useState<OrganizationProfile>(DEFAULT_ORGANIZATION_PROFILE);
+  const [orgProfile, setOrgProfile] = useState<OrganizationProfile>(
+    () => initialPublicSnapshot?.orgProfile || DEFAULT_ORGANIZATION_PROFILE
+  );
+  const [challengesUnavailable, setChallengesUnavailable] = useState<boolean>(false);
+  const [prizesUnavailable, setPrizesUnavailable] = useState<boolean>(false);
+  const [rankingsUnavailable, setRankingsUnavailable] = useState<boolean>(false);
+  const [postsUnavailable, setPostsUnavailable] = useState<boolean>(false);
   const [preselectedChallengeId, setPreselectedChallengeId] = useState<string | null>(null);
   const [focusedChallengeId, setFocusedChallengeId] = useState<string | null>(null);
 
@@ -103,6 +133,9 @@ const MainContent: React.FC = () => {
   const userFetchInFlightRef = useRef<Promise<void> | null>(null);
   const lastUserFetchAtRef = useRef<number>(0);
   const lastUserFetchKeyRef = useRef<string>('');
+  const hydratedSnapshotUidRef = useRef<string>('');
+  const isAdminRef = useRef<boolean>(isAdmin);
+  isAdminRef.current = isAdmin;
 
   const normalizeTab = (tab?: string | null): string => {
     if (!tab) return 'home';
@@ -152,6 +185,7 @@ const MainContent: React.FC = () => {
           let fsPostsOk = false;
           let fsRankOk = false;
           let fsOrgOk = false;
+          let rankingsServiceLimited = false;
 
           const [
             chRes,
@@ -168,7 +202,16 @@ const MainContent: React.FC = () => {
             api.getChallenges().catch(() => ({ challenges: [] })),
             api.getPrizes().catch(() => ({ prizes: [] })),
             api.getLeaderboard().catch(() => ({ leaderboard: [] })),
-            api.getRankings(freshRankings).catch(() => null),
+            api.getRankings(freshRankings).catch((err) => {
+              if (
+                err instanceof ApiHttpError &&
+                (err.status === 503 || err.code === 'QUOTA_EXCEEDED' || err.code === 'UNAVAILABLE')
+              ) {
+                rankingsServiceLimited = true;
+                reportFirestoreError(err, 'fetchPublicData.rankings');
+              }
+              return null;
+            }),
             api.getCommunityPosts().catch(() => ({ posts: [] })),
             api.getOrgProfile().catch(() => ({ profile: undefined })),
             fetchChallengesFromFirestore(true)
@@ -212,16 +255,22 @@ const MainContent: React.FC = () => {
               .catch(() => null),
           ]);
 
-          // Only run client-side leaderboard Firestore scan if /api/rankings returned empty/unavailable
-          const hasApiGlobalRank = Boolean(rankingsRes?.globalLeaderboard && rankingsRes.globalLeaderboard.length > 0);
-          const fsRank = hasApiGlobalRank
-            ? []
-            : await fetchLeaderboardFromFirestore(true)
-                .then((res) => {
-                  fsRankOk = true;
-                  return res;
-                })
-                .catch(() => [] as LeaderboardEntry[]);
+          // Only run client-side leaderboard fallback if /api/rankings is genuinely absent/unconfigured, NEVER during quota exhaustion
+          const hasApiGlobalRank = Boolean(
+            rankingsRes?.globalLeaderboard && rankingsRes.globalLeaderboard.length > 0
+          );
+          const canRunClientRankFallback =
+            !rankingsServiceLimited && !getCurrentFirestoreServiceStatus()?.isQuota;
+
+          const fsRank =
+            hasApiGlobalRank || !canRunClientRankFallback
+              ? []
+              : await fetchLeaderboardFromFirestore(true)
+                  .then((res) => {
+                    fsRankOk = true;
+                    return res;
+                  })
+                  .catch(() => [] as LeaderboardEntry[]);
 
           const challengeMap = new Map<string, Challenge>();
           (chRes.challenges || []).forEach((c) => c?.id && challengeMap.set(c.id, c));
@@ -296,8 +345,11 @@ const MainContent: React.FC = () => {
           let resolvedMasterRankings = rankingsRes?.masterChallengeLeaderboards || null;
           let resolvedParticipantCounts = rankingsRes?.participantCounts || null;
 
-          if (!resolvedChallengeRankings || !resolvedMasterRankings) {
-            const fallbackRankings = await computeRankingsFromFirestoreFallback(safeChallenges).catch(() => null);
+          if ((!resolvedChallengeRankings || !resolvedMasterRankings) && canRunClientRankFallback) {
+            const fallbackRankings = await computeRankingsFromFirestoreFallback(
+              safeChallenges,
+              isAdminRef.current
+            ).catch(() => null);
             if (fallbackRankings) {
               resolvedChallengeRankings = fallbackRankings.challengeLeaderboards;
               resolvedMasterRankings = fallbackRankings.masterChallengeLeaderboards;
@@ -307,16 +359,54 @@ const MainContent: React.FC = () => {
 
           const safeOrgProfile = fsOrg || orgRes.profile || DEFAULT_ORGANIZATION_PROFILE;
 
-          setChallenges((prev) => (fsChallengesOk || safeChallenges.length > 0 ? safeChallenges : prev));
-          setPrizes((prev) => (fsPrizesOk || safePrizes.length > 0 ? safePrizes : prev));
-          setLeaderboard((prev) => (fsRankOk || hasApiGlobalRank || safeRank.length > 0 ? safeRank : prev));
+          setChallenges((prev) => {
+            const next = fsChallengesOk || safeChallenges.length > 0 ? safeChallenges : prev;
+            setChallengesUnavailable(!fsChallengesOk && next.length === 0);
+            return next;
+          });
+          setPrizes((prev) => {
+            const next = fsPrizesOk || safePrizes.length > 0 ? safePrizes : prev;
+            setPrizesUnavailable(!fsPrizesOk && next.length === 0);
+            return next;
+          });
+          setLeaderboard((prev) => {
+            const next = fsRankOk || rankingsRes !== null || safeRank.length > 0 ? safeRank : prev;
+            setRankingsUnavailable(rankingsRes === null && !fsRankOk && next.length === 0);
+            return next;
+          });
           if (resolvedChallengeRankings) setChallengeLeaderboards(resolvedChallengeRankings);
           if (resolvedMasterRankings) setMasterChallengeLeaderboards(resolvedMasterRankings);
           if (resolvedParticipantCounts) setParticipantCounts(resolvedParticipantCounts);
-          setCommunityPosts((prev) => (fsPostsOk || safePosts.length > 0 ? safePosts : prev));
+          setCommunityPosts((prev) => {
+            const next = fsPostsOk || safePosts.length > 0 ? safePosts : prev;
+            setPostsUnavailable(!fsPostsOk && next.length === 0);
+            return next;
+          });
           if (fsOrgOk || orgRes.profile) {
             setOrgProfile(safeOrgProfile);
           }
+
+          // Persist fresh public snapshot slices for offline/quota resilience
+          const snapshotUpdates: Parameters<typeof writePublicSnapshot>[0] = {};
+          if (fsChallengesOk || safeChallenges.length > 0) snapshotUpdates.challenges = safeChallenges;
+          if (fsPrizesOk || safePrizes.length > 0) snapshotUpdates.prizes = safePrizes;
+          if (fsRankOk || rankingsRes !== null || safeRank.length > 0) {
+            snapshotUpdates.leaderboard = safeRank;
+          }
+          if (resolvedChallengeRankings) snapshotUpdates.challengeLeaderboards = resolvedChallengeRankings;
+          if (resolvedMasterRankings) snapshotUpdates.masterChallengeLeaderboards = resolvedMasterRankings;
+          if (resolvedParticipantCounts) snapshotUpdates.participantCounts = resolvedParticipantCounts;
+          if (fsPostsOk || safePosts.length > 0) snapshotUpdates.communityPosts = safePosts;
+          if (fsOrgOk || orgRes.profile) snapshotUpdates.orgProfile = safeOrgProfile;
+          if (Object.keys(snapshotUpdates).length > 0) {
+            writePublicSnapshot(snapshotUpdates);
+          }
+
+          // Automatically clear banner error if core live reads succeeded cleanly
+          if (fsChallengesOk && fsPrizesOk && fsPostsOk && !rankingsServiceLimited) {
+            clearFirestoreServiceStatus();
+          }
+
           lastPublicFetchAtRef.current = Date.now();
         } catch (err) {
           console.error('Failed to fetch public data:', err);
@@ -336,6 +426,7 @@ const MainContent: React.FC = () => {
   const fetchUserData = useCallback(
     async (force = false) => {
       if (!isAuthenticated || !user?.id) {
+        hydratedSnapshotUidRef.current = '';
         setUserSubmissions([]);
         setMasterRegistrations([]);
         setPendingReviewsCount(0);
@@ -343,6 +434,22 @@ const MainContent: React.FC = () => {
         lastUserFetchKeyRef.current = '';
         lastUserFetchAtRef.current = 0;
         return;
+      }
+
+      if (hydratedSnapshotUidRef.current !== user.id) {
+        hydratedSnapshotUidRef.current = user.id;
+        const userSnap = readUserSnapshot(user.id);
+        if (userSnap) {
+          if (Array.isArray(userSnap.userSubmissions) && userSnap.userSubmissions.length > 0) {
+            setUserSubmissions((prev) => (prev.length > 0 ? prev : userSnap.userSubmissions!));
+          }
+          if (Array.isArray(userSnap.masterRegistrations) && userSnap.masterRegistrations.length > 0) {
+            setMasterRegistrations((prev) => (prev.length > 0 ? prev : userSnap.masterRegistrations!));
+          }
+          if (Array.isArray(userSnap.peerQueueItems) && userSnap.peerQueueItems.length > 0) {
+            setPeerQueueItems((prev) => (prev.length > 0 ? prev : userSnap.peerQueueItems!));
+          }
+        }
       }
 
       const fetchKey = `${user.id}|${isAdmin ? '1' : '0'}`;
@@ -364,6 +471,8 @@ const MainContent: React.FC = () => {
       const run = async () => {
         try {
           let fsSubsOk = false;
+          let fsMasterRegsOk = false;
+          let fsPeerOk = false;
           const [subRes, fsSubs, apiMasterRegs, fsMasterRegs, apiPeer, fsPeer] = await Promise.all([
             api.getMySubmissions().catch(() => ({ submissions: [] })),
             fetchUserSubmissionsFromFirestore(user.id, true)
@@ -373,11 +482,19 @@ const MainContent: React.FC = () => {
               })
               .catch(() => [] as ProofSubmission[]),
             api.getMyMasterChallengeRegistrations().catch(() => null),
-            fetchMyMasterChallengeRegistrationsFromFirestore(user.id).catch(
-              () => [] as MasterChallengeRegistration[]
-            ),
+            fetchMyMasterChallengeRegistrationsFromFirestore(user.id)
+              .then((res) => {
+                fsMasterRegsOk = true;
+                return res;
+              })
+              .catch(() => [] as MasterChallengeRegistration[]),
             api.getPeerReviewQueue().catch(() => null),
-            fetchPeerReviewQueueFromFirestore(user.id, undefined, user.email).catch(() => null),
+            fetchPeerReviewQueueFromFirestore(user.id, undefined, user.email)
+              .then((res) => {
+                fsPeerOk = !res?.degraded;
+                return res;
+              })
+              .catch(() => null),
           ]);
 
           const subMap = new Map<string, ProofSubmission>();
@@ -391,7 +508,10 @@ const MainContent: React.FC = () => {
           const masterMap = new Map<string, MasterChallengeRegistration>();
           (apiMasterRegs?.registrations || []).forEach((r) => r?.challengeId && masterMap.set(r.challengeId, r));
           (fsMasterRegs || []).forEach((r) => r?.challengeId && masterMap.set(r.challengeId, r));
-          setMasterRegistrations(Array.from(masterMap.values()));
+          const nextMasterRegs = Array.from(masterMap.values());
+          setMasterRegistrations((prev) =>
+            fsMasterRegsOk || apiMasterRegs !== null || nextMasterRegs.length > 0 ? nextMasterRegs : prev
+          );
 
           const peerMap = new Map<string, PeerReviewQueueItem>();
           apiPeer?.assignments?.forEach((a) => {
@@ -400,7 +520,22 @@ const MainContent: React.FC = () => {
           fsPeer?.assignments?.forEach((a) => {
             if (a?.submission?.id) peerMap.set(a.submission.id, a);
           });
-          setPeerQueueItems(Array.from(peerMap.values()));
+          const nextPeerItems = Array.from(peerMap.values());
+          setPeerQueueItems((prev) =>
+            fsPeerOk || apiPeer !== null || nextPeerItems.length > 0 ? nextPeerItems : prev
+          );
+
+          const userSnapUpdates: Parameters<typeof writeUserSnapshot>[1] = {};
+          if (fsSubsOk || subs.length > 0) userSnapUpdates.userSubmissions = subs;
+          if (fsMasterRegsOk || apiMasterRegs !== null || nextMasterRegs.length > 0) {
+            userSnapUpdates.masterRegistrations = nextMasterRegs;
+          }
+          if (fsPeerOk || apiPeer !== null || nextPeerItems.length > 0) {
+            userSnapUpdates.peerQueueItems = nextPeerItems;
+          }
+          if (Object.keys(userSnapUpdates).length > 0) {
+            writeUserSnapshot(user.id, userSnapUpdates);
+          }
 
           if (isAdmin) {
             let fsPendingOk = false;
@@ -517,7 +652,14 @@ const MainContent: React.FC = () => {
   };
 
   const handleAdminReviewDone = () => {
-    invalidateFirestoreCache();
+    invalidateFirestoreCache('userSubmissions_');
+    invalidateFirestoreCache('peerReviewQueue_');
+    invalidateFirestoreCache('adminSubmissions');
+    invalidateFirestoreCache('leaderboard');
+    invalidateFirestoreCache('registeredUsers');
+    if (user?.id) {
+      invalidateFirestoreCache('userDoc_' + user.id);
+    }
     fetchUserData(true);
     fetchPublicData({ force: true, freshRankings: true });
     refreshUser(true);
@@ -639,6 +781,7 @@ const MainContent: React.FC = () => {
             userSubmissions={userSubmissions}
             participantCounts={participantCounts}
             masterRegistrations={masterRegistrations}
+            isChallengesUnavailable={challengesUnavailable}
             onNavigate={handleNavigateTab}
             onViewChallengeDetails={handleViewChallengeDetails}
             onSelectChallengeForProof={handleSelectChallengeForProof}
@@ -653,6 +796,7 @@ const MainContent: React.FC = () => {
             challenges={challenges}
             userSubmissions={userSubmissions}
             masterRegistrations={masterRegistrations}
+            isDataUnavailable={challengesUnavailable}
             isActive={currentTab === 'challenge'}
             focusedChallengeId={focusedChallengeId}
             onClearFocusedChallenge={() => setFocusedChallengeId(null)}
@@ -672,6 +816,7 @@ const MainContent: React.FC = () => {
             userSubmissions={userSubmissions}
             challenges={challenges}
             masterRegistrations={masterRegistrations}
+            isChallengesUnavailable={challengesUnavailable}
             preselectedChallengeId={preselectedChallengeId}
             onClearPreselectedChallenge={() => setPreselectedChallengeId(null)}
             onSubmissionSuccess={handleProofSubmitted}
@@ -683,6 +828,7 @@ const MainContent: React.FC = () => {
         {currentTab === 'win' && (
           <WinPage
             prizes={prizes}
+            isDataUnavailable={prizesUnavailable}
             onNavigateToProof={() => setCurrentTab('proof')}
             onNavigateToTopAdmin={isTopAdmin ? () => setCurrentTab('top-admin') : undefined}
           />
@@ -694,6 +840,7 @@ const MainContent: React.FC = () => {
             challenges={challenges}
             challengeLeaderboards={challengeLeaderboards}
             masterChallengeLeaderboards={masterChallengeLeaderboards}
+            isDataUnavailable={rankingsUnavailable || challengesUnavailable}
             onNavigateToProof={() => setCurrentTab('proof')}
           />
         )}
@@ -701,6 +848,7 @@ const MainContent: React.FC = () => {
         <div className={currentTab === 'connect' ? 'block' : 'hidden'}>
           <ConnectPage
             posts={communityPosts}
+            isDataUnavailable={postsUnavailable}
             onPostCreated={() => {
               invalidateFirestoreCache('communityPosts');
               fetchPublicData({ force: true, freshRankings: true });

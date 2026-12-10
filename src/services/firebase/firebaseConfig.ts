@@ -1,6 +1,13 @@
 import './safeStorage';
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getFirestore, Firestore } from 'firebase/firestore';
+import {
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  memoryLocalCache,
+  Firestore,
+} from 'firebase/firestore';
 import {
   getAuth,
   signInWithEmailAndPassword,
@@ -53,16 +60,33 @@ try {
 }
 export const auth = authInstance as Auth;
 
-// Safe initialization of Firestore with explicit database ID
+// Safe initialization of Firestore with persistent local cache and explicit database ID
 let dbInstance: Firestore | null = null;
-try {
-  if (app) {
-    dbInstance = firebaseConfig.firestoreDatabaseId
-      ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
-      : getFirestore(app);
+if (app) {
+  const databaseId = firebaseConfig.firestoreDatabaseId || undefined;
+  try {
+    dbInstance = databaseId
+      ? initializeFirestore(
+          app,
+          { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) },
+          databaseId
+        )
+      : initializeFirestore(app, {
+          localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+        });
+  } catch (persistErr) {
+    try {
+      dbInstance = databaseId
+        ? initializeFirestore(app, { localCache: memoryLocalCache() }, databaseId)
+        : initializeFirestore(app, { localCache: memoryLocalCache() });
+    } catch {
+      try {
+        dbInstance = databaseId ? getFirestore(app, databaseId) : getFirestore(app);
+      } catch (fallbackErr) {
+        console.warn('[Firebase] Firestore initialization warning:', persistErr, fallbackErr);
+      }
+    }
   }
-} catch (err) {
-  console.warn('[Firebase] Firestore initialization warning:', err);
 }
 export const db = dbInstance as Firestore;
 

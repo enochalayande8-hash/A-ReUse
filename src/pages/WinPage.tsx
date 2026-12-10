@@ -14,12 +14,14 @@ import {
 
 interface WinPageProps {
   prizes?: Prize[];
+  isDataUnavailable?: boolean;
   onNavigateToProof: () => void;
   onNavigateToTopAdmin?: () => void;
 }
 
 export const WinPage: React.FC<WinPageProps> = ({
   prizes = [],
+  isDataUnavailable = false,
   onNavigateToProof,
   onNavigateToTopAdmin,
 }) => {
@@ -59,8 +61,12 @@ export const WinPage: React.FC<WinPageProps> = ({
       {safePrizes.length === 0 ? (
         <EmptyState
           icon={Trophy}
-          title="No Official Prizes Announced Yet"
-          description="There are currently no active movement prize campaigns declared in the database. Rewards, recognition packages, and movement incentives are published by authorized administrators."
+          title={isDataUnavailable ? 'Rewards Temporarily Unavailable' : 'No Official Prizes Announced Yet'}
+          description={
+            isDataUnavailable
+              ? 'Movement prizes could not be loaded right now because database capacity was temporarily reached. Your earned progress and points remain safe.'
+              : 'There are currently no active movement prize campaigns declared in the database. Rewards, recognition packages, and movement incentives are published by authorized administrators.'
+          }
           actionLabel="Submit Verified Proof"
           onAction={onNavigateToProof}
           secondaryLabel={isTopAdmin ? 'Declare Prize in Top Admin Panel' : undefined}

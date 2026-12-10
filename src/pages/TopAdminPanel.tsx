@@ -91,7 +91,6 @@ import {
   fetchAdminSubmissionsFromFirestore,
   reviewSubmissionInFirestore,
   compressImageToDataUrl,
-  fetchSystemStatsFromFirestore,
   createNotificationInFirestore,
   fetchMasterChallengeGroupsFromFirestore,
   syncChallengePeerReviewModeInFirestore,
@@ -283,10 +282,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         api.getAdminPaymentSettings().catch(() => ({ settings: null })),
       ]);
 
-      let resolvedStats = statsRes.stats;
-      if (!resolvedStats) {
-        resolvedStats = await fetchSystemStatsFromFirestore().catch(() => null);
-      }
+      const resolvedStats = statsRes.stats;
 
       // Resolve admins list from API and Firestore
       let resolvedAdmins = adminsRes.admins || [];

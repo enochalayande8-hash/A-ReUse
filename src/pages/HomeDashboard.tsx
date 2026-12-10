@@ -39,6 +39,7 @@ interface HomeDashboardProps {
   userSubmissions?: ProofSubmission[];
   participantCounts?: Record<string, number>;
   masterRegistrations?: MasterChallengeRegistration[];
+  isChallengesUnavailable?: boolean;
   onNavigate: (tab: string) => void;
   onViewChallengeDetails?: (challengeId: string) => void;
   onSelectChallengeForProof?: (challengeId: string) => void;
@@ -52,6 +53,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   userSubmissions = [],
   participantCounts = {},
   masterRegistrations = [],
+  isChallengesUnavailable = false,
   onNavigate,
   onViewChallengeDetails,
   onSelectChallengeForProof,
@@ -381,10 +383,14 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         ) : (
           <div className="py-6 text-center space-y-2">
             <p className="text-sm font-bold text-[#40281d]">
-              No active challenge announced right now
+              {isChallengesUnavailable
+                ? 'Active challenges temporarily unavailable'
+                : 'No active challenge announced right now'}
             </p>
             <p className="text-xs text-[#78675e] max-w-sm mx-auto">
-              New community challenges are announced regularly by administrators. You can still submit photographic proof for any reusable bag trip!
+              {isChallengesUnavailable
+                ? 'Database capacity limit was temporarily reached. Your saved challenge registrations, membership, and verified points are safe.'
+                : 'New community challenges are announced regularly by administrators. You can still submit photographic proof for any reusable bag trip!'}
             </p>
             <div className="pt-2">
               <button
