@@ -62,6 +62,7 @@ import {
 interface ChallengePageProps {
   challenges?: Challenge[];
   userSubmissions?: ProofSubmission[];
+  masterRegistrations?: MasterChallengeRegistration[];
   isActive?: boolean;
   focusedChallengeId?: string | null;
   onClearFocusedChallenge?: () => void;
@@ -69,13 +70,18 @@ interface ChallengePageProps {
   onSelectChallengeForProof?: (challengeId: string) => void;
   onNavigateToTopAdmin?: () => void;
   onChallengeDataUpdated?: () => void;
+  onMasterRegistrationAdded?: (reg: MasterChallengeRegistration) => void;
   focusPeerReview?: boolean;
   onClearFocusPeerReview?: () => void;
 }
 
+const FALLBACK_CHECK_COOLDOWN_MS = 5 * 60 * 1000;
+const lastFallbackCheckByUid = new Map<string, number>();
+
 export const ChallengePage: React.FC<ChallengePageProps> = ({
   challenges = [],
   userSubmissions = [],
+  masterRegistrations: propMasterRegistrations,
   isActive = true,
   focusedChallengeId = null,
   onClearFocusedChallenge,
@@ -83,11 +89,18 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
   onSelectChallengeForProof,
   onNavigateToTopAdmin,
   onChallengeDataUpdated,
+  onMasterRegistrationAdded,
   focusPeerReview = false,
   onClearFocusPeerReview,
 }) => {
   const { user, isAuthenticated, isAdmin, isTopAdmin, refreshUser } = useAuth();
   const safeChallenges = Array.isArray(challenges) ? challenges : [];
+  const challengesRef = useRef<Challenge[]>(safeChallenges);
+  challengesRef.current = safeChallenges;
+  const refreshUserRef = useRef(refreshUser);
+  refreshUserRef.current = refreshUser;
+  const onChallengeDataUpdatedRef = useRef(onChallengeDataUpdated);
+  onChallengeDataUpdatedRef.current = onChallengeDataUpdated;
   // Feature 5: Expired challenges (>7 days) automatically disappear from active challenges view
   const activeChallenges = safeChallenges.filter((c) => isChallengeActive(c));
   const upcomingMasterChallenges = safeChallenges.filter(
@@ -117,12 +130,20 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
   const [achievementModalChallenge, setAchievementModalChallenge] = useState<Challenge | null>(null);
 
   // Master Challenge group registration state
-  const [masterRegs, setMasterRegs] = useState<MasterChallengeRegistration[]>([]);
+  const [masterRegs, setMasterRegs] = useState<MasterChallengeRegistration[]>(
+    Array.isArray(propMasterRegistrations) ? propMasterRegistrations : []
+  );
   const [groupCodeInput, setGroupCodeInput] = useState('');
   const [isJoiningGroup, setIsJoiningGroup] = useState(false);
   const [groupJoinError, setGroupJoinError] = useState<string | null>(null);
   const [groupJoinSuccess, setGroupJoinSuccess] = useState<string | null>(null);
   const groupCodeInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (Array.isArray(propMasterRegistrations)) {
+      setMasterRegs(propMasterRegistrations);
+    }
+  }, [propMasterRegistrations]);
 
   const selectedChallenge =
     activeChallenges.find((c) => c.id === selectedChallengeId) || activeChallenges[0] || null;
@@ -150,6 +171,10 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
       setMasterRegs([]);
       return;
     }
+    if (Array.isArray(propMasterRegistrations)) {
+      setMasterRegs(propMasterRegistrations);
+      return;
+    }
     const [apiRes, fsRegs] = await Promise.all([
       api.getMyMasterChallengeRegistrations().catch(() => null),
       fetchMyMasterChallengeRegistrationsFromFirestore(user.id).catch(() => [] as MasterChallengeRegistration[]),
@@ -158,7 +183,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
     (apiRes?.registrations || []).forEach((r) => r?.challengeId && merged.set(r.challengeId, r));
     (fsRegs || []).forEach((r) => r?.challengeId && merged.set(r.challengeId, r));
     setMasterRegs(Array.from(merged.values()));
-  }, [isAuthenticated, user?.id]);
+  }, [isAuthenticated, user?.id, propMasterRegistrations]);
 
   const loadPeerReviewQueue = useCallback(async () => {
     if (!isAuthenticated || !user?.id) {
@@ -176,7 +201,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
       ]);
 
       const challengeById = new Map<string, Challenge>();
-      safeChallenges.forEach((c) => c?.id && challengeById.set(c.id, c));
+      challengesRef.current.forEach((c) => c?.id && challengeById.set(c.id, c));
       const isItemEligibleForPeerQueue = (item: PeerReviewQueueItem) => {
         const sub = item?.submission;
         if (!sub?.id) return false;
@@ -257,20 +282,24 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
         );
       }
 
-      // Trigger background 6-hour wait start / release / fallback evaluation if user has challenge obligations
+      // Trigger background 6-hour wait start / release / fallback evaluation with cooldown
       if (Object.keys(mergedObligations).length > 0 || mySubs.some((s) => s.peerReviewEnabled)) {
-        api
-          .checkPeerReviewFallback()
-          .then((fbRes) => {
-            if (
-              (fbRes?.releasedSubmissionIds?.length || 0) > 0 ||
-              (fbRes?.fallbackFinalizedIds?.length || 0) > 0
-            ) {
-              void refreshUser();
-              onChallengeDataUpdated?.();
-            }
-          })
-          .catch(() => {});
+        const lastCheck = lastFallbackCheckByUid.get(user.id) || 0;
+        if (Date.now() - lastCheck >= FALLBACK_CHECK_COOLDOWN_MS) {
+          lastFallbackCheckByUid.set(user.id, Date.now());
+          api
+            .checkPeerReviewFallback()
+            .then((fbRes) => {
+              if (
+                (fbRes?.releasedSubmissionIds?.length || 0) > 0 ||
+                (fbRes?.fallbackFinalizedIds?.length || 0) > 0
+              ) {
+                void refreshUserRef.current();
+                onChallengeDataUpdatedRef.current?.();
+              }
+            })
+            .catch(() => {});
+        }
       }
 
       setQueueItems(sortedMerged);
@@ -281,16 +310,15 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
     } finally {
       setIsLoadingQueue(false);
     }
-  }, [isAuthenticated, user?.id, user?.email, safeChallenges, refreshUser, onChallengeDataUpdated]);
+  }, [isAuthenticated, user?.id, user?.email]);
 
   useEffect(() => {
-    if (isActive) {
-      loadPeerReviewQueue();
-      loadMasterRegistrations();
-    } else if (isAuthenticated && user?.id) {
+    if (!isActive) return;
+    loadPeerReviewQueue();
+    if (!Array.isArray(propMasterRegistrations)) {
       loadMasterRegistrations();
     }
-  }, [isActive, isAuthenticated, user?.id, loadPeerReviewQueue, loadMasterRegistrations]);
+  }, [isActive, isAuthenticated, user?.id, loadPeerReviewQueue, loadMasterRegistrations, propMasterRegistrations]);
 
   useEffect(() => {
     if (focusedChallengeId && activeChallenges.some((c) => c.id === focusedChallengeId)) {
@@ -363,6 +391,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
           ...prev.filter((r) => r.challengeId !== res.registration.challengeId),
           res.registration,
         ]);
+        onMasterRegistrationAdded?.(res.registration);
         setGroupCodeInput('');
         setGroupJoinSuccess(
           `Registered to "${res.registration.groupName}". Your group membership is locked for this Master Challenge.`

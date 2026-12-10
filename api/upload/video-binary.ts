@@ -64,7 +64,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
     }
     console.warn('[BinaryVideoUpload] Error:', sanitizeServerErrorReason(err));
     sendJson(res, 500, {
-      error: err instanceof Error && err.message ? err.message : 'Failed to upload binary video.',
+      error: 'Failed to upload binary video.',
     });
   }
 }

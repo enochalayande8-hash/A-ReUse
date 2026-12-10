@@ -691,8 +691,8 @@ export const api = {
   getLeaderboard: () =>
     request<{ leaderboard: LeaderboardEntry[] }>('/api/rank'),
 
-  getRankings: () =>
-    request<RankingsResponse>('/api/rankings'),
+  getRankings: (fresh = false) =>
+    request<RankingsResponse>(fresh ? '/api/rankings?fresh=1' : '/api/rankings'),
 
   getCommunityPosts: () =>
     request<{ posts: CommunityPost[] }>('/api/community/posts'),

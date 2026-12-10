@@ -162,6 +162,8 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
     [onUnreadCountChange]
   );
 
+  const lastFocusPushCheckRef = useRef<number>(0);
+
   // Refresh push diagnostics reactively on open, window focus, and browser permission changes
   useEffect(() => {
     refreshDiagnostics();
@@ -170,12 +172,20 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
     const handleVisibilityOrFocus = () => {
       refreshDiagnostics();
       if (document.visibilityState === 'visible') {
-        refreshFullPushStatus(false).catch(() => {});
+        const now = Date.now();
+        if (now - lastFocusPushCheckRef.current >= 120_000) {
+          lastFocusPushCheckRef.current = now;
+          refreshFullPushStatus(false).catch(() => {});
+        }
       }
     };
 
     if (isOpen) {
-      refreshFullPushStatus(false).catch(() => {});
+      const now = Date.now();
+      if (now - lastFocusPushCheckRef.current >= 15_000) {
+        lastFocusPushCheckRef.current = now;
+        refreshFullPushStatus(false).catch(() => {});
+      }
     }
 
     if (typeof window !== 'undefined') {

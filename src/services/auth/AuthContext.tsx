@@ -1,7 +1,10 @@
 import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 import { MembershipCategory, User } from '../../types';
 import { AuthContextValue, ProfileUpdatePayload } from './authTypes';
-import { CURRENT_TERMS_VERSION } from '../../utils/communityPolicy';
+import {
+  CURRENT_TERMS_VERSION,
+  evaluateReturningMemberEligibility,
+} from '../../utils/communityPolicy';
 import { api, getStoredToken, setStoredToken } from '../api';
 import {
   auth,
@@ -38,6 +41,7 @@ import {
   clearFirestoreServiceStatus,
   FirestoreServiceErrorState,
   formatFirestoreErrorMessage,
+  getCurrentFirestoreServiceStatus,
   isTransientOrQuotaFirestoreError,
   reportFirestoreError,
   subscribeFirestoreServiceStatus,
@@ -82,7 +86,42 @@ function readVerifiedOnboardingSnapshot(uid?: string | null): VerifiedOnboarding
 }
 
 const getTermsSkipSessionKey = (uid: string) => `agm_terms_skip_${CURRENT_TERMS_VERSION}_${uid}`;
+const getTermsAuditSessionKey = (uid: string) => `agm_terms_deferral_audit_${uid}`;
 const inMemoryTermsSkipSet = new Set<string>();
+const freshSignupUidSet = new Set<string>();
+const reconciledSessionUidSet = new Set<string>();
+
+function recordOnboardingDeferralAudit(uid: string, reason: string): void {
+  const entry = {
+    uid,
+    reason,
+    termsVersion: CURRENT_TERMS_VERSION,
+    persistedToFirestore: false,
+    recordedAt: new Date().toISOString(),
+  };
+  console.info('[OnboardingAudit]', JSON.stringify(entry));
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.setItem(getTermsAuditSessionKey(uid), JSON.stringify(entry));
+    }
+  } catch {
+    // ignore storage restriction
+  }
+}
+
+function isBrandNewFirebaseUser(fbUser: any, existingUser: User | null): boolean {
+  if (!fbUser) return false;
+  if (freshSignupUidSet.has(fbUser.uid)) return true;
+  if (existingUser) return false;
+  const creationRaw = fbUser?.metadata?.creationTime;
+  const lastSignInRaw = fbUser?.metadata?.lastSignInTime;
+  if (!creationRaw || !lastSignInRaw) return false;
+  const createdMs = Date.parse(creationRaw);
+  const lastSignInMs = Date.parse(lastSignInRaw);
+  if (Number.isNaN(createdMs) || Number.isNaN(lastSignInMs)) return false;
+  // Brand-new account created in this sign-in session (creation and first sign-in within 2 minutes)
+  return Math.abs(lastSignInMs - createdMs) <= 120_000 && Date.now() - createdMs <= 15 * 60_000;
+}
 
 function hasSkippedAgreementInSession(uid?: string | null): boolean {
   if (!uid) return false;
@@ -150,22 +189,35 @@ const pendingSignupByEmail = new Map<
 >();
 const inFlightSessionByUid = new Map<
   string,
-  Promise<{ user: User; token: string; serviceError: FirestoreServiceErrorState | null; profileReadFailed: boolean }>
+  Promise<{
+    user: User;
+    token: string;
+    serviceError: FirestoreServiceErrorState | null;
+    profileReadFailed: boolean;
+    isReturningMember: boolean;
+  }>
 >();
 
 async function resolveUserSession(
   fbUser: any,
   customFullName?: string,
   extraFields?: SessionExtraFields,
-  inMemoryFallbackUser?: User | null
-): Promise<{ user: User; token: string; serviceError: FirestoreServiceErrorState | null; profileReadFailed: boolean }> {
+  inMemoryFallbackUser?: User | null,
+  bypassCache = false
+): Promise<{
+  user: User;
+  token: string;
+  serviceError: FirestoreServiceErrorState | null;
+  profileReadFailed: boolean;
+  isReturningMember: boolean;
+}> {
   const cleanEmailKey = (fbUser?.email || '').toLowerCase().trim();
   const pendingSignup = cleanEmailKey ? pendingSignupByEmail.get(cleanEmailKey) : undefined;
   const effectiveFullName = customFullName || pendingSignup?.fullName;
   const effectiveExtraFields = extraFields || pendingSignup?.extraFields;
 
   // Deduplicate concurrent session resolutions for the same UID when no new onboarding fields are supplied
-  if (!effectiveExtraFields && !effectiveFullName && !inMemoryFallbackUser && fbUser?.uid) {
+  if (!bypassCache && !effectiveExtraFields && !effectiveFullName && !inMemoryFallbackUser && fbUser?.uid) {
     const existingFlight = inFlightSessionByUid.get(fbUser.uid);
     if (existingFlight) {
       return existingFlight;
@@ -177,6 +229,7 @@ async function resolveUserSession(
     token: string;
     serviceError: FirestoreServiceErrorState | null;
     profileReadFailed: boolean;
+    isReturningMember: boolean;
   }> => {
     const idToken = await fbUser.getIdToken();
     const cleanEmail = (fbUser.email || '').toLowerCase().trim();
@@ -185,15 +238,23 @@ async function resolveUserSession(
     // 1. Read authoritative user profile & metrics from Firestore FIRST (merging UID + email docs safely)
     let existingUser: User | null = null;
     let profileReadFailed = false;
-    let sessionServiceError: FirestoreServiceErrorState | null = null;
+    let sessionServiceError: FirestoreServiceErrorState | null = getCurrentFirestoreServiceStatus();
 
     try {
       existingUser = await resolveUserByIdentityFromFirestore(
         fbUser.uid,
         cleanEmail,
-        CURRENT_TERMS_VERSION
+        CURRENT_TERMS_VERSION,
+        bypassCache
       );
-      clearFirestoreServiceStatus();
+      if (
+        sessionServiceError?.context?.includes('resolveUserSession') ||
+        sessionServiceError?.context === 'onAuthStateChanged' ||
+        sessionServiceError?.context === 'refreshUser'
+      ) {
+        clearFirestoreServiceStatus();
+        sessionServiceError = null;
+      }
     } catch (fsErr) {
       profileReadFailed = true;
       sessionServiceError = reportFirestoreError(fsErr, 'resolveUserSession.readProfile');
@@ -219,7 +280,7 @@ async function resolveUserSession(
     if (isTopAdmin) {
       resolvedRole = 'TOP_ADMIN';
       resolvedAdminStatus = 'ACTIVE';
-      if (!profileReadFailed) {
+      if (!profileReadFailed && existingUser?.role !== 'TOP_ADMIN') {
         ensureAdminRecordInFirestore(
           fbUser.uid,
           cleanEmail,
@@ -322,23 +383,49 @@ async function resolveUserSession(
       verifiedCo2eAvoidedGramsMax: existingUser?.verifiedCo2eAvoidedGramsMax || 0,
     };
 
+    const freshSignupDetected =
+      Boolean(pendingSignup || effectiveExtraFields) || isBrandNewFirebaseUser(fbUser, existingUser);
+    if (freshSignupDetected && fbUser?.uid) {
+      freshSignupUidSet.add(fbUser.uid);
+    }
+    const isReturningMember = evaluateReturningMemberEligibility({
+      uid: fbUser?.uid,
+      freshSignupDetected,
+      isFreshSignupUid: Boolean(fbUser?.uid && freshSignupUidSet.has(fbUser.uid)),
+      profileReadFailed,
+      existingUser,
+      hasCachedVerifiedOnboarding: Boolean(cachedOnboarding?.termsAccepted),
+      firebaseCreationTime: fbUser?.metadata?.creationTime ?? null,
+    });
+
     if (!profileReadFailed) {
-      // 2. Reconcile verified stats & wiped profile fields when user doc is missing or has zero/placeholder data
+      // 2. Reconcile verified stats & wiped profile fields only once per session when record looks missing/incomplete
       const shouldReconcile =
-        !existingUser ||
-        (Number(resolvedUser.verifiedPoints) || 0) === 0 ||
-        (Number(resolvedUser.verifiedActionsCount) || 0) === 0 ||
-        (Number(resolvedUser.verifiedBagsAvoided) || 0) === 0 ||
-        isGenericDisplayName(resolvedUser.fullName, cleanEmail) ||
-        !resolvedUser.membershipCategory ||
-        !resolvedUser.profileImageUrl;
+        !freshSignupDetected &&
+        !reconciledSessionUidSet.has(fbUser.uid) &&
+        (!existingUser ||
+          ((Number(resolvedUser.verifiedPoints) || 0) === 0 &&
+            (Number(resolvedUser.verifiedActionsCount) || 0) === 0) ||
+          isGenericDisplayName(resolvedUser.fullName, cleanEmail) ||
+          !resolvedUser.membershipCategory);
 
       if (shouldReconcile) {
+        reconciledSessionUidSet.add(fbUser.uid);
         resolvedUser = await reconcileUserStatsFromFirestore(resolvedUser, isPrivilegedAdmin);
       }
 
-      // Initialize doc in Firestore if brand new, or safely fill missing profile fields without overwriting stats
-      await saveUserToFirestore(resolvedUser).catch(() => {});
+      const needsSaveUser =
+        !existingUser ||
+        !existingUser.email ||
+        !existingUser.role ||
+        isGenericDisplayName(existingUser.fullName, cleanEmail) ||
+        Boolean(effectiveExtraFields && (!existingUser.membershipCategory || existingUser.termsAccepted !== true)) ||
+        resolvedUser.fullName !== existingUser.fullName ||
+        (resolvedUser.verifiedPoints || 0) > (existingUser.verifiedPoints || 0);
+
+      if (needsSaveUser) {
+        await saveUserToFirestore(resolvedUser, existingUser).catch(() => {});
+      }
     }
 
     // Persist verified onboarding snapshot locally as a defensive guard against transient quota errors
@@ -412,6 +499,7 @@ async function resolveUserSession(
             token: res.token,
             serviceError: sessionServiceError,
             profileReadFailed: profileReadFailed && !cachedOnboarding?.termsAccepted && !sameUidFallback?.termsAccepted,
+            isReturningMember,
           };
         }
       } catch (apiErr) {
@@ -424,10 +512,11 @@ async function resolveUserSession(
       token: idToken,
       serviceError: sessionServiceError,
       profileReadFailed: profileReadFailed && !cachedOnboarding?.termsAccepted && !sameUidFallback?.termsAccepted,
+      isReturningMember,
     };
   };
 
-  if (fbUser?.uid && !effectiveExtraFields && !effectiveFullName && !inMemoryFallbackUser) {
+  if (!bypassCache && fbUser?.uid && !effectiveExtraFields && !effectiveFullName && !inMemoryFallbackUser) {
     const promise = runResolution().finally(() => {
       inFlightSessionByUid.delete(fbUser.uid);
     });
@@ -445,6 +534,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [serviceError, setServiceError] = useState<FirestoreServiceErrorState | null>(null);
   const [profileReadDegraded, setProfileReadDegraded] = useState<boolean>(false);
   const [agreementSkipped, setAgreementSkipped] = useState<boolean>(false);
+  const [isReturningMember, setIsReturningMember] = useState<boolean>(false);
   const latestUserRef = useRef<User | null>(null);
   latestUserRef.current = user;
 
@@ -495,6 +585,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setUser(session.user);
             setServiceError(session.serviceError);
             setProfileReadDegraded(session.profileReadFailed);
+            setIsReturningMember(session.isReturningMember);
             setAgreementSkipped(hasSkippedAgreementInSession(session.user.id || session.user.firebaseUid));
           } catch (resErr) {
             console.warn('[Auth] Redirect resolution note:', resErr);
@@ -523,6 +614,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setUser(session.user);
             setServiceError(session.serviceError);
             setProfileReadDegraded(session.profileReadFailed);
+            setIsReturningMember(session.isReturningMember);
             setAgreementSkipped(hasSkippedAgreementInSession(session.user.id || session.user.firebaseUid));
           }
         } catch (err) {
@@ -539,12 +631,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (currentToken) {
           try {
             const res = await api.getMe();
-            if (isMounted) setUser(res.user);
+            if (isMounted) {
+              setUser(res.user);
+              setIsReturningMember(true);
+            }
           } catch {
             if (isMounted) {
               setStoredToken(null);
               setToken(null);
               setUser(null);
+              setIsReturningMember(false);
             }
           }
         } else {
@@ -719,6 +815,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setUser(session.user);
           setServiceError(session.serviceError);
           setProfileReadDegraded(session.profileReadFailed);
+          setIsReturningMember(session.isReturningMember);
           setAgreementSkipped(hasSkippedAgreementInSession(session.user.id || session.user.firebaseUid));
           return;
         } catch (err: any) {
@@ -734,6 +831,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setStoredToken(localRes.token);
           setToken(localRes.token);
           setUser(localRes.user);
+          setIsReturningMember(true);
           saveUserToFirestore(localRes.user).catch(() => {});
           return;
         }
@@ -808,10 +906,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             await updateFirebaseProfile(fbUser, { displayName: cleanName }).catch(() => {});
           }
 
+          if (fbUser?.uid) {
+            freshSignupUidSet.add(fbUser.uid);
+          }
+
           const session = await resolveUserSession(fbUser, cleanName, extraFields);
 
           clearAgreementSkippedInSession(fbUser?.uid);
           setAgreementSkipped(false);
+          setIsReturningMember(false);
           setProfileReadDegraded(session.profileReadFailed);
           setServiceError(session.serviceError);
           setStoredToken(session.token);
@@ -908,6 +1011,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setUser(session.user);
         setServiceError(session.serviceError);
         setProfileReadDegraded(session.profileReadFailed);
+        setIsReturningMember(session.isReturningMember);
         setAgreementSkipped(hasSkippedAgreementInSession(session.user.id || session.user.firebaseUid));
       }
     } catch (err: any) {
@@ -999,7 +1103,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       await api.logout().catch(() => {});
     } finally {
       clearAgreementSkippedInSession(logoutUid);
+      if (logoutUid) {
+        freshSignupUidSet.delete(logoutUid);
+        reconciledSessionUidSet.delete(logoutUid);
+      }
       setAgreementSkipped(false);
+      setIsReturningMember(false);
       setProfileReadDegraded(false);
       setStoredToken(null);
       setToken(null);
@@ -1085,13 +1194,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const refreshUser = async () => {
+  const refreshUser = async (bypassCache = false) => {
     if (auth?.currentUser) {
+      if (bypassCache) {
+        reconciledSessionUidSet.delete(auth.currentUser.uid);
+        invalidateFirestoreCache('userDoc_' + auth.currentUser.uid);
+      }
       try {
-        const session = await resolveUserSession(auth.currentUser, undefined, undefined, latestUserRef.current);
+        const session = await resolveUserSession(
+          auth.currentUser,
+          undefined,
+          undefined,
+          latestUserRef.current,
+          bypassCache
+        );
         setUser(session.user);
         setServiceError(session.serviceError);
         setProfileReadDegraded(session.profileReadFailed);
+        setIsReturningMember(session.isReturningMember);
         setAgreementSkipped(hasSkippedAgreementInSession(session.user.id || session.user.firebaseUid));
         return;
       } catch (err) {
@@ -1117,7 +1237,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const skipAgreementPrompt = () => {
     const targetUid = auth?.currentUser?.uid || user?.id || (user as any)?.firebaseUid;
+    if (!targetUid || !isReturningMember || freshSignupUidSet.has(targetUid)) {
+      console.warn('[OnboardingAudit] Fresh signup accounts cannot defer Terms & Conditions acceptance.');
+      return;
+    }
     markAgreementSkippedInSession(targetUid);
+    recordOnboardingDeferralAudit(targetUid, 'ALREADY_COMPLETED_BY_RETURNING_USER');
     setAgreementSkipped(true);
   };
 
@@ -1234,6 +1359,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         serviceError,
         profileReadDegraded,
         agreementSkipped,
+        isReturningMember,
         login,
         signup,
         loginWithGoogle,

@@ -128,7 +128,7 @@ export async function handleUploadVideo(req: ApiRequest, res: ApiResponse): Prom
     }
     console.warn('[UploadVideo] Error:', sanitizeServerErrorReason(err));
     sendJson(res, 500, {
-      error: err instanceof Error && err.message ? err.message : 'Failed to upload video.',
+      error: 'Failed to upload video.',
     });
   }
 }
@@ -194,7 +194,7 @@ export async function handleProofUploadImage(req: ApiRequest, res: ApiResponse):
     }
     console.warn('[ProofUploadImage] Error:', sanitizeServerErrorReason(err));
     sendJson(res, 500, {
-      error: err instanceof Error && err.message ? err.message : 'Failed to upload image to Cloudinary.',
+      error: 'Failed to upload image to Cloudinary.',
     });
   }
 }
@@ -254,10 +254,7 @@ export async function handleUploadOrgLogo(req: ApiRequest, res: ApiResponse): Pr
     }
     console.warn('[UploadOrgLogo] Error:', sanitizeServerErrorReason(err));
     sendJson(res, 500, {
-      error:
-        err instanceof Error && err.message
-          ? err.message
-          : 'Failed to upload organization logo to Cloudinary.',
+      error: 'Failed to upload organization logo to Cloudinary.',
     });
   }
 }

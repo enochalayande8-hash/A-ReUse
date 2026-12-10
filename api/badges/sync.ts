@@ -69,13 +69,22 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       nowIso
     );
 
-    const updatePayload: Record<string, any> = {
-      earnedBadges: mergedBadges,
-      streakCount,
-      ...(lastVerifiedActionDate ? { lastVerifiedActionDate } : {}),
-    };
+    const currentStreak = Number(userData.streakCount || 0);
+    const currentBadgesCount = Array.isArray(userData.earnedBadges) ? userData.earnedBadges.length : 0;
+    const needsUserUpdate =
+      newlyUnlocked.length > 0 ||
+      mergedBadges.length !== currentBadgesCount ||
+      streakCount !== currentStreak ||
+      Boolean(lastVerifiedActionDate && lastVerifiedActionDate !== userData.lastVerifiedActionDate);
 
-    await userRef.update(updatePayload);
+    if (needsUserUpdate) {
+      const updatePayload: Record<string, any> = {
+        earnedBadges: mergedBadges,
+        streakCount,
+        ...(lastVerifiedActionDate ? { lastVerifiedActionDate } : {}),
+      };
+      await userRef.update(updatePayload);
+    }
 
     for (const badge of newlyUnlocked) {
       const notifId = `notif_${caller.uid}_badge_${badge.badgeId}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);

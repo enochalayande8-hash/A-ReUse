@@ -49,9 +49,11 @@ interface ProofPageProps {
   isActive?: boolean;
   userSubmissions?: ProofSubmission[];
   challenges?: Challenge[];
+  masterRegistrations?: MasterChallengeRegistration[];
   preselectedChallengeId?: string | null;
   onClearPreselectedChallenge?: () => void;
   onSubmissionSuccess: () => void;
+  onMasterRegistrationAdded?: (reg: MasterChallengeRegistration) => void;
   onNavigateToAuth: () => void;
 }
 
@@ -59,9 +61,11 @@ export const ProofPage: React.FC<ProofPageProps> = ({
   isActive = true,
   userSubmissions = [],
   challenges = [],
+  masterRegistrations: propMasterRegistrations,
   preselectedChallengeId,
   onClearPreselectedChallenge,
   onSubmissionSuccess,
+  onMasterRegistrationAdded,
   onNavigateToAuth,
 }) => {
   const { user, isAuthenticated, refreshUser } = useAuth();
@@ -111,11 +115,19 @@ export const ProofPage: React.FC<ProofPageProps> = ({
   const [isSavingEdit, setIsSavingEdit] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
   const [achievementSub, setAchievementSub] = useState<ProofSubmission | null>(null);
-  const [masterRegs, setMasterRegs] = useState<MasterChallengeRegistration[]>([]);
+  const [masterRegs, setMasterRegs] = useState<MasterChallengeRegistration[]>(
+    Array.isArray(propMasterRegistrations) ? propMasterRegistrations : []
+  );
   const [inlineGroupCode, setInlineGroupCode] = useState('');
   const [joiningMasterGroup, setJoiningMasterGroup] = useState(false);
   const [masterJoinError, setMasterJoinError] = useState<string | null>(null);
   const ecoFact = getDailyEnvironmentalFact(1);
+
+  useEffect(() => {
+    if (Array.isArray(propMasterRegistrations)) {
+      setMasterRegs(propMasterRegistrations);
+    }
+  }, [propMasterRegistrations]);
 
   useEffect(() => {
     return () => {
@@ -152,6 +164,9 @@ export const ProofPage: React.FC<ProofPageProps> = ({
       setMasterRegs([]);
       return;
     }
+    if (!isActive || Array.isArray(propMasterRegistrations)) {
+      return;
+    }
     let cancelled = false;
     Promise.all([
       api.getMyMasterChallengeRegistrations().catch(() => null),
@@ -166,7 +181,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isActive, isAuthenticated, user?.id]);
+  }, [isActive, isAuthenticated, user?.id, propMasterRegistrations]);
 
   const selectedChallenge =
     submissionCategory === 'CHALLENGE'
@@ -209,6 +224,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
           }
           return next;
         });
+        onMasterRegistrationAdded?.(res.registration);
         setInlineGroupCode('');
         setError(null);
       }

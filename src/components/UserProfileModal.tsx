@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { User } from '../types';
 import { useAuth } from '../services/auth/AuthContext';
 import { getUserFromFirestore } from '../services/firebase/firestoreService';
@@ -48,6 +48,8 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   onClose,
 }) => {
   const { user: viewer } = useAuth();
+  const initialUserRef = useRef<Partial<User> | null | undefined>(initialUser);
+  initialUserRef.current = initialUser;
   const [profileUser, setProfileUser] = useState<Partial<User> | null>(initialUser || null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [activeTab, setActiveTab] = useState<'stats' | 'badges' | 'info'>('stats');
@@ -86,8 +88,8 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
         if (isMounted) {
           if (fetched) {
             setProfileUser(fetched);
-          } else if (initialUser) {
-            setProfileUser(initialUser);
+          } else if (initialUserRef.current) {
+            setProfileUser(initialUserRef.current);
           } else {
             // Default placeholder
             setProfileUser({
@@ -113,7 +115,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [isOpen, userId, initialUser]);
+  }, [isOpen, userId]);
 
   // Handle escape key
   useEffect(() => {

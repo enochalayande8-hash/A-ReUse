@@ -53,13 +53,9 @@ export const MembershipAndTermsModal: React.FC<MembershipAndTermsModalProps> = (
   const [error, setError] = useState('');
 
   useEffect(() => {
-    if (user.membershipCategory && selectedCategory !== user.membershipCategory) {
-      setSelectedCategory(user.membershipCategory);
-    }
-    if (!needsTerms && user.termsAccepted && !agreedToTerms) {
-      setAgreedToTerms(true);
-    }
-  }, [user.membershipCategory, user.termsAccepted, needsTerms, selectedCategory, agreedToTerms]);
+    setSelectedCategory(user.membershipCategory || '');
+    setAgreedToTerms(!needsTerms && !!user.termsAccepted);
+  }, [user.id, user.membershipCategory, user.termsAccepted, needsTerms]);
 
   if (!needsMembership && !needsTerms) {
     return null;
@@ -236,7 +232,7 @@ export const MembershipAndTermsModal: React.FC<MembershipAndTermsModalProps> = (
                   onClick={onSkipReturningUser}
                   className="w-full sm:w-auto px-4 py-3 rounded-xl border border-[#40281d]/25 bg-white text-[#40281d] text-xs font-bold hover:bg-[#40281d]/5 transition-all cursor-pointer disabled:opacity-50"
                 >
-                  Already Registered? Skip
+                  Already Completed
                 </button>
               ) : (
                 <div />
@@ -251,7 +247,7 @@ export const MembershipAndTermsModal: React.FC<MembershipAndTermsModalProps> = (
             </div>
             {onSkipReturningUser && (
               <p className="text-[11px] text-[#78675e] leading-snug">
-                Temporary continuity option for already-registered returning members experiencing a re-prompt. Skipping closes this notice for your current session without altering your profile or points.
+                Temporary option for already-registered returning members experiencing a re-prompt. Selecting Already Completed closes this notice for your current session without modifying your profile, saved terms, or verified points.
               </p>
             )}
           </div>

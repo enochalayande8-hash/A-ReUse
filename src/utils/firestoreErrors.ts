@@ -105,13 +105,13 @@ export function formatFirestoreErrorMessage(err: unknown): string {
   const category = classifyFirestoreError(err);
   switch (category) {
     case 'QUOTA_EXCEEDED':
-      return 'The cloud database service has reached its temporary usage limit. Your existing account and progress remain safely preserved. Please retry in a few moments.';
+      return 'Database capacity limit was temporarily reached. Your saved registration, membership, and verified points are safe and were not reset.';
     case 'PERMISSION_DENIED':
       return 'Database access was denied by security permissions. Please sign out and sign back in, or contact an administrator if this persists.';
     case 'UNAVAILABLE':
       return 'Unable to reach Cloud Firestore right now. Please check your internet connection and tap Retry Connection.';
     case 'AUTH':
-      return 'Your session needs to be refreshed before saving. Please sign in again.';
+      return 'Your session needs to be refreshed before accessing your account. Please sign in again.';
     default:
       return (err as any)?.message || 'A temporary database error occurred. Please try again.';
   }
@@ -140,6 +140,10 @@ type ServiceStatusListener = (state: FirestoreServiceErrorState | null) => void;
 const statusListeners = new Set<ServiceStatusListener>();
 let currentServiceStatus: FirestoreServiceErrorState | null = null;
 
+export function getCurrentFirestoreServiceStatus(): FirestoreServiceErrorState | null {
+  return currentServiceStatus;
+}
+
 export function reportFirestoreError(err: unknown, context?: string): FirestoreServiceErrorState {
   const category = classifyFirestoreError(err);
   const state: FirestoreServiceErrorState = {
@@ -150,7 +154,12 @@ export function reportFirestoreError(err: unknown, context?: string): FirestoreS
     occurredAt: new Date().toISOString(),
   };
 
-  if (category === 'QUOTA_EXCEEDED' || category === 'UNAVAILABLE') {
+  if (
+    category === 'QUOTA_EXCEEDED' ||
+    category === 'UNAVAILABLE' ||
+    category === 'PERMISSION_DENIED' ||
+    category === 'AUTH'
+  ) {
     currentServiceStatus = state;
     statusListeners.forEach((cb) => cb(state));
   }

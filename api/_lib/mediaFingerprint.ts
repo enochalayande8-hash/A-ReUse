@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import type { Firestore } from 'firebase-admin/firestore';
 import { PNG } from 'pngjs';
 import jpeg from 'jpeg-js';
@@ -40,11 +42,87 @@ export interface IntegrityCheckResult {
 const MAX_FETCH_BYTES = 12 * 1024 * 1024;
 const PERCEPTUAL_HAMMING_THRESHOLD = 6; // >= ~90.6% similarity across 64 bits
 
-function isSafeHttpsUrl(raw?: string | null): boolean {
+function isBlockedIpAddress(rawIp: string): boolean {
+  const cleaned = rawIp.trim().replace(/^\[|\]$/g, '').split('%')[0].toLowerCase();
+  if (!cleaned) return true;
+
+  if (cleaned.startsWith('::ffff:')) {
+    const mappedV4 = cleaned.slice(7);
+    if (net.isIPv4(mappedV4)) {
+      return isBlockedIpAddress(mappedV4);
+    }
+    return true;
+  }
+
+  const family = net.isIP(cleaned);
+  if (family === 4) {
+    const octets = cleaned.split('.').map((part) => Number(part));
+    if (octets.length !== 4 || octets.some((o) => Number.isNaN(o) || o < 0 || o > 255)) {
+      return true;
+    }
+    const [a, b] = octets;
+    if (a === 0 || a === 10 || a === 127) return true; // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8
+    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16
+    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+    if (a >= 224) return true; // multicast/reserved
+    return false;
+  }
+
+  if (family === 6) {
+    if (cleaned === '::' || cleaned === '::1') return true; // unspecified / loopback
+    if (cleaned.startsWith('fc') || cleaned.startsWith('fd')) return true; // fc00::/7 ULA
+    if (/^fe[89ab][0-9a-f]/i.test(cleaned)) return true; // fe80::/10 link-local
+    if (cleaned.startsWith('ff')) return true; // multicast
+    return false;
+  }
+
+  return true;
+}
+
+export function isSafeHttpsUrl(raw?: string | null): boolean {
   if (!raw || typeof raw !== 'string') return false;
   try {
     const parsed = new URL(raw.trim());
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    if (parsed.port && parsed.port !== '443') return false;
+
+    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (!host) return false;
+    if (
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host.endsWith('.localdomain') ||
+      host === 'metadata.google.internal'
+    ) {
+      return false;
+    }
+
+    if (net.isIP(host) !== 0 && isBlockedIpAddress(host)) {
+      return false;
+    }
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveAndValidateSafeHttpsUrl(rawUrl: string): Promise<boolean> {
+  if (!isSafeHttpsUrl(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (net.isIP(host) !== 0) {
+      return !isBlockedIpAddress(host);
+    }
+    const records = await dns.lookup(host, { all: true });
+    if (!records || records.length === 0) return false;
+    return records.every((rec) => !isBlockedIpAddress(rec.address));
   } catch {
     return false;
   }
@@ -69,20 +147,33 @@ export function buildCloudinaryVideoFrameUrls(url: string): string[] {
 }
 
 async function fetchUrlBuffer(url: string, maxBytes = MAX_FETCH_BYTES, rangeHeader?: string): Promise<Buffer | null> {
-  if (!isSafeHttpsUrl(url)) return null;
+  let currentUrl = url;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 9000);
   try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      headers: rangeHeader ? { Range: rangeHeader } : undefined,
-    });
-    if (!res.ok && res.status !== 206) return null;
-    const arrayBuf = await res.arrayBuffer();
-    if (arrayBuf.byteLength > maxBytes) {
-      return Buffer.from(arrayBuf.slice(0, maxBytes));
+    for (let hop = 0; hop < 3; hop += 1) {
+      if (!(await resolveAndValidateSafeHttpsUrl(currentUrl))) {
+        return null;
+      }
+      const res = await fetch(currentUrl, {
+        signal: controller.signal,
+        redirect: 'manual',
+        headers: rangeHeader ? { Range: rangeHeader } : undefined,
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location');
+        if (!location) return null;
+        currentUrl = new URL(location, currentUrl).toString();
+        continue;
+      }
+      if (!res.ok && res.status !== 206) return null;
+      const arrayBuf = await res.arrayBuffer();
+      if (arrayBuf.byteLength > maxBytes) {
+        return Buffer.from(arrayBuf.slice(0, maxBytes));
+      }
+      return Buffer.from(arrayBuf);
     }
-    return Buffer.from(arrayBuf);
+    return null;
   } catch {
     return null;
   } finally {

@@ -50,6 +50,7 @@ import {
 } from 'lucide-react';
 
 interface ProfilePageProps {
+  isActive?: boolean;
   onNavigateToProof: () => void;
   onNavigateToTopAdmin?: () => void;
   onNavigateToAuth: () => void;
@@ -57,6 +58,7 @@ interface ProfilePageProps {
 }
 
 export const ProfilePage: React.FC<ProfilePageProps> = ({
+  isActive = true,
   onNavigateToProof,
   onNavigateToTopAdmin,
   onNavigateToAuth,
@@ -135,8 +137,13 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     }
   }, [user, isEditing]);
 
+  const lastBadgeSyncSigRef = useRef<string>('');
+
   useEffect(() => {
-    if (!isAuthenticated || !user?.id) return;
+    if (!isActive || !isAuthenticated || !user?.id) return;
+    const syncSig = `${user.id}|${user.verifiedActionsCount || 0}|${user.verifiedBagsAvoided || 0}|${user.verifiedPoints || 0}`;
+    if (lastBadgeSyncSigRef.current === syncSig) return;
+    lastBadgeSyncSigRef.current = syncSig;
     let cancelled = false;
     api
       .syncBadges()
@@ -151,11 +158,13 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
           void refreshUser();
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        lastBadgeSyncSigRef.current = '';
+      });
     return () => {
       cancelled = true;
     };
-  }, [isAuthenticated, user?.id, user?.verifiedActionsCount, user?.verifiedBagsAvoided]);
+  }, [isActive, isAuthenticated, user?.id, user?.verifiedActionsCount, user?.verifiedBagsAvoided, user?.verifiedPoints, refreshUser]);
 
   if (!isAuthenticated || !user) {
     return (

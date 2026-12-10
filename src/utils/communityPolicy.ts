@@ -1,6 +1,59 @@
-import { MembershipCategory } from '../types';
+import { MembershipCategory, User } from '../types';
 
 export const CURRENT_TERMS_VERSION = '2026-10-01-v1';
+export const POLICY_ROLLOUT_EPOCH_MS = Date.parse('2026-10-01T00:00:00.000Z');
+
+export function evaluateReturningMemberEligibility(params: {
+  uid?: string | null;
+  freshSignupDetected: boolean;
+  isFreshSignupUid?: boolean;
+  profileReadFailed: boolean;
+  existingUser: Partial<User> | null;
+  hasCachedVerifiedOnboarding: boolean;
+  firebaseCreationTime?: string | null;
+}): boolean {
+  const {
+    uid,
+    freshSignupDetected,
+    isFreshSignupUid,
+    profileReadFailed,
+    existingUser,
+    hasCachedVerifiedOnboarding,
+    firebaseCreationTime,
+  } = params;
+
+  if (!uid || freshSignupDetected || isFreshSignupUid) {
+    return false;
+  }
+
+  if (profileReadFailed || hasCachedVerifiedOnboarding) {
+    return true;
+  }
+
+  if (existingUser) {
+    if (
+      existingUser.termsAccepted === true ||
+      Boolean(existingUser.termsVersion) ||
+      Boolean(existingUser.membershipCategory) ||
+      (Number(existingUser.verifiedPoints) || 0) > 0 ||
+      (Number(existingUser.verifiedActionsCount) || 0) > 0
+    ) {
+      return true;
+    }
+
+    const existingCreatedMs = existingUser.createdAt ? Date.parse(existingUser.createdAt) : Number.NaN;
+    if (!Number.isNaN(existingCreatedMs) && existingCreatedMs < POLICY_ROLLOUT_EPOCH_MS) {
+      return true;
+    }
+  }
+
+  const fbCreatedMs = firebaseCreationTime ? Date.parse(firebaseCreationTime) : Number.NaN;
+  if (!Number.isNaN(fbCreatedMs) && fbCreatedMs < POLICY_ROLLOUT_EPOCH_MS) {
+    return true;
+  }
+
+  return false;
+}
 
 export const MEMBERSHIP_CATEGORIES: MembershipCategory[] = [
   'High School Student',

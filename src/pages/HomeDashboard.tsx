@@ -1,8 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { useAuth } from '../services/auth/AuthContext';
 import { Challenge, MasterChallengeRegistration, ProofSubmission } from '../types';
-import { api } from '../services/api';
-import { fetchMyMasterChallengeRegistrationsFromFirestore } from '../services/firebase/firestoreService';
 import { FormattedDescription } from '../components/FormattedDescription';
 import { StartChallengeNoticeModal } from '../components/StartChallengeNoticeModal';
 import {
@@ -40,6 +38,7 @@ interface HomeDashboardProps {
   challenges?: Challenge[];
   userSubmissions?: ProofSubmission[];
   participantCounts?: Record<string, number>;
+  masterRegistrations?: MasterChallengeRegistration[];
   onNavigate: (tab: string) => void;
   onViewChallengeDetails?: (challengeId: string) => void;
   onSelectChallengeForProof?: (challengeId: string) => void;
@@ -52,6 +51,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   challenges = [],
   userSubmissions = [],
   participantCounts = {},
+  masterRegistrations = [],
   onNavigate,
   onViewChallengeDetails,
   onSelectChallengeForProof,
@@ -63,30 +63,9 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   const [eligibilityErrorByChallenge, setEligibilityErrorByChallenge] = useState<Record<string, string>>({});
   const [pendingNoticeChallenge, setPendingNoticeChallenge] = useState<Challenge | null>(null);
   const [factOffset, setFactOffset] = useState(0);
-  const [masterRegs, setMasterRegs] = useState<MasterChallengeRegistration[]>([]);
+  const masterRegs = Array.isArray(masterRegistrations) ? masterRegistrations : [];
   const safeChallenges = Array.isArray(challenges) ? challenges : [];
   const dailyFact = getDailyEnvironmentalFact(factOffset);
-
-  useEffect(() => {
-    if (!isAuthenticated || !user?.id) {
-      setMasterRegs([]);
-      return;
-    }
-    let cancelled = false;
-    Promise.all([
-      api.getMyMasterChallengeRegistrations().catch(() => null),
-      fetchMyMasterChallengeRegistrationsFromFirestore(user.id).catch(() => [] as MasterChallengeRegistration[]),
-    ]).then(([apiRes, fsRegs]) => {
-      if (cancelled) return;
-      const merged = new Map<string, MasterChallengeRegistration>();
-      (apiRes?.registrations || []).forEach((r) => r?.challengeId && merged.set(r.challengeId, r));
-      (fsRegs || []).forEach((r) => r?.challengeId && merged.set(r.challengeId, r));
-      setMasterRegs(Array.from(merged.values()));
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [isAuthenticated, user?.id]);
 
   const activeChallenges = safeChallenges.filter((c) => isChallengeActive(c));
   const displayedActiveChallenges = activeChallenges.slice(0, 3);

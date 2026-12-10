@@ -1,6 +1,7 @@
 import process from 'node:process';
 import { v2 as cloudinary } from 'cloudinary';
 import { HttpAuthError, type ApiRequest } from './notificationAuth.js';
+import { isSafeHttpsUrl } from './mediaFingerprint.js';
 
 export type UploadResourceType = 'image' | 'video';
 export type UploadFolderType = 'proof' | 'community' | 'profile' | 'brand';
@@ -207,10 +208,5 @@ export async function uploadDataUriToCloudinary(
 }
 
 export function isSafeHttpUrl(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl.trim());
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
+  return isSafeHttpsUrl(rawUrl);
 }

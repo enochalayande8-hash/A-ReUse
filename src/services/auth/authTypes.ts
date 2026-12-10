@@ -11,6 +11,7 @@ export interface AuthState {
   serviceError: FirestoreServiceErrorState | null;
   profileReadDegraded: boolean;
   agreementSkipped: boolean;
+  isReturningMember: boolean;
 }
 
 export interface ProfileUpdatePayload {
@@ -52,7 +53,7 @@ export interface AuthContextValue extends AuthState {
   logout: () => Promise<void>;
   forgotPassword: (email: string) => Promise<string>;
   claimTopAdmin: (bootstrapKey: string) => Promise<void>;
-  refreshUser: () => Promise<void>;
+  refreshUser: (bypassCache?: boolean) => Promise<void>;
   clearServiceError: () => void;
   skipAgreementPrompt: () => void;
   updateProfile: (
