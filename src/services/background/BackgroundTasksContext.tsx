@@ -35,9 +35,15 @@ import {
   getTransientVideoFile,
   isDeviceOnline,
   markCategoryStale,
+  markLocalBioSynced,
+  recordDiagnosticEvent,
   registerQueueProcessor,
   StoredQueueItem,
 } from '../localFirst';
+import {
+  isTransientOrQuotaFirestoreError,
+  reportFirestoreError,
+} from '../../utils/firestoreErrors';
 import {
   compressImageFile,
   compressVideoIfNeeded,
@@ -1114,6 +1120,13 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
       if (!targetUid || !payload.updates) {
         return { ok: false, needsAttention: true, error: 'Missing profile update payload.' };
       }
+      const syncStartedMs = Date.now();
+      recordDiagnosticEvent({
+        type: 'PROFILE_SYNC_STARTED',
+        status: 'info',
+        origin: 'BackgroundTasksContext.profile_update',
+        details: { hasBioUpdate: typeof payload.updates.bio === 'string' },
+      });
       try {
         await updateUserProfileFieldsInFirestore(
           targetUid,
@@ -1122,6 +1135,19 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
             ? activeAuthUserRef.current
             : undefined
         );
+        if (payload.updates && 'bio' in payload.updates) {
+          await markLocalBioSynced(
+            targetUid,
+            typeof payload.updates.bio === 'string' ? payload.updates.bio : ''
+          );
+        }
+        recordDiagnosticEvent({
+          type: 'PROFILE_SYNC_COMPLETED',
+          status: 'ok',
+          origin: 'BackgroundTasksContext.profile_update',
+          durationMs: Date.now() - syncStartedMs,
+          details: { hasBioUpdate: typeof payload.updates.bio === 'string' },
+        });
         clearProfileDraft(targetUid);
         invalidateFirestoreCache('userDoc_' + targetUid);
         void markCategoryStale('registeredUsers');
@@ -1129,9 +1155,21 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
         void refreshUserRef.current(true);
         return { ok: true };
       } catch (err: any) {
+        const isQuotaOrTransient = isTransientOrQuotaFirestoreError(err);
+        if (isQuotaOrTransient) {
+          reportFirestoreError(err, 'BackgroundTasksContext.profile_update');
+        }
+        recordDiagnosticEvent({
+          type: 'PROFILE_SYNC_FAILED',
+          status: 'error',
+          origin: 'BackgroundTasksContext.profile_update',
+          errorCode: err?.code ? String(err.code) : undefined,
+          errorSummary: err?.message || 'Failed to sync saved profile changes.',
+        });
+        const retryable = isOfflineOrNetworkFailure(err) || isQuotaOrTransient;
         return {
           ok: false,
-          needsAttention: !isOfflineOrNetworkFailure(err),
+          needsAttention: !retryable,
           error: err?.message || 'Failed to sync saved profile changes.',
         };
       }

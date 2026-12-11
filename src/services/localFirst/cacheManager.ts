@@ -28,9 +28,11 @@ import {
   deleteMetaRecord,
   deleteStoreRecord,
   estimateBytes,
+  getMetaRecord,
   getStoreRecord,
   listMetaRecords,
   listStoreRecords,
+  putMetaRecord,
   putStoreRecord,
   StoredCacheRecord,
 } from './indexedDbStore';
@@ -119,6 +121,7 @@ export interface PersistedDisplayProfileHint {
   fullName: string;
   profileImageUrl?: string;
   avatarUrl?: string;
+  bio?: string;
   membershipCategory?: User['membershipCategory'];
   verifiedActionsCount: number;
   verifiedPoints: number;
@@ -131,6 +134,16 @@ export interface PersistedDisplayProfileHint {
   termsVersion?: string;
   termsAcceptedAt?: string;
   savedAt: string;
+}
+
+export interface LocalBioSyncState {
+  key: string;
+  store: 'meta';
+  uid: string;
+  bio: string;
+  bioUpdatedAt: number;
+  cleared: boolean;
+  pendingSync: boolean;
 }
 
 export interface CachedBadgeStatsPayload {
@@ -794,6 +807,7 @@ export function persistActiveDisplayProfileHint(user: Partial<User> | null | und
       ? { profileImageUrl: sanitizeMediaUrl(user.profileImageUrl) }
       : {}),
     ...(sanitizeMediaUrl(user.avatarUrl) ? { avatarUrl: sanitizeMediaUrl(user.avatarUrl) } : {}),
+    ...(typeof user.bio === 'string' ? { bio: user.bio.trim().slice(0, 500) } : {}),
     ...(user.membershipCategory ? { membershipCategory: user.membershipCategory } : {}),
     verifiedActionsCount: Number(user.verifiedActionsCount) || 0,
     verifiedPoints: Number(user.verifiedPoints) || 0,
@@ -823,6 +837,12 @@ export function readActiveDisplayProfileHint(): PersistedDisplayProfileHint | nu
 }
 
 export function buildOptimisticDisplayUser(hint: PersistedDisplayProfileHint): User {
+  const bioState = readLocalBioStateSync(hint.uid);
+  const resolvedBio = bioState
+    ? bioState.bio
+    : typeof hint.bio === 'string'
+    ? hint.bio
+    : undefined;
   return {
     id: hint.uid,
     firebaseUid: hint.uid,
@@ -833,6 +853,7 @@ export function buildOptimisticDisplayUser(hint: PersistedDisplayProfileHint): U
     accountStatus: 'ACTIVE',
     profileImageUrl: hint.profileImageUrl,
     avatarUrl: hint.avatarUrl,
+    ...(resolvedBio !== undefined ? { bio: resolvedBio } : {}),
     membershipCategory: hint.membershipCategory,
     termsAccepted: hint.termsAccepted,
     termsVersion: hint.termsVersion,
@@ -853,11 +874,163 @@ export function clearActiveDisplayProfileHint(): void {
 }
 
 // ---------------------------------------------------------------------------
+// Field-Aware Personal Bio Persistence & Conflict Resolution
+// ---------------------------------------------------------------------------
+
+const BIO_STATE_STORAGE_PREFIX = 'areuse_bio_state_v1_';
+
+function getBioMetaKey(uid: string): string {
+  return `bio_sync_state:${uid}`;
+}
+
+export function readLocalBioStateSync(uid?: string | null): LocalBioSyncState | null {
+  if (!uid) return null;
+  const rec = readSafeJson<LocalBioSyncState>(`${BIO_STATE_STORAGE_PREFIX}${uid}`);
+  if (!rec || rec.uid !== uid) return null;
+  return rec;
+}
+
+export async function readLocalBioState(uid?: string | null): Promise<LocalBioSyncState | null> {
+  if (!uid) return null;
+  const fromMeta = await getMetaRecord<LocalBioSyncState>(getBioMetaKey(uid)).catch(() => null);
+  const fromDisk = readLocalBioStateSync(uid);
+  if (fromMeta && fromDisk) {
+    return (fromMeta.bioUpdatedAt || 0) >= (fromDisk.bioUpdatedAt || 0) ? fromMeta : fromDisk;
+  }
+  return fromMeta || fromDisk || null;
+}
+
+export async function recordLocalBioChange(
+  uid: string,
+  bio: string,
+  options?: { pendingSync?: boolean; updatedAtMs?: number }
+): Promise<LocalBioSyncState> {
+  const cleanBio = typeof bio === 'string' ? bio.trim().slice(0, 500) : '';
+  const now = options?.updatedAtMs ?? Date.now();
+  const state: LocalBioSyncState = {
+    key: getBioMetaKey(uid),
+    store: 'meta',
+    uid,
+    bio: cleanBio,
+    bioUpdatedAt: now,
+    cleared: cleanBio.length === 0,
+    pendingSync: Boolean(options?.pendingSync),
+  };
+  writeSafeJson(`${BIO_STATE_STORAGE_PREFIX}${uid}`, state);
+  await putMetaRecord(state).catch(() => {});
+  return state;
+}
+
+export async function markLocalBioSynced(uid: string, syncedBio?: string): Promise<void> {
+  if (!uid) return;
+  const existing = await readLocalBioState(uid);
+  const finalBio =
+    syncedBio !== undefined ? syncedBio.trim().slice(0, 500) : existing?.bio ?? '';
+  const next: LocalBioSyncState = {
+    key: getBioMetaKey(uid),
+    store: 'meta',
+    uid,
+    bio: finalBio,
+    bioUpdatedAt: existing?.bioUpdatedAt || Date.now(),
+    cleared: finalBio.length === 0,
+    pendingSync: false,
+  };
+  writeSafeJson(`${BIO_STATE_STORAGE_PREFIX}${uid}`, next);
+  await putMetaRecord(next).catch(() => {});
+}
+
+export function resolveAuthoritativeBio(params: {
+  remoteUser?: Partial<User> | null;
+  cachedUser?: Partial<User> | null;
+  fallbackUser?: Partial<User> | null;
+  localBioState?: LocalBioSyncState | null;
+  queuedBio?: string | undefined;
+}): string | undefined {
+  const { remoteUser, cachedUser, fallbackUser, localBioState, queuedBio } = params;
+
+  // 1. Un-synced offline/quota bio update in actionQueue always takes highest precedence
+  if (queuedBio !== undefined) {
+    return queuedBio;
+  }
+
+  // 2. Local bio pending cloud retry takes precedence over remote
+  if (localBioState?.pendingSync) {
+    return localBioState.bio;
+  }
+
+  const remoteUpdatedMs =
+    typeof remoteUser?.updatedAt === 'string' && remoteUser.updatedAt.trim()
+      ? Date.parse(remoteUser.updatedAt) || 0
+      : 0;
+  const hasRemoteBioProp = remoteUser !== null && remoteUser !== undefined && remoteUser.bio !== undefined;
+  const remoteBio = typeof remoteUser?.bio === 'string' ? remoteUser.bio : undefined;
+
+  // 3. Respect recent intentional local deletion over stale remote snapshots
+  if (
+    localBioState?.cleared === true &&
+    localBioState.bioUpdatedAt > 0 &&
+    (!remoteUpdatedMs || localBioState.bioUpdatedAt >= remoteUpdatedMs)
+  ) {
+    return '';
+  }
+
+  // 4. Non-empty remote bio wins when remote is newer or no local non-empty override applies
+  if (typeof remoteBio === 'string' && remoteBio.trim().length > 0) {
+    if (
+      localBioState &&
+      !localBioState.cleared &&
+      localBioState.bio.trim().length > 0 &&
+      remoteUpdatedMs > 0 &&
+      localBioState.bioUpdatedAt > remoteUpdatedMs
+    ) {
+      return localBioState.bio;
+    }
+    return remoteBio;
+  }
+
+  // 5. Handle remote bio === '' vs partial/missing remote field
+  if (hasRemoteBioProp && remoteBio === '') {
+    // Only allow empty remote bio to wipe a non-empty local/cached bio if remote has a newer explicit updatedAt
+    const localNonEmpty =
+      (!localBioState?.cleared && localBioState?.bio?.trim()) ||
+      cachedUser?.bio?.trim() ||
+      fallbackUser?.bio?.trim() ||
+      '';
+    if (!localNonEmpty) {
+      return '';
+    }
+    if (remoteUpdatedMs > (localBioState?.bioUpdatedAt || 0) && (!localBioState || remoteUpdatedMs > localBioState.bioUpdatedAt)) {
+      return '';
+    }
+    return localBioState && !localBioState.cleared && localBioState.bio.trim()
+      ? localBioState.bio
+      : cachedUser?.bio ?? fallbackUser?.bio ?? '';
+  }
+
+  // 6. Remote omitted bio (partial/skeleton record): preserve local state -> cached -> fallback
+  if (localBioState && !localBioState.cleared && localBioState.bio.trim().length > 0) {
+    return localBioState.bio;
+  }
+  if (cachedUser?.bio !== undefined) {
+    return cachedUser.bio;
+  }
+  if (fallbackUser?.bio !== undefined) {
+    return fallbackUser.bio;
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
 // Strict Session / Account Isolation Cleanup
 // ---------------------------------------------------------------------------
 
 function removeUserDraftKeys(uid?: string | null): void {
-  const prefixes = ['areuse_draft_proof_v1_', 'areuse_draft_connect_v1_', 'areuse_draft_profile_v1_'];
+  const prefixes = [
+    'areuse_draft_proof_v1_',
+    'areuse_draft_connect_v1_',
+    'areuse_draft_profile_v1_',
+    BIO_STATE_STORAGE_PREFIX,
+  ];
   if (uid) {
     prefixes.forEach((prefix) => removeSafeKey(`${prefix}${uid}`));
     return;

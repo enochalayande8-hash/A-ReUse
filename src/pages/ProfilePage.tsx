@@ -6,7 +6,9 @@ import {
   CachedBadgeStatsPayload,
   clearProfileDraft,
   getCachedCategory,
+  getPendingQueuedProfileUpdate,
   isDeviceOnline,
+  readLocalBioStateSync,
   readProfileDraft,
   saveProfileDraft,
   setCachedCategory,
@@ -57,6 +59,7 @@ import {
   Languages,
   Heart,
   ExternalLink,
+  Clock,
 } from 'lucide-react';
 
 interface ProfilePageProps {
@@ -347,7 +350,10 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     if (!isEditing) {
       setIsLoading(true);
       try {
-        await updateProfile(user.fullName, '', user.bio);
+        await updateProfile({
+          fullName: user.fullName,
+          profileImageUrl: '',
+        });
         setMsg('Profile picture removed.');
         onProfileUpdated?.();
         setTimeout(() => setMsg(null), 3000);
@@ -383,7 +389,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     setIsLoading(true);
     setError(null);
     try {
-      await updateProfile({
+      const saveResult = await updateProfile({
         fullName: fullName.trim(),
         profileImageUrl,
         bio: bio.trim(),
@@ -403,13 +409,13 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
       });
       clearProfileDraft(user.id);
       setMsg(
-        isDeviceOnline()
-          ? 'Profile updated successfully.'
-          : 'Saved locally — profile changes will sync when back online.'
+        saveResult?.savedLocallyOnly || !isDeviceOnline()
+          ? 'Saved locally — your profile and bio will sync automatically once connection/database capacity recovers.'
+          : 'Profile updated successfully.'
       );
       setIsEditing(false);
       onProfileUpdated?.();
-      setTimeout(() => setMsg(null), 4000);
+      setTimeout(() => setMsg(null), 5000);
     } catch (err: any) {
       setError(err.message || 'Failed to update profile.');
     } finally {
@@ -527,15 +533,24 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
               </div>
 
               {/* Short Bio */}
-              <p className="text-xs text-[#5c463b] mt-1 leading-relaxed max-w-lg">
-                {user.bio ? (
-                  <span>{user.bio}</span>
-                ) : (
-                  <span className="italic text-[#9e8f85]">
-                    No bio added yet. Click &quot;Edit Profile&quot; to write a short intro.
+              <div className="mt-1 max-w-lg space-y-1">
+                <p className="text-xs text-[#5c463b] leading-relaxed">
+                  {user.bio ? (
+                    <span>{user.bio}</span>
+                  ) : (
+                    <span className="italic text-[#9e8f85]">
+                      No bio added yet. Click &quot;Edit Profile&quot; to write a short intro.
+                    </span>
+                  )}
+                </p>
+                {(readLocalBioStateSync(user.id)?.pendingSync ||
+                  Boolean(getPendingQueuedProfileUpdate(user.id))) && (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#f4df9e]/50 text-[#8b6508] border border-[#e8ce82]">
+                    <Clock className="w-2.5 h-2.5" />
+                    <span>Pending cloud sync (saved locally)</span>
                   </span>
                 )}
-              </p>
+              </div>
 
               <div className="flex items-center gap-3 mt-1.5 text-[11px] text-[#78675e] flex-wrap">
                 <span className="flex items-center gap-1">

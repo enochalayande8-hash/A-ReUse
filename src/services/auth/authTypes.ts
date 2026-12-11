@@ -61,5 +61,5 @@ export interface AuthContextValue extends AuthState {
     fullNameOrUpdates?: string | ProfileUpdatePayload,
     profileImageUrl?: string,
     bio?: string
-  ) => Promise<void>;
+  ) => Promise<{ syncStatus: 'synced' | 'queued'; savedLocallyOnly: boolean } | void>;
 }

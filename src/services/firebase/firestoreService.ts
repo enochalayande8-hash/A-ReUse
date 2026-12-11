@@ -1003,6 +1003,7 @@ export async function resolveUserByIdentityFromFirestore(
     !uidDoc.membershipCategory ||
     uidDoc.termsAccepted !== true ||
     (preferredTermsVersion ? uidDoc.termsVersion !== preferredTermsVersion : !uidDoc.termsVersion) ||
+    (!uidDoc.updatedAt && uidDoc.bio === undefined) ||
     isGenericDisplayName(uidDoc.fullName, cleanEmail);
 
   let emailDoc: User | null = null;
@@ -1459,13 +1460,24 @@ export async function getCachedPublicUserFromFirestore(
   bypassCache = false
 ): Promise<User | null> {
   if (!userId) return null;
+  const previousCached = await getCachedCategory<User>('publicUserProfiles', {
+    subKey: userId,
+    allowExpired: true,
+  }).catch(() => null);
+
   const res = await readOrFetchCategory<User | null>({
     category: 'publicUserProfiles',
     subKey: userId,
     force: bypassCache,
     emptyIsValid: true,
     isValidResult: (u) => u !== null,
-    fetcher: () => getUserFromFirestore(userId, bypassCache),
+    fetcher: async () => {
+      const remote = await getUserFromFirestore(userId, bypassCache);
+      if (remote && remote.bio === undefined && previousCached?.data?.bio !== undefined) {
+        return { ...remote, bio: previousCached.data.bio };
+      }
+      return remote;
+    },
   });
   return res.data;
 }

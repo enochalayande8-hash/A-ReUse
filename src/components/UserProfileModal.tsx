@@ -2,7 +2,12 @@ import React, { useEffect, useRef, useState } from 'react';
 import { User } from '../types';
 import { useAuth } from '../services/auth/AuthContext';
 import { getCachedPublicUserFromFirestore } from '../services/firebase/firestoreService';
-import { isDeviceOnline } from '../services/localFirst';
+import {
+  getPendingQueuedProfileUpdate,
+  isDeviceOnline,
+  readLocalBioStateSync,
+  resolveAuthoritativeBio,
+} from '../services/localFirst';
 import { api } from '../services/api';
 import { getUserBadges, MovementBadge } from '../utils/badgeUtils';
 import {
@@ -87,10 +92,40 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
         }
 
         if (isMounted) {
+          const isSelfModal = Boolean(viewer?.id && viewer.id === userId);
+          const baseUser: Partial<User> = {
+            ...(initialUserRef.current || {}),
+            ...(isSelfModal && viewer ? viewer : {}),
+          };
+
           if (fetched) {
-            setProfileUser(fetched);
-          } else if (initialUserRef.current) {
-            setProfileUser(initialUserRef.current);
+            const merged: Partial<User> = {
+              ...baseUser,
+              ...fetched,
+            };
+            if (isSelfModal) {
+              const queuedUpdates = getPendingQueuedProfileUpdate(userId);
+              const resolvedBio = resolveAuthoritativeBio({
+                remoteUser: fetched,
+                cachedUser: viewer,
+                fallbackUser: initialUserRef.current,
+                localBioState: readLocalBioStateSync(userId),
+                queuedBio: typeof queuedUpdates?.bio === 'string' ? queuedUpdates.bio : undefined,
+              });
+              if (resolvedBio !== undefined) {
+                merged.bio = resolvedBio;
+              }
+            } else if (
+              fetched.bio === undefined ||
+              (fetched.bio === '' && !fetched.updatedAt && initialUserRef.current?.bio)
+            ) {
+              if (initialUserRef.current?.bio !== undefined) {
+                merged.bio = initialUserRef.current.bio;
+              }
+            }
+            setProfileUser(merged);
+          } else if (Object.keys(baseUser).length > 0) {
+            setProfileUser(baseUser);
           } else {
             // Default placeholder
             setProfileUser({
@@ -131,7 +166,25 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
 
   if (!isOpen || !userId) return null;
 
-  const rawUser = (profileUser || initialUser || {}) as User;
+  const isSelfModal = Boolean(viewer?.id && viewer.id === userId);
+  const rawUser = {
+    ...(initialUser || {}),
+    ...(isSelfModal && viewer ? viewer : {}),
+    ...(profileUser || {}),
+  } as User;
+  if (isSelfModal) {
+    const queuedUpdates = getPendingQueuedProfileUpdate(userId);
+    const resolvedSelfBio = resolveAuthoritativeBio({
+      remoteUser: profileUser,
+      cachedUser: viewer,
+      fallbackUser: initialUser,
+      localBioState: readLocalBioStateSync(userId),
+      queuedBio: typeof queuedUpdates?.bio === 'string' ? queuedUpdates.bio : undefined,
+    });
+    if (resolvedSelfBio !== undefined) {
+      rawUser.bio = resolvedSelfBio;
+    }
+  }
   const user = projectPublicUserProfile(rawUser, viewer?.id);
   const { earned, locked } = getUserBadges(user);
   const isTopAdmin = user.role === 'TOP_ADMIN';

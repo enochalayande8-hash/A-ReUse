@@ -1,3 +1,6 @@
+import { recordDiagnosticEvent } from '../services/localFirst/diagnosticsEngine';
+import { tripQuotaCircuit } from '../services/localFirst/syncManager';
+
 export type FirestoreErrorCategory =
   | 'QUOTA_EXCEEDED'
   | 'PERMISSION_DENIED'
@@ -11,6 +14,7 @@ export interface FirestoreServiceErrorState {
   isQuota: boolean;
   message: string;
   context?: string;
+  code?: string;
   occurredAt: string;
 }
 
@@ -109,7 +113,7 @@ export function formatFirestoreErrorMessage(err: unknown): string {
   const category = classifyFirestoreError(err);
   switch (category) {
     case 'QUOTA_EXCEEDED':
-      return 'Database capacity limit was temporarily reached. Your saved registration, membership, and verified points are safe and were not reset.';
+      return 'Database capacity limit was temporarily reached. Your saved registration, membership, bio, and verified points are safe locally and will sync automatically when capacity resets.';
     case 'PERMISSION_DENIED':
       return 'Database access was denied by security permissions. Please sign out and sign back in, or contact an administrator if this persists.';
     case 'UNAVAILABLE':
@@ -150,13 +154,34 @@ export function getCurrentFirestoreServiceStatus(): FirestoreServiceErrorState |
 
 export function reportFirestoreError(err: unknown, context?: string): FirestoreServiceErrorState {
   const category = classifyFirestoreError(err);
+  const rawCode = (err as any)?.code ? String((err as any).code) : undefined;
   const state: FirestoreServiceErrorState = {
     category,
     isQuota: category === 'QUOTA_EXCEEDED',
     message: formatFirestoreErrorMessage(err),
     context,
+    ...(rawCode ? { code: rawCode } : {}),
     occurredAt: new Date().toISOString(),
   };
+
+  if (category === 'QUOTA_EXCEEDED') {
+    tripQuotaCircuit();
+    recordDiagnosticEvent({
+      type: 'DATABASE_QUOTA_ERROR',
+      status: 'error',
+      origin: context || 'firestore',
+      errorCode: rawCode || 'resource-exhausted',
+      errorSummary: (err as any)?.message || 'Firestore quota limit reached',
+    });
+  } else if (category === 'UNAVAILABLE') {
+    recordDiagnosticEvent({
+      type: 'REMOTE_SYNC_FAILED',
+      status: 'warn',
+      origin: context || 'firestore',
+      errorCode: rawCode || 'unavailable',
+      errorSummary: (err as any)?.message || 'Firestore temporarily unavailable',
+    });
+  }
 
   if (
     category === 'QUOTA_EXCEEDED' ||

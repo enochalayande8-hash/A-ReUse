@@ -34,7 +34,14 @@ import {
   Users,
   WifiOff,
 } from 'lucide-react';
-import { isDeviceOnline, subscribeSyncStatus } from '../services/localFirst';
+import {
+  isDeviceOnline,
+  resolveHomeGreetingState,
+  subscribeStartupStatus,
+  subscribeSyncStatus,
+  StartupStatusSnapshot,
+  getStartupStatusSnapshot,
+} from '../services/localFirst';
 
 interface HomeDashboardProps {
   challenges?: Challenge[];
@@ -63,12 +70,23 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   pendingSubmissionsCount = 0,
   hasActivePeerReviewChallenge = false,
 }) => {
-  const { user, isAuthenticated } = useAuth();
+  const { user, isAuthenticated, isLoading: authLoading } = useAuth();
   const [eligibilityErrorByChallenge, setEligibilityErrorByChallenge] = useState<Record<string, string>>({});
   const [pendingNoticeChallenge, setPendingNoticeChallenge] = useState<Challenge | null>(null);
   const [factOffset, setFactOffset] = useState(0);
   const [isOnline, setIsOnline] = useState<boolean>(() => isDeviceOnline());
+  const [startupSnap, setStartupSnap] = useState<StartupStatusSnapshot>(() =>
+    getStartupStatusSnapshot()
+  );
   React.useEffect(() => subscribeSyncStatus((snap) => setIsOnline(snap.isOnline)), []);
+  React.useEffect(() => subscribeStartupStatus(setStartupSnap), []);
+  const greeting = resolveHomeGreetingState({
+    isAuthenticated,
+    fullName: user?.fullName,
+    authLoading,
+    startupPhase: startupSnap.phase,
+    hasCachedHint: startupSnap.hasCachedContent,
+  });
   const masterRegs = Array.isArray(masterRegistrations) ? masterRegistrations : [];
   const safeChallenges = Array.isArray(challenges) ? challenges : [];
   const dailyFact = getDailyEnvironmentalFact(factOffset);
@@ -148,9 +166,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         </div>
 
         <h1 className="font-serif-heading text-2xl sm:text-3xl font-bold text-[#40281d] tracking-tight leading-tight">
-          {isAuthenticated && user?.fullName
-            ? `Welcome, ${user.fullName.split(' ')[0]} 👋`
-            : 'Welcome to Awareness Global 👋'}
+          {greeting.headline}
         </h1>
 
         <p className="mt-1.5 text-xs sm:text-sm text-[#78675e] leading-relaxed max-w-xl">

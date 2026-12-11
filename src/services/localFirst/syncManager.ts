@@ -30,6 +30,7 @@ import {
   recordStaticVersionSkip,
   setCategoryFreshness,
 } from './observability';
+import { recordDiagnosticEvent } from './diagnosticsEngine';
 
 export interface SyncStatusSnapshot {
   isOnline: boolean;
@@ -127,6 +128,12 @@ export function ensureConnectivityListeners(): void {
   });
 
   window.addEventListener('offline', () => {
+    recordDiagnosticEvent({
+      type: 'OFFLINE_MODE_ACTIVATED',
+      status: 'warn',
+      origin: 'syncManager.networkListener',
+      details: { navigatorOnline: false },
+    });
     emitSyncStatus();
   });
 }

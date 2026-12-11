@@ -71,9 +71,14 @@ export const ServiceUnavailableBanner: React.FC<ServiceUnavailableBannerProps> =
           </h3>
           <p className="text-xs text-[#40281d]/80 leading-relaxed">
             {errorState.isQuota
-              ? 'Database capacity limit was temporarily reached. Your saved registration, membership, and verified points are safe and were not reset.'
+              ? 'Database daily capacity limit was temporarily reached (resets daily at midnight Pacific Time). Your saved registration, bio, membership, and verified points are safe locally and queued edits will auto-sync.'
               : errorState.message}
           </p>
+          {(errorState.context || errorState.code) && (
+            <p className="text-[10px] font-medium text-[#78675e]">
+              Source: {[errorState.context, errorState.code].filter(Boolean).join(' • ')}
+            </p>
+          )}
           {retryFeedback && (
             <p className="text-[11px] font-semibold text-[#8b6508] pt-0.5">{retryFeedback}</p>
           )}

@@ -60,14 +60,25 @@ import {
   buildOptimisticDisplayUser,
   clearActiveDisplayProfileHint,
   clearAllUserLocalData,
+  clearSessionGreetingState,
   clearUserLocalData,
   enqueueOfflineAction,
   getCachedCategory,
+  getPendingQueuedProfileUpdate,
   isDeviceOnline,
   markCategoryStale,
+  markLocalBioSynced,
+  markStartupReady,
   persistActiveDisplayProfileHint,
   readActiveDisplayProfileHint,
+  readLocalBioState,
+  readLocalBioStateSync,
+  recordDiagnosticEvent,
+  recordLocalBioChange,
+  resolveAuthoritativeBio,
   setCachedCategory,
+  startInitializationCycle,
+  updateStartupPhase,
 } from '../localFirst';
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
@@ -259,7 +270,8 @@ async function resolveUserSession(
     const cleanEmail = (fbUser.email || '').toLowerCase().trim();
     const isTopAdmin = isDesignatedTopAdmin(cleanEmail, fbUser.uid);
 
-    // 1. Reuse fresh cached userProfile/adminCheck when available, otherwise read Firestore
+    // 1. Always inspect local bio sync state, queued profile updates, and cached profile
+    //    so partial/failed/quota-limited Firestore reads never erase saved personal bio.
     let existingUser: User | null = null;
     let usedFreshCachedProfile = false;
     let profileReadFailed = false;
@@ -268,17 +280,23 @@ async function resolveUserSession(
     const canReuseCachedSession =
       !bypassCache && !effectiveExtraFields && !effectiveFullName && !inMemoryFallbackUser;
 
-    const [cachedProfileRes, cachedAdminCheckRes] = canReuseCachedSession
-      ? await Promise.all([
-          getCachedCategory<User>('userProfile', { uid: fbUser.uid }).catch(() => null),
-          !isTopAdmin
-            ? getCachedCategory<{ isAdmin: boolean }>('adminCheck', { uid: fbUser.uid }).catch(() => null)
-            : Promise.resolve(null),
-        ])
-      : [null, null];
+    const [cachedProfileRes, cachedAdminCheckRes, localBioState, queuedProfileUpdates] =
+      await Promise.all([
+        getCachedCategory<User>('userProfile', { uid: fbUser.uid, allowExpired: true }).catch(
+          () => null
+        ),
+        canReuseCachedSession && !isTopAdmin
+          ? getCachedCategory<{ isAdmin: boolean }>('adminCheck', { uid: fbUser.uid }).catch(
+              () => null
+            )
+          : Promise.resolve(null),
+        readLocalBioState(fbUser.uid).catch(() => null),
+        getPendingQueuedProfileUpdate(fbUser.uid).catch(() => null),
+      ]);
 
     const isCachedProfileComplete = Boolean(
-      cachedProfileRes?.freshness === 'fresh' &&
+      canReuseCachedSession &&
+        cachedProfileRes?.freshness === 'fresh' &&
         cachedProfileRes.data &&
         cachedProfileRes.data.id === fbUser.uid &&
         cachedProfileRes.data.email &&
@@ -291,7 +309,33 @@ async function resolveUserSession(
     if (isCachedProfileComplete && cachedProfileRes?.data) {
       existingUser = cachedProfileRes.data;
       usedFreshCachedProfile = true;
+      recordDiagnosticEvent({
+        type: 'PROFILE_RESTORED',
+        status: 'ok',
+        origin: 'resolveUserSession.freshCache',
+        details: { hasBio: Boolean(existingUser.bio) },
+      });
+    } else if (!isDeviceOnline() && cachedProfileRes?.data && cachedProfileRes.data.id === fbUser.uid) {
+      existingUser = cachedProfileRes.data;
+      profileReadFailed = true;
+      recordDiagnosticEvent({
+        type: 'OFFLINE_MODE_ACTIVATED',
+        status: 'warn',
+        origin: 'resolveUserSession.offline',
+      });
+      recordDiagnosticEvent({
+        type: 'PROFILE_RESTORED',
+        status: 'ok',
+        origin: 'resolveUserSession.offlineCache',
+        details: { hasBio: Boolean(existingUser.bio) },
+      });
     } else {
+      const syncStartedAt = Date.now();
+      recordDiagnosticEvent({
+        type: 'PROFILE_SYNC_STARTED',
+        status: 'info',
+        origin: 'resolveUserSession',
+      });
       try {
         existingUser = await resolveUserByIdentityFromFirestore(
           fbUser.uid,
@@ -299,6 +343,13 @@ async function resolveUserSession(
           CURRENT_TERMS_VERSION,
           bypassCache
         );
+        recordDiagnosticEvent({
+          type: 'PROFILE_SYNC_COMPLETED',
+          status: 'ok',
+          durationMs: Date.now() - syncStartedAt,
+          origin: 'resolveUserSession',
+          details: { found: Boolean(existingUser), hasBio: Boolean(existingUser?.bio) },
+        });
         if (
           sessionServiceError?.context?.includes('resolveUserSession') ||
           sessionServiceError?.context === 'onAuthStateChanged' ||
@@ -307,10 +358,25 @@ async function resolveUserSession(
           clearFirestoreServiceStatus();
           sessionServiceError = null;
         }
-      } catch (fsErr) {
+      } catch (fsErr: any) {
         profileReadFailed = true;
+        recordDiagnosticEvent({
+          type: 'PROFILE_SYNC_FAILED',
+          status: 'error',
+          durationMs: Date.now() - syncStartedAt,
+          origin: 'resolveUserSession.readProfile',
+          errorCode: fsErr?.code || classifyFirestoreError(fsErr),
+          errorSummary: fsErr?.message || 'Profile sync failed',
+        });
         if (cachedProfileRes?.data && cachedProfileRes.data.id === fbUser.uid) {
           existingUser = cachedProfileRes.data;
+          sessionServiceError = reportFirestoreError(fsErr, 'resolveUserSession.readProfile');
+          recordDiagnosticEvent({
+            type: 'PROFILE_RESTORED',
+            status: 'ok',
+            origin: 'resolveUserSession.staleCacheFallback',
+            details: { hasBio: Boolean(existingUser.bio) },
+          });
         } else {
           sessionServiceError = reportFirestoreError(fsErr, 'resolveUserSession.readProfile');
           console.warn('[Firestore] Profile read failed during session resolution:', fsErr);
@@ -409,6 +475,17 @@ async function resolveUserSession(
       (profileReadFailed ? cachedOnboarding?.termsAcceptedAt : undefined) ||
       new Date().toISOString();
 
+    const resolvedBio = resolveAuthoritativeBio({
+      remoteUser: existingUser,
+      cachedUser: cachedProfileRes?.data,
+      fallbackUser: sameUidFallback,
+      localBioState,
+      queuedBio:
+        queuedProfileUpdates && queuedProfileUpdates.bio !== undefined
+          ? String(queuedProfileUpdates.bio)
+          : undefined,
+    });
+
     let resolvedUser: User = {
       id: fbUser.uid,
       firebaseUid: fbUser.uid,
@@ -421,7 +498,7 @@ async function resolveUserSession(
         ? { profileImageUrl: existingUser?.profileImageUrl || fbUser.photoURL }
         : {}),
       ...(existingUser?.avatarUrl ? { avatarUrl: existingUser.avatarUrl } : {}),
-      ...(existingUser?.bio !== undefined ? { bio: existingUser.bio } : {}),
+      ...(resolvedBio !== undefined ? { bio: resolvedBio } : {}),
       ...(existingUser?.nationality !== undefined ? { nationality: existingUser.nationality } : {}),
       ...(existingUser?.countryOfResidence !== undefined ? { countryOfResidence: existingUser.countryOfResidence } : {}),
       ...(existingUser?.stateRegion !== undefined ? { stateRegion: existingUser.stateRegion } : {}),
@@ -556,7 +633,16 @@ async function resolveUserSession(
             termsVersion: mergedTermsVersion,
             termsAcceptedAt: resolvedUser.termsAcceptedAt || res.user.termsAcceptedAt,
             profileImageUrl: resolvedUser.profileImageUrl || res.user.profileImageUrl,
-            bio: resolvedUser.bio ?? res.user.bio,
+            bio: resolveAuthoritativeBio({
+              remoteUser: resolvedUser.bio !== undefined ? resolvedUser : res.user,
+              cachedUser: res.user,
+              fallbackUser: resolvedUser,
+              localBioState,
+              queuedBio:
+                queuedProfileUpdates && queuedProfileUpdates.bio !== undefined
+                  ? String(queuedProfileUpdates.bio)
+                  : undefined,
+            }),
             verifiedActionsCount: Math.max(resolvedUser.verifiedActionsCount || 0, res.user.verifiedActionsCount || 0),
             verifiedPoints: Math.max(resolvedUser.verifiedPoints || 0, res.user.verifiedPoints || 0),
             verifiedReusableBagUses: Math.max(
@@ -692,6 +778,64 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Initialize and observe Firebase Auth state or stored local token
   useEffect(() => {
     let isMounted = true;
+    const bootStartedAt = Date.now();
+    const { cycleId } = startInitializationCycle('AuthProvider.mount');
+    const cachedHintAvailable = Boolean(initialDisplayHint);
+
+    recordDiagnosticEvent({
+      type: 'CACHE_HYDRATION_STARTED',
+      status: 'info',
+      cycleId,
+      origin: 'AuthProvider',
+      details: { hasDisplayHint: cachedHintAvailable },
+    });
+    updateStartupPhase(cachedHintAvailable ? 'restoring_session' : 'hydrating_cache', {
+      cycleId,
+      hasCachedContent: cachedHintAvailable,
+      isOfflineOrLimited: !isDeviceOnline(),
+    });
+    if (cachedHintAvailable) {
+      recordDiagnosticEvent({
+        type: 'CACHE_HYDRATED',
+        status: 'ok',
+        cycleId,
+        durationMs: Math.max(1, Date.now() - bootStartedAt),
+        origin: 'AuthProvider.displayHint',
+      });
+      recordDiagnosticEvent({
+        type: 'PROFILE_RESTORED',
+        status: 'ok',
+        cycleId,
+        origin: 'AuthProvider.displayHint',
+        details: { hasBio: Boolean(initialDisplayHint?.bio) },
+      });
+    }
+    if (!isDeviceOnline()) {
+      recordDiagnosticEvent({
+        type: 'OFFLINE_MODE_ACTIVATED',
+        status: 'warn',
+        cycleId,
+        origin: 'AuthProvider.boot',
+      });
+    }
+
+    let firstAuthSettled = false;
+    const finishInitialAuthStep = (authenticated: boolean) => {
+      if (firstAuthSettled) return;
+      firstAuthSettled = true;
+      recordDiagnosticEvent({
+        type: 'AUTH_RESTORED',
+        status: 'ok',
+        cycleId,
+        durationMs: Date.now() - bootStartedAt,
+        origin: 'AuthProvider',
+        details: { authenticated },
+      });
+      markStartupReady({
+        hasCachedContent: authenticated || cachedHintAvailable,
+        isOfflineOrLimited: !isDeviceOnline() || Boolean(getCurrentFirestoreServiceStatus()),
+      });
+    };
 
     if (!auth) {
       // Firebase Auth unavailable, restore from local session token
@@ -704,6 +848,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               setIsOptimisticSession(false);
               persistActiveDisplayProfileHint(res.user);
               setUser(res.user);
+              finishInitialAuthStep(true);
             }
           })
           .catch(() => {
@@ -714,6 +859,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               setStoredToken(null);
               setToken(null);
               setUser(null);
+              finishInitialAuthStep(false);
             }
           })
           .finally(() => {
@@ -725,6 +871,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           clearActiveDisplayProfileHint();
           setUser(null);
           setIsLoading(false);
+          finishInitialAuthStep(false);
         }
       }
       return () => {
@@ -753,6 +900,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setProfileReadDegraded(session.profileReadFailed);
             setIsReturningMember(session.isReturningMember);
             setAgreementSkipped(hasSkippedAgreementInSession(session.user.id || session.user.firebaseUid));
+            finishInitialAuthStep(true);
           } catch (resErr) {
             console.warn('[Auth] Redirect resolution note:', resErr);
           }
@@ -789,12 +937,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setProfileReadDegraded(session.profileReadFailed);
             setIsReturningMember(session.isReturningMember);
             setAgreementSkipped(hasSkippedAgreementInSession(session.user.id || session.user.firebaseUid));
+            finishInitialAuthStep(true);
           }
         } catch (err) {
           console.warn('[Auth] Auth state restoration error:', err);
           if (isMounted) {
             setServiceError(reportFirestoreError(err, 'onAuthStateChanged'));
             setProfileReadDegraded(true);
+            finishInitialAuthStep(Boolean(latestUserRef.current));
           }
         } finally {
           if (isMounted) setIsLoading(false);
@@ -817,6 +967,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               persistActiveDisplayProfileHint(res.user);
               setUser(res.user);
               setIsReturningMember(true);
+              finishInitialAuthStep(true);
             }
           } catch {
             if (isMounted) {
@@ -831,6 +982,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 setUser(null);
                 setIsReturningMember(false);
               }
+              finishInitialAuthStep(false);
             }
           }
         } else if (isMounted) {
@@ -842,6 +994,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setActiveSessionUid(null);
             setUser(null);
           }
+          finishInitialAuthStep(false);
         }
         if (isMounted) setIsLoading(false);
       }
@@ -851,7 +1004,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       isMounted = false;
       unsubscribe();
     };
-  }, [transitionAccountSession]);
+  }, [transitionAccountSession, initialDisplayHint]);
 
   // Real-time synchronization of profile fields, stats, terms, and administrative status
   useEffect(() => {
@@ -888,7 +1041,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               const nextProfileImage =
                 data.profileImageUrl !== undefined ? data.profileImageUrl : prev.profileImageUrl;
               const nextAvatar = data.avatarUrl !== undefined ? data.avatarUrl : prev.avatarUrl;
-              const nextBio = data.bio !== undefined ? data.bio : prev.bio;
+              const nextBio = resolveAuthoritativeBio({
+                remoteUser: data as Partial<User>,
+                cachedUser: prev,
+                fallbackUser: prev,
+                localBioState: readLocalBioStateSync(userId),
+              });
 
               // Never downgrade valid saved membership/terms state from partial/skeleton snapshots
               const nextMembershipCategory =
@@ -1368,6 +1526,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       await api.logout().catch(() => {});
     } finally {
+      clearSessionGreetingState(logoutUid);
       await transitionAccountSession(logoutUid, null, true);
       setIsLoading(false);
     }
@@ -1514,7 +1673,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     fullNameOrUpdates?: string | ProfileUpdatePayload,
     profileImageUrl?: string,
     bio?: string
-  ) => {
+  ): Promise<{ syncStatus: 'synced' | 'queued'; savedLocallyOnly: boolean }> => {
     const payload: ProfileUpdatePayload =
       typeof fullNameOrUpdates === 'object' && fullNameOrUpdates !== null
         ? { ...fullNameOrUpdates }
@@ -1539,6 +1698,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const targetId = auth?.currentUser?.uid || user?.id;
     let queuedProfileOffline = false;
+    const syncStartedAt = Date.now();
+
+    if (targetId && payload.bio !== undefined) {
+      await recordLocalBioChange(targetId, payload.bio, { pendingSync: true }).catch(() => {});
+    }
+
+    recordDiagnosticEvent({
+      type: 'PROFILE_SYNC_STARTED',
+      status: 'info',
+      origin: 'updateProfile',
+      details: { hasBio: payload.bio !== undefined, isOnboardingUpdate },
+    });
+
     if (targetId) {
       if (!isOnboardingUpdate && !isDeviceOnline()) {
         await enqueueOfflineAction({
@@ -1550,13 +1722,35 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           payload: { updates: payload },
         });
         queuedProfileOffline = true;
+        recordDiagnosticEvent({
+          type: 'OFFLINE_MODE_ACTIVATED',
+          status: 'warn',
+          origin: 'updateProfile.offline',
+        });
       } else {
         try {
           // Persist directly to Firestore with allowlisted profile keys (never wipes verifiedPoints)
           await updateUserProfileFieldsInFirestore(targetId, payload, user || undefined);
+          if (payload.bio !== undefined) {
+            await markLocalBioSynced(targetId, payload.bio).catch(() => {});
+          }
+          recordDiagnosticEvent({
+            type: 'PROFILE_SYNC_COMPLETED',
+            status: 'ok',
+            durationMs: Date.now() - syncStartedAt,
+            origin: 'updateProfile',
+          });
         } catch (fsErr: any) {
           const errCat = classifyFirestoreError(fsErr);
-          if (!isOnboardingUpdate && (errCat === 'UNAVAILABLE' || !isDeviceOnline())) {
+          recordDiagnosticEvent({
+            type: 'PROFILE_SYNC_FAILED',
+            status: 'error',
+            durationMs: Date.now() - syncStartedAt,
+            origin: 'updateProfile',
+            errorCode: fsErr?.code || errCat,
+            errorSummary: fsErr?.message || 'Profile update sync failed',
+          });
+          if (!isOnboardingUpdate && (errCat === 'UNAVAILABLE' || errCat === 'QUOTA_EXCEEDED' || !isDeviceOnline())) {
             await enqueueOfflineAction({
               operationId: `profile_${targetId}`,
               uid: targetId,
@@ -1566,9 +1760,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               payload: { updates: payload },
             });
             queuedProfileOffline = true;
-          } else if (!isOnboardingUpdate && errCat === 'QUOTA_EXCEEDED') {
-            reportFirestoreError(fsErr, 'updateProfile');
-            console.warn('[AuthContext] Firestore profile update skipped due to quota:', fsErr);
+            if (errCat === 'QUOTA_EXCEEDED') {
+              reportFirestoreError(fsErr, 'updateProfile');
+            }
           } else if (
             errCat === 'QUOTA_EXCEEDED' ||
             errCat === 'PERMISSION_DENIED' ||
@@ -1608,11 +1802,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         ...(payload.termsAccepted !== undefined ? { termsAccepted: payload.termsAccepted } : {}),
         ...(payload.termsVersion !== undefined ? { termsVersion: payload.termsVersion } : {}),
         ...(payload.termsAcceptedAt !== undefined ? { termsAcceptedAt: payload.termsAcceptedAt } : {}),
+        updatedAt: new Date().toISOString(),
       };
       persistVerifiedOnboardingSnapshot(mergedLocal);
       persistActiveDisplayProfileHint(mergedLocal);
       if (targetId) {
-        void setCachedCategory('userProfile', mergedLocal, { uid: targetId }).catch(() => {});
+        await setCachedCategory('userProfile', mergedLocal, { uid: targetId }).catch(() => {});
+        await setCachedCategory('publicUserProfiles', mergedLocal, { subKey: targetId }).catch(() => {});
       }
       setUser(mergedLocal);
       if (isOnboardingUpdate && mergedLocal.termsAccepted === true && mergedLocal.termsVersion === CURRENT_TERMS_VERSION) {
@@ -1627,10 +1823,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     if (targetId) {
       invalidateFirestoreCache('userDoc_' + targetId);
-      void markCategoryStale('publicUserProfiles', { subKey: targetId }).catch(() => {});
     }
     void markCategoryStale('registeredUsers').catch(() => {});
     void markCategoryStale('rankings').catch(() => {});
+
+    return {
+      syncStatus: queuedProfileOffline ? 'queued' : 'synced',
+      savedLocallyOnly: queuedProfileOffline,
+    };
   };
 
   const isTopAdmin =

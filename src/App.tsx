@@ -22,6 +22,7 @@ import { ChromeAuthReceiver } from './components/ChromeAuthReceiver';
 import { NotificationCenter } from './components/NotificationCenter';
 import { MembershipAndTermsModal } from './components/MembershipAndTermsModal';
 import { ServiceUnavailableBanner } from './components/ServiceUnavailableBanner';
+import { StartupSplash } from './components/StartupSplash';
 import { CURRENT_TERMS_VERSION } from './utils/communityPolicy';
 import { isChallengeActive } from './utils/challengeUtils';
 import {
@@ -43,10 +44,16 @@ import { ensureEducationCatalogCached } from './utils/environmentalEducation';
 import {
   flushPendingActions,
   getCachedCategory,
+  getStartupStatusSnapshot,
   isDeviceOnline,
   markCategoryStale,
+  markStartupReady,
+  readActiveDisplayProfileHint,
+  recordDiagnosticEvent,
   setCachedCategory,
   shouldFetchCategory,
+  StartupStatusSnapshot,
+  subscribeStartupStatus,
   subscribeSyncStatus,
 } from './services/localFirst';
 import {
@@ -98,6 +105,10 @@ const MainContent: React.FC = () => {
   } = useAuth();
 
   const [syncOnline, setSyncOnline] = useState<boolean>(() => isDeviceOnline());
+  const [startupStatus, setStartupStatus] = useState<StartupStatusSnapshot>(() =>
+    getStartupStatusSnapshot()
+  );
+  const [splashTimedOut, setSplashTimedOut] = useState<boolean>(false);
 
   // Navigation State
   const [currentTab, setCurrentTab] = useState<string>('home');
@@ -216,6 +227,7 @@ const MainContent: React.FC = () => {
       }
 
       const run = async () => {
+        const remoteSyncStartedAt = Date.now();
         try {
           if (!isDeviceOnline()) {
             const [cachedCh, cachedPrz, cachedRank, cachedPosts, cachedOrg] = await Promise.all([
@@ -247,6 +259,13 @@ const MainContent: React.FC = () => {
             if (cachedOrg?.data) setOrgProfile(cachedOrg.data);
             return;
           }
+
+          recordDiagnosticEvent({
+            type: 'REMOTE_SYNC_STARTED',
+            status: 'info',
+            origin: 'App.fetchPublicData',
+            details: { force, freshRankings },
+          });
 
           let fsChallengesOk = false;
           let fsPrizesOk = false;
@@ -507,8 +526,41 @@ const MainContent: React.FC = () => {
             clearFirestoreServiceStatus();
           }
 
+          if (fsChallengesOk || fsPrizesOk || fsPostsOk || fsOrgOk) {
+            recordDiagnosticEvent({
+              type: 'REMOTE_SYNC_COMPLETED',
+              status: 'ok',
+              origin: 'App.fetchPublicData',
+              durationMs: Date.now() - remoteSyncStartedAt,
+              details: {
+                fsChallengesOk,
+                fsPrizesOk,
+                fsPostsOk,
+                rankingsServiceLimited,
+              },
+            });
+          } else {
+            recordDiagnosticEvent({
+              type: 'REMOTE_SYNC_FAILED',
+              status: 'error',
+              origin: 'App.fetchPublicData',
+              durationMs: Date.now() - remoteSyncStartedAt,
+              errorSummary: rankingsServiceLimited
+                ? 'Database capacity temporarily limited during public sync.'
+                : 'Remote public data queries returned unavailable.',
+            });
+          }
+
           lastPublicFetchAtRef.current = Date.now();
-        } catch (err) {
+        } catch (err: any) {
+          recordDiagnosticEvent({
+            type: 'REMOTE_SYNC_FAILED',
+            status: 'error',
+            origin: 'App.fetchPublicData',
+            durationMs: Date.now() - remoteSyncStartedAt,
+            errorCode: err?.code ? String(err.code) : undefined,
+            errorSummary: err?.message || 'Public remote sync failed.',
+          });
           console.error('Failed to fetch public data:', err);
         } finally {
           publicFetchInFlightRef.current = null;
@@ -823,6 +875,11 @@ const MainContent: React.FC = () => {
     const unsubSync = subscribeSyncStatus((snap) => {
       setSyncOnline(snap.isOnline);
     });
+    const unsubStartup = subscribeStartupStatus(setStartupStatus);
+    const startupSafetyTimer = setTimeout(() => {
+      setSplashTimedOut(true);
+      markStartupReady({ isOfflineOrLimited: !isDeviceOnline() });
+    }, 2500);
 
     // Deep-link via URL ?tab= query parameter (e.g., opened from a push notification)
     if (typeof window !== 'undefined') {
@@ -844,7 +901,9 @@ const MainContent: React.FC = () => {
     }
 
     return () => {
+      clearTimeout(startupSafetyTimer);
       unsubSync();
+      unsubStartup();
       if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
         navigator.serviceWorker.removeEventListener('message', handleSwMessage);
       }
@@ -1084,8 +1143,21 @@ const MainContent: React.FC = () => {
     };
   }, [peerQueueItems, challenges]);
 
+  const hasUsableLocalData = Boolean(
+    initialPublicSnapshot?.challenges?.length ||
+      initialPublicSnapshot?.leaderboard?.length ||
+      initialPublicSnapshot?.communityPosts?.length ||
+      challenges.length ||
+      communityPosts.length ||
+      readActiveDisplayProfileHint() ||
+      user
+  );
+  const showColdStartupSplash =
+    startupStatus.phase !== 'ready' && !hasUsableLocalData && !splashTimedOut;
+
   return (
     <div className="min-h-screen flex flex-col bg-[#fbf7ed] text-[#40281d] selection:bg-[#e2a72e]/30 selection:text-[#40281d] w-full max-w-full overflow-x-hidden">
+      {showColdStartupSplash && <StartupSplash status={startupStatus} />}
       {/* Top Navigation */}
       <Navbar
         currentTab={currentTab}

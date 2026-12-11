@@ -327,6 +327,18 @@ export async function getUserActionQueue(uid?: string | null): Promise<StoredQue
   return items;
 }
 
+export async function getPendingQueuedProfileUpdate(
+  uid?: string | null
+): Promise<Record<string, any> | null> {
+  if (!uid) return null;
+  const items = await listQueueItems(uid).catch(() => []);
+  const pending = items
+    .filter((item) => item.kind === 'profile_update' && item.status !== 'SUBMITTED')
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+  const updates = pending?.payload?.updates;
+  return updates && typeof updates === 'object' ? (updates as Record<string, any>) : null;
+}
+
 export function subscribeActionQueue(listener: () => void): () => void {
   queueListeners.add(listener);
   return () => {

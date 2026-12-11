@@ -2,7 +2,7 @@ import { readSafeJson, removeSafeKey, writeSafeJson } from '../firebase/safeStor
 import { setStorageMetrics } from './observability';
 
 export type CacheStoreName = 'publicCache' | 'userCache' | 'meta';
-export type AllStoreName = CacheStoreName | 'actionQueue';
+export type AllStoreName = CacheStoreName | 'actionQueue' | 'diagnostics';
 export type CachePriority = 'critical' | 'normal' | 'low';
 
 export interface StoredCacheRecord<T = unknown> {
@@ -66,7 +66,7 @@ export interface StoredQueueItem {
 }
 
 const DB_NAME = 'areuse_local_first_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 export const DEFAULT_CACHE_BUDGET_BYTES = 10 * 1024 * 1024; // 10 MB cache budget
 
 const FALLBACK_PREFIX = 'areuse_lf_fb_';
@@ -120,6 +120,13 @@ async function openDatabase(): Promise<IDBDatabase | null> {
           }
           if (!db.objectStoreNames.contains('meta')) {
             db.createObjectStore('meta', { keyPath: 'key' });
+          }
+          if (!db.objectStoreNames.contains('diagnostics')) {
+            const diag = db.createObjectStore('diagnostics', { keyPath: 'id' });
+            diag.createIndex('timestampMs', 'timestampMs', { unique: false });
+            diag.createIndex('type', 'type', { unique: false });
+            diag.createIndex('cycleId', 'cycleId', { unique: false });
+            diag.createIndex('category', 'category', { unique: false });
           }
         } catch (upgradeErr) {
           console.warn('[LocalFirstDB] Upgrade note:', upgradeErr);
@@ -553,6 +560,72 @@ export async function enforceStorageBudget(customBudgetBytes?: number): Promise<
   return finalBytes;
 }
 
+export async function putDiagnosticRecord<T extends { id: string }>(record: T): Promise<void> {
+  if (!record?.id) return;
+  try {
+    const db = await openDatabase();
+    if (!db) {
+      writeFallback('diagnostics', record.id, record);
+      return;
+    }
+    const ok = await runIdbTransaction(['diagnostics'], 'readwrite', (tx) => {
+      tx.objectStore('diagnostics').put(record);
+    });
+    if (!ok) {
+      writeFallback('diagnostics', record.id, record);
+    }
+  } catch {
+    // Diagnostic storage must never fail or crash application flow
+  }
+}
+
+export async function listDiagnosticRecords<T = unknown>(): Promise<T[]> {
+  try {
+    const db = await openDatabase();
+    if (!db) {
+      return listFallbackByStore<T>('diagnostics');
+    }
+    const res = await runIdbRequest<T[]>((database) =>
+      database.transaction(['diagnostics'], 'readonly').objectStore('diagnostics').getAll()
+    );
+    if (Array.isArray(res)) return res;
+    return listFallbackByStore<T>('diagnostics');
+  } catch {
+    return listFallbackByStore<T>('diagnostics');
+  }
+}
+
+export async function deleteDiagnosticRecords(ids: string[]): Promise<void> {
+  if (!Array.isArray(ids) || ids.length === 0) return;
+  try {
+    ids.forEach((id) => deleteFallback('diagnostics', id));
+    const db = await openDatabase();
+    if (!db) return;
+    await runIdbTransaction(['diagnostics'], 'readwrite', (tx) => {
+      const store = tx.objectStore('diagnostics');
+      ids.forEach((id) => store.delete(id));
+    });
+  } catch {
+    // ignore cleanup failures
+  }
+}
+
+export async function clearDiagnosticRecords(): Promise<void> {
+  try {
+    const fb = listFallbackByStore<{ id?: string }>('diagnostics');
+    fb.forEach((rec) => {
+      if (rec?.id) deleteFallback('diagnostics', rec.id);
+    });
+    const db = await openDatabase();
+    if (!db) return;
+    await runIdbTransaction(['diagnostics'], 'readwrite', (tx) => {
+      tx.objectStore('diagnostics').clear();
+    });
+  } catch {
+    // ignore cleanup failures
+  }
+}
+
 export async function resetLocalFirstDatabaseForTests(): Promise<void> {
   for (const key of Array.from(memoryFallback.keys())) {
     if (key.startsWith(FALLBACK_PREFIX)) {
@@ -562,11 +635,14 @@ export async function resetLocalFirstDatabaseForTests(): Promise<void> {
   }
   const db = await openDatabase();
   if (!db) return;
-  await runIdbTransaction(['publicCache', 'userCache', 'actionQueue', 'meta'], 'readwrite', (tx) => {
+  await runIdbTransaction(['publicCache', 'userCache', 'actionQueue', 'meta', 'diagnostics'], 'readwrite', (tx) => {
     tx.objectStore('publicCache').clear();
     tx.objectStore('userCache').clear();
     tx.objectStore('actionQueue').clear();
     tx.objectStore('meta').clear();
+    if (tx.objectStoreNames.contains('diagnostics')) {
+      tx.objectStore('diagnostics').clear();
+    }
   });
   setStorageMetrics(0);
 }
