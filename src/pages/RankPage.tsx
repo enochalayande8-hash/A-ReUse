@@ -6,7 +6,7 @@ import { UserProfileModal } from '../components/UserProfileModal';
 import { MembershipBadgeIcon } from '../components/MembershipBadgeIcon';
 import { UserAvatar } from '../components/UserAvatar';
 import { isChallengeActive, isMasterChallenge } from '../utils/challengeUtils';
-import { TrendingUp, Sparkles, Award, KeyRound } from 'lucide-react';
+import { TrendingUp, Sparkles, Award, KeyRound, Clock } from 'lucide-react';
 
 interface RankPageProps {
   leaderboard?: LeaderboardEntry[];
@@ -14,6 +14,8 @@ interface RankPageProps {
   challengeLeaderboards?: Record<string, ChallengeLeaderboardEntry[]>;
   masterChallengeLeaderboards?: Record<string, ChallengeLeaderboardEntry[]>;
   isDataUnavailable?: boolean;
+  isRankingsStale?: boolean;
+  rankingsUpdatedAt?: string;
   onNavigateToProof: () => void;
 }
 
@@ -25,6 +27,8 @@ export const RankPage: React.FC<RankPageProps> = ({
   challengeLeaderboards = {},
   masterChallengeLeaderboards = {},
   isDataUnavailable = false,
+  isRankingsStale = false,
+  rankingsUpdatedAt,
   onNavigateToProof,
 }) => {
   const { user } = useAuth();
@@ -249,6 +253,29 @@ export const RankPage: React.FC<RankPageProps> = ({
         <p className="text-xs sm:text-sm text-[#78675e] mt-1 max-w-xl leading-relaxed">
           Standings are calculated strictly from administrator-approved reusable actions. Tap any member&apos;s name to view their profile, impact stats, and earned badges!
         </p>
+
+        {isRankingsStale &&
+          (safeLeaderboard.length > 0 ||
+            Object.keys(challengeLeaderboards).length > 0 ||
+            Object.keys(masterChallengeLeaderboards).length > 0) && (
+            <div className="mt-3 px-3.5 py-2.5 rounded-xl bg-[#f4df9e]/50 border border-[#e8ce82] text-xs text-[#5c463b] flex items-center justify-between gap-2 flex-wrap">
+              <span className="flex items-center gap-1.5 font-semibold text-[#40281d]">
+                <Clock className="w-3.5 h-3.5 text-[#8b6508] shrink-0" />
+                <span>Showing cached standings — live rankings could not refresh right now.</span>
+              </span>
+              {rankingsUpdatedAt && !Number.isNaN(Date.parse(rankingsUpdatedAt)) && (
+                <span className="text-[11px] text-[#78675e]">
+                  Last updated:{' '}
+                  {new Date(rankingsUpdatedAt).toLocaleString([], {
+                    month: 'short',
+                    day: 'numeric',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}
+                </span>
+              )}
+            </div>
+          )}
 
         {/* 3 Ranking Category Switcher */}
         <div className="grid grid-cols-3 gap-2 mt-4">

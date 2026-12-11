@@ -14,7 +14,7 @@ import {
   runTransaction,
   arrayUnion,
 } from 'firebase/firestore';
-import { db, auth } from './firebaseConfig';
+import { db, auth, clearClientFirestorePersistenceOnSignOut } from './firebaseConfig';
 import {
   User,
   ProofSubmission,
@@ -62,6 +62,7 @@ import {
 } from '../../utils/firestoreErrors';
 
 import { readSafeJson, writeSafeJson } from './safeStorage';
+import { sanitizeMasterRegistrationsForCache } from '../../utils/offlineSnapshotCache';
 
 function warnFirestore(context: string, error: unknown) {
   console.warn(`[Firestore] ${context}:`, error);
@@ -130,6 +131,12 @@ export function invalidateFirestoreCache(keyPrefix?: string): void {
       fsValueCache.delete(key);
     }
   }
+}
+
+export async function clearClientFirestoreCacheOnSignOut(): Promise<void> {
+  fsValueCache.clear();
+  fsInFlightCache.clear();
+  await clearClientFirestorePersistenceOnSignOut();
 }
 
 /**
@@ -2689,7 +2696,10 @@ export async function fetchMyMasterChallengeRegistrationsFromFirestore(
         const list = Array.from(regMap.values());
         if (storageKey && typeof window !== 'undefined') {
           try {
-            window.localStorage.setItem(storageKey, JSON.stringify(list));
+            window.localStorage.setItem(
+              storageKey,
+              JSON.stringify(sanitizeMasterRegistrationsForCache(list))
+            );
           } catch {
             // ignore storage quota errors
           }

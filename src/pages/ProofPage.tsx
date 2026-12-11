@@ -12,6 +12,7 @@ import {
   editSubmissionInFirestore,
   fetchMyMasterChallengeRegistrationsFromFirestore,
 } from '../services/firebase/firestoreService';
+import { sanitizeMasterRegistrationsForCache } from '../utils/offlineSnapshotCache';
 import { compressImageFile } from '../utils/mediaCompression';
 import { EmptyState } from '../components/EmptyState';
 import { ImageModal } from '../components/ImageModal';
@@ -219,7 +220,10 @@ export const ProofPage: React.FC<ProofPageProps> = ({
           ];
           if (user?.id && typeof window !== 'undefined') {
             try {
-              window.localStorage.setItem(`areuse_master_regs_${user.id}`, JSON.stringify(next));
+              window.localStorage.setItem(
+                `areuse_master_regs_${user.id}`,
+                JSON.stringify(sanitizeMasterRegistrationsForCache(next))
+              );
             } catch {
               // ignore storage quota errors
             }

@@ -124,6 +124,14 @@ const MainContent: React.FC = () => {
   const [challengesUnavailable, setChallengesUnavailable] = useState<boolean>(false);
   const [prizesUnavailable, setPrizesUnavailable] = useState<boolean>(false);
   const [rankingsUnavailable, setRankingsUnavailable] = useState<boolean>(false);
+  const [rankingsStaleInfo, setRankingsStaleInfo] = useState<{
+    isStale: boolean;
+    updatedAt?: string;
+    reason?: string;
+  }>(() => ({
+    isStale: Boolean(initialPublicSnapshot?.leaderboard?.length),
+    updatedAt: initialPublicSnapshot?.savedAt,
+  }));
   const [postsUnavailable, setPostsUnavailable] = useState<boolean>(false);
   const [preselectedChallengeId, setPreselectedChallengeId] = useState<string | null>(null);
   const [focusedChallengeId, setFocusedChallengeId] = useState<string | null>(null);
@@ -374,6 +382,29 @@ const MainContent: React.FC = () => {
             setRankingsUnavailable(rankingsRes === null && !fsRankOk && next.length === 0);
             return next;
           });
+          if (rankingsRes && !rankingsRes.stale) {
+            setRankingsStaleInfo({
+              isStale: false,
+              updatedAt: rankingsRes.generatedAt || new Date().toISOString(),
+            });
+          } else if (rankingsRes?.stale) {
+            setRankingsStaleInfo({
+              isStale: true,
+              updatedAt: rankingsRes.generatedAt || initialPublicSnapshot?.savedAt,
+              reason: rankingsRes.staleReason || 'QUOTA_EXCEEDED',
+            });
+          } else if (fsRankOk) {
+            setRankingsStaleInfo({
+              isStale: false,
+              updatedAt: new Date().toISOString(),
+            });
+          } else {
+            setRankingsStaleInfo((prev) => ({
+              isStale: true,
+              updatedAt: prev.updatedAt || initialPublicSnapshot?.savedAt,
+              reason: rankingsServiceLimited ? 'QUOTA_EXCEEDED' : 'UNAVAILABLE',
+            }));
+          }
           if (resolvedChallengeRankings) setChallengeLeaderboards(resolvedChallengeRankings);
           if (resolvedMasterRankings) setMasterChallengeLeaderboards(resolvedMasterRankings);
           if (resolvedParticipantCounts) setParticipantCounts(resolvedParticipantCounts);
@@ -439,17 +470,16 @@ const MainContent: React.FC = () => {
       if (hydratedSnapshotUidRef.current !== user.id) {
         hydratedSnapshotUidRef.current = user.id;
         const userSnap = readUserSnapshot(user.id);
-        if (userSnap) {
-          if (Array.isArray(userSnap.userSubmissions) && userSnap.userSubmissions.length > 0) {
-            setUserSubmissions((prev) => (prev.length > 0 ? prev : userSnap.userSubmissions!));
-          }
-          if (Array.isArray(userSnap.masterRegistrations) && userSnap.masterRegistrations.length > 0) {
-            setMasterRegistrations((prev) => (prev.length > 0 ? prev : userSnap.masterRegistrations!));
-          }
-          if (Array.isArray(userSnap.peerQueueItems) && userSnap.peerQueueItems.length > 0) {
-            setPeerQueueItems((prev) => (prev.length > 0 ? prev : userSnap.peerQueueItems!));
-          }
-        }
+        setUserSubmissions(
+          userSnap && Array.isArray(userSnap.userSubmissions) ? userSnap.userSubmissions : []
+        );
+        setMasterRegistrations(
+          userSnap && Array.isArray(userSnap.masterRegistrations) ? userSnap.masterRegistrations : []
+        );
+        setPeerQueueItems(
+          userSnap && Array.isArray(userSnap.peerQueueItems) ? userSnap.peerQueueItems : []
+        );
+        setPendingReviewsCount(0);
       }
 
       const fetchKey = `${user.id}|${isAdmin ? '1' : '0'}`;
@@ -841,6 +871,8 @@ const MainContent: React.FC = () => {
             challengeLeaderboards={challengeLeaderboards}
             masterChallengeLeaderboards={masterChallengeLeaderboards}
             isDataUnavailable={rankingsUnavailable || challengesUnavailable}
+            isRankingsStale={rankingsStaleInfo.isStale}
+            rankingsUpdatedAt={rankingsStaleInfo.updatedAt}
             onNavigateToProof={() => setCurrentTab('proof')}
           />
         )}

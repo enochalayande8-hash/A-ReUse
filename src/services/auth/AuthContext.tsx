@@ -31,7 +31,9 @@ import {
   checkIfUserIsAdminInFirestore,
   ensureAdminRecordInFirestore,
   invalidateFirestoreCache,
+  clearClientFirestoreCacheOnSignOut,
 } from '../firebase/firestoreService';
+import { removeUserSnapshot, clearAllUserSnapshots } from '../../utils/offlineSnapshotCache';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase/firebaseConfig';
 import { unregisterDevicePushOnLogout } from '../firebase/messagingService';
@@ -607,6 +609,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       if (fbUser) {
         try {
+          const prevUid = latestUserRef.current?.id || latestUserRef.current?.firebaseUid;
+          if (prevUid && prevUid !== fbUser.uid) {
+            removeUserSnapshot(prevUid);
+            invalidateFirestoreCache();
+          }
           const session = await resolveUserSession(fbUser, undefined, undefined, latestUserRef.current);
           if (isMounted) {
             setStoredToken(session.token);
@@ -1111,12 +1118,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         freshSignupUidSet.delete(logoutUid);
         reconciledSessionUidSet.delete(logoutUid);
       }
+      removeUserSnapshot(logoutUid);
+      clearAllUserSnapshots();
       setAgreementSkipped(false);
       setIsReturningMember(false);
       setProfileReadDegraded(false);
       setStoredToken(null);
       setToken(null);
       setUser(null);
+      await Promise.resolve();
+      await clearClientFirestoreCacheOnSignOut().catch(() => {
+        invalidateFirestoreCache();
+      });
       setIsLoading(false);
     }
   };

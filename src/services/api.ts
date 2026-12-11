@@ -181,6 +181,13 @@ async function request<T>(endpoint: string, options: RequestInit = {}, retried =
     );
   }
 
+  if (response.headers.get('X-Rankings-Stale') === '1' && data && typeof data === 'object' && !Array.isArray(data)) {
+    data.stale = true;
+    if (!data.staleReason) {
+      data.staleReason = 'QUOTA_EXCEEDED';
+    }
+  }
+
   return data as T;
 }
 

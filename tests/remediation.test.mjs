@@ -13,6 +13,7 @@ import {
   writePublicSnapshot,
   readUserSnapshot,
   writeUserSnapshot,
+  removeUserSnapshot,
 } from '../src/utils/offlineSnapshotCache.ts';
 import rankingsHandler from '../api/rankings.ts';
 
@@ -42,7 +43,7 @@ test('reportFirestoreError and clearFirestoreServiceStatus notify subscribers an
   unsub();
 });
 
-test('offlineSnapshotCache persists bounded public and user snapshots and strips oversized inline media', () => {
+test('offlineSnapshotCache redacts PII, bounds media, supports logout removal, and enforces TTL', () => {
   const bigDataUrl = 'data:image/png;base64,' + 'A'.repeat(30_000);
   writePublicSnapshot({
     challenges: [
@@ -70,7 +71,8 @@ test('offlineSnapshotCache persists bounded public and user snapshots and strips
         content: 'Brought my tote!',
         category: 'DISCUSSION',
         imageUrl: bigDataUrl,
-        reactions: {},
+        pinnedBy: 'admin@example.com',
+        reactions: { '👍': ['u-9', 'u-10'] },
         createdAt: '2026-12-02T00:00:00.000Z',
       },
     ],
@@ -81,6 +83,8 @@ test('offlineSnapshotCache persists bounded public and user snapshots and strips
   assert.equal(pub.challenges?.length, 1);
   assert.equal(pub.challenges?.[0].id, 'ch-1');
   assert.equal(pub.communityPosts?.[0].imageUrl, undefined);
+  assert.equal(pub.communityPosts?.[0].pinnedBy, 'Administrator');
+  assert.deepEqual(pub.communityPosts?.[0].reactions, {});
 
   writeUserSnapshot('uid-123', {
     userSubmissions: [
@@ -89,6 +93,7 @@ test('offlineSnapshotCache persists bounded public and user snapshots and strips
         userId: 'uid-123',
         userName: 'Ada',
         userEmail: 'ada@example.com',
+        reviewerEmail: 'mod@example.com',
         actionType: 'USED_REUSABLE_BAG',
         description: 'Shopping trip',
         evidenceUrl: 'blob:http://localhost/123',
@@ -106,10 +111,29 @@ test('offlineSnapshotCache persists bounded public and user snapshots and strips
         id: 'reg-1',
         challengeId: 'm-1',
         userId: 'uid-123',
+        userEmail: 'ada@example.com',
         groupRecordId: 'grp-1',
-        groupCode: 'ECO1',
         groupName: 'Eco Club',
         registeredAt: '2026-12-02T00:00:00.000Z',
+      },
+    ],
+    peerQueueItems: [
+      {
+        submission: {
+          id: 'sub-other',
+          userId: 'uid-999',
+          userName: 'Other Member',
+          userEmail: 'private@example.com',
+          reviewerEmail: 'rev@example.com',
+          actionType: 'USED_REUSABLE_BAG',
+          description: 'Reusable tote',
+          evidenceUrl: 'https://res.cloudinary.com/demo/image/upload/sample.jpg',
+          status: 'PENDING',
+          submittedAt: '2026-12-02T00:00:00.000Z',
+        },
+        myVote: null,
+        totalReviewsCompleted: 0,
+        requiredReviews: 5,
       },
     ],
   });
@@ -118,7 +142,15 @@ test('offlineSnapshotCache persists bounded public and user snapshots and strips
   assert.ok(usr);
   assert.equal(usr.userSubmissions?.length, 1);
   assert.equal(usr.userSubmissions?.[0].proofImageUrl, undefined);
+  assert.equal(usr.userSubmissions?.[0].userEmail, '');
+  assert.equal(usr.userSubmissions?.[0].reviewerEmail, undefined);
   assert.equal(usr.masterRegistrations?.[0].groupName, 'Eco Club');
+  assert.equal(usr.masterRegistrations?.[0].userEmail, undefined);
+  assert.equal(usr.peerQueueItems?.[0].submission.userEmail, '');
+  assert.equal(usr.peerQueueItems?.[0].submission.reviewerEmail, undefined);
+
+  removeUserSnapshot('uid-123');
+  assert.equal(readUserSnapshot('uid-123'), null);
 });
 
 test('api/rankings handler returns 503 UNAVAILABLE (not 500) when credentials are unavailable and 405 on POST', async () => {

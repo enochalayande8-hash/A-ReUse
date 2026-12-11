@@ -6,6 +6,8 @@ import {
   persistentLocalCache,
   persistentMultipleTabManager,
   memoryLocalCache,
+  terminate,
+  clearIndexedDbPersistence,
   Firestore,
 } from 'firebase/firestore';
 import {
@@ -60,12 +62,11 @@ try {
 }
 export const auth = authInstance as Auth;
 
-// Safe initialization of Firestore with persistent local cache and explicit database ID
-let dbInstance: Firestore | null = null;
-if (app) {
+function createFirestoreInstance(): Firestore | null {
+  if (!app) return null;
   const databaseId = firebaseConfig.firestoreDatabaseId || undefined;
   try {
-    dbInstance = databaseId
+    return databaseId
       ? initializeFirestore(
           app,
           { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) },
@@ -76,19 +77,45 @@ if (app) {
         });
   } catch (persistErr) {
     try {
-      dbInstance = databaseId
+      return databaseId
         ? initializeFirestore(app, { localCache: memoryLocalCache() }, databaseId)
         : initializeFirestore(app, { localCache: memoryLocalCache() });
     } catch {
       try {
-        dbInstance = databaseId ? getFirestore(app, databaseId) : getFirestore(app);
+        return databaseId ? getFirestore(app, databaseId) : getFirestore(app);
       } catch (fallbackErr) {
         console.warn('[Firebase] Firestore initialization warning:', persistErr, fallbackErr);
+        return null;
       }
     }
   }
 }
-export const db = dbInstance as Firestore;
+
+export let db: Firestore = createFirestoreInstance() as Firestore;
+export let firestore: Firestore = db;
+
+/**
+ * Safely clears local IndexedDB persistence on sign-out and immediately re-creates
+ * the Firestore client instance so subsequent sign-ins in the same SPA session continue working.
+ */
+export async function clearClientFirestorePersistenceOnSignOut(): Promise<void> {
+  if (!app || !db) return;
+  const previousDb = db;
+  try {
+    await terminate(previousDb);
+    await clearIndexedDbPersistence(previousDb).catch(() => {
+      // Expected if another open tab still holds a multi-tab IndexedDB lock
+    });
+  } catch {
+    // Ignore cleanup errors on restricted environments
+  } finally {
+    const freshDb = createFirestoreInstance();
+    if (freshDb) {
+      db = freshDb;
+      firestore = freshDb;
+    }
+  }
+}
 
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({
@@ -111,4 +138,3 @@ export {
   getRedirectResult,
 };
 export type { FirebaseUser };
-export { db as firestore };

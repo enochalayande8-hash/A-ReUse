@@ -16,6 +16,10 @@ const RANKINGS_FRESH_COOLDOWN_MS = 60_000;
 const RANKINGS_ADMIN_FRESH_COOLDOWN_MS = 15_000;
 const RANKINGS_SNAPSHOT_DOC_ID = 'rankingsSnapshot';
 const MAX_SNAPSHOT_BYTES = 700_000;
+const PAGE_BATCH_SIZE = 1000;
+const MAX_USER_DOCS_SCAN = 3000;
+const MAX_SUBMISSION_DOCS_SCAN = 4500;
+const MAX_REG_DOCS_SCAN = 3000;
 
 let cachedRankingsPayload: Record<string, unknown> | null = null;
 let cachedRankingsExpiresAt = 0;
@@ -45,7 +49,7 @@ function classifyAdminFirestoreError(err: unknown): 'QUOTA_EXCEEDED' | 'UNAVAILA
   }
 
   if (
-    err instanceof Error && err.message === 'UNAVAILABLE' ||
+    (err instanceof Error && err.message === 'UNAVAILABLE') ||
     rawCode === 14 ||
     rawCode === 4 ||
     codeStr === '14' ||
@@ -65,15 +69,29 @@ function classifyAdminFirestoreError(err: unknown): 'QUOTA_EXCEEDED' | 'UNAVAILA
 function sendCachedRankingsJson(
   res: ApiResponse,
   payload: Record<string, unknown>,
-  bypassCdnCache: boolean
+  bypassCdnCache: boolean,
+  staleMeta?: { stale: true; staleReason: 'QUOTA_EXCEEDED' | 'UNAVAILABLE' | 'SNAPSHOT' }
 ): void {
+  const responseBody = staleMeta
+    ? {
+        ...payload,
+        stale: true,
+        staleReason: staleMeta.staleReason,
+      }
+    : payload;
+
   res.statusCode = 200;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader(
     'Cache-Control',
-    bypassCdnCache ? 'no-store' : 'public, max-age=30, s-maxage=60, stale-while-revalidate=300'
+    bypassCdnCache || staleMeta
+      ? 'no-store'
+      : 'public, max-age=30, s-maxage=60, stale-while-revalidate=1800'
   );
-  res.end(JSON.stringify(payload));
+  if (staleMeta) {
+    res.setHeader('X-Rankings-Stale', '1');
+  }
+  res.end(JSON.stringify(responseBody));
 }
 
 async function isVerifiedAdminRequest(req: ApiRequest): Promise<boolean> {
@@ -85,6 +103,29 @@ async function isVerifiedAdminRequest(req: ApiRequest): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+async function fetchBoundedCollectionPages(
+  baseQuery: { startAfter: (doc: any) => any; limit: (n: number) => { get: () => Promise<{ empty: boolean; docs: any[] }> } },
+  maxDocs: number
+): Promise<Array<{ id: string; data: () => Record<string, any> | undefined }>> {
+  const docs: Array<{ id: string; data: () => Record<string, any> | undefined }> = [];
+  let cursor: any = null;
+
+  while (docs.length < maxDocs) {
+    const remaining = maxDocs - docs.length;
+    const batchLimit = Math.min(PAGE_BATCH_SIZE, remaining);
+    const limitedQuery: { get: () => Promise<{ empty: boolean; docs: any[] }> } = cursor
+      ? baseQuery.startAfter(cursor).limit(batchLimit)
+      : baseQuery.limit(batchLimit);
+    const snap = await limitedQuery.get();
+    if (snap.empty) break;
+    docs.push(...snap.docs);
+    if (snap.docs.length < batchLimit) break;
+    cursor = snap.docs[snap.docs.length - 1];
+  }
+
+  return docs;
 }
 
 async function readPersistentRankingsSnapshot(
@@ -112,19 +153,44 @@ async function readPersistentRankingsSnapshot(
   };
 }
 
+function compactSnapshotBoards(
+  boards: Record<string, any[]>,
+  maxEntriesPerChallenge: number
+): Record<string, any[]> {
+  const next: Record<string, any[]> = {};
+  for (const [cid, list] of Object.entries(boards || {})) {
+    next[cid] = Array.isArray(list) ? list.slice(0, maxEntriesPerChallenge) : [];
+  }
+  return next;
+}
+
 async function writePersistentRankingsSnapshot(
   db: NonNullable<ReturnType<typeof getAdminFirestore>>,
   payload: Record<string, unknown>,
   computedAtMs: number
 ): Promise<void> {
   try {
-    const record = {
+    let record: Record<string, any> = {
       ...payload,
       computedAtMs,
       updatedAt: new Date(computedAtMs).toISOString(),
     };
-    const serializedBytes = Buffer.byteLength(JSON.stringify(record), 'utf8');
-    if (serializedBytes > MAX_SNAPSHOT_BYTES) return;
+    let serializedBytes = Buffer.byteLength(JSON.stringify(record), 'utf8');
+    if (serializedBytes > MAX_SNAPSHOT_BYTES) {
+      record = {
+        ...record,
+        globalLeaderboard: Array.isArray(record.globalLeaderboard)
+          ? record.globalLeaderboard.slice(0, 200)
+          : [],
+        challengeLeaderboards: compactSnapshotBoards(record.challengeLeaderboards, 50),
+        masterChallengeLeaderboards: compactSnapshotBoards(record.masterChallengeLeaderboards, 50),
+      };
+      serializedBytes = Buffer.byteLength(JSON.stringify(record), 'utf8');
+      if (serializedBytes > MAX_SNAPSHOT_BYTES) {
+        console.warn(`[RankingsAPI] Snapshot skipped: payload size (${serializedBytes} bytes) exceeds ${MAX_SNAPSHOT_BYTES}.`);
+        return;
+      }
+    }
     await db.collection('settings').doc(RANKINGS_SNAPSHOT_DOC_ID).set(record);
   } catch (err) {
     console.warn('[RankingsAPI] Snapshot write note:', sanitizeServerErrorReason(err));
@@ -137,57 +203,60 @@ async function computeRankingsPayload(): Promise<Record<string, unknown>> {
     throw new Error('UNAVAILABLE');
   }
 
-  // Optimized 4-query projection scan (eliminates communityPosts 300-doc scan & duplicate submissions scan)
-  const [usersSnap, challengesSnap, challengeSubsSnap, masterRegsSnap] = await Promise.all([
-    db
-      .collection('users')
-      .select(
-        'fullName',
-        'verifiedPoints',
-        'verifiedActionsCount',
-        'verifiedBagsAvoided',
-        'profileImageUrl',
-        'avatarUrl',
-        'bio',
-        'membershipCategory',
-        'firebaseUid'
-      )
-      .limit(1000)
-      .get(),
+  // Optimized 4-query projection scan with bounded pagination (never silently drops >1000/1500 records)
+  const [userDocs, challengesSnap, challengeSubDocs, masterRegDocs] = await Promise.all([
+    fetchBoundedCollectionPages(
+      db
+        .collection('users')
+        .select(
+          'fullName',
+          'verifiedPoints',
+          'verifiedActionsCount',
+          'verifiedBagsAvoided',
+          'profileImageUrl',
+          'avatarUrl',
+          'bio',
+          'membershipCategory',
+          'firebaseUid'
+        ),
+      MAX_USER_DOCS_SCAN
+    ),
     db
       .collection('challenges')
       .select('isMasterChallenge', 'challengeType')
       .limit(300)
       .get(),
-    db
-      .collection('submissions')
-      .where('challengeId', '>', '')
-      .select(
-        'challengeId',
-        'userId',
-        'status',
-        'creditedPoints',
-        'pointsAwarded',
-        'bagsCountCredited',
-        'bagsAvoided',
-        'actionCredited',
-        'userName',
-        'userProfileImageUrl',
-        'masterGroupId',
-        'masterGroupName'
-      )
-      .limit(1500)
-      .get(),
-    db
-      .collection('masterChallengeRegistrations')
-      .select('challengeId', 'userId', 'groupRecordId', 'groupName')
-      .limit(1500)
-      .get(),
+    fetchBoundedCollectionPages(
+      db
+        .collection('submissions')
+        .where('challengeId', '>', '')
+        .select(
+          'challengeId',
+          'userId',
+          'status',
+          'creditedPoints',
+          'pointsAwarded',
+          'bagsCountCredited',
+          'bagsAvoided',
+          'actionCredited',
+          'userName',
+          'userProfileImageUrl',
+          'masterGroupId',
+          'masterGroupName'
+        ),
+      MAX_SUBMISSION_DOCS_SCAN
+    ),
+    fetchBoundedCollectionPages(
+      db
+        .collection('masterChallengeRegistrations')
+        .select('challengeId', 'userId', 'groupRecordId', 'groupName'),
+      MAX_REG_DOCS_SCAN
+    ),
   ]);
 
   const userByAnyId = new Map<string, { id: string; data: Record<string, any> }>();
   const userRecords: Array<{ id: string; data: Record<string, any> }> = [];
-  usersSnap.docs.forEach((d) => {
+  userDocs.forEach((d) => {
     const data = (d.data() || {}) as Record<string, any>;
     const record = { id: d.id, data };
     userRecords.push(record);
@@ -237,7 +306,7 @@ async function computeRankingsPayload(): Promise<Record<string, unknown>> {
   });
 
   const masterRegLookup = new Map<string, { groupRecordId?: string; groupName?: string }>();
-  masterRegsSnap.docs.forEach((d) => {
+  masterRegDocs.forEach((d) => {
     const reg = (d.data() || {}) as Record<string, any>;
     const cid = String(reg.challengeId || '').trim();
     const rawUid = String(reg.userId || '').trim();
@@ -253,7 +322,7 @@ async function computeRankingsPayload(): Promise<Record<string, unknown>> {
 
   const groupedScores = new Map<string, Map<string, any>>();
 
-  challengeSubsSnap.docs.forEach((d) => {
+  challengeSubDocs.forEach((d) => {
     const sub = (d.data() || {}) as Record<string, any>;
     const cid = String(sub.challengeId || '').trim();
     const rawUid = String(sub.userId || '').trim();
@@ -418,11 +487,10 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
     if (kind === 'QUOTA_EXCEEDED' || kind === 'UNAVAILABLE') {
       console.warn(`[RankingsAPI] Firestore ${kind}:`, reason);
       if (cachedRankingsPayload) {
-        res.statusCode = 200;
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-store');
-        res.setHeader('X-Rankings-Stale', '1');
-        res.end(JSON.stringify(cachedRankingsPayload));
+        sendCachedRankingsJson(res, cachedRankingsPayload, true, {
+          stale: true,
+          staleReason: kind,
+        });
         return;
       }
       sendJson(res, 503, {

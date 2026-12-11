@@ -547,6 +547,9 @@ export interface RankingsResponse {
   masterChallengeLeaderboards: Record<string, ChallengeLeaderboardEntry[]>;
   participantCounts: Record<string, number>;
   generatedAt?: string;
+  stale?: boolean;
+  staleReason?: 'QUOTA_EXCEEDED' | 'UNAVAILABLE' | 'SNAPSHOT';
+  snapshotSavedAt?: string;
 }
 
 export interface SystemStats {
