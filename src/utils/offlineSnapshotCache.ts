@@ -177,9 +177,8 @@ export function writePublicSnapshot(partial: Partial<PublicOfflineSnapshot>): vo
         typeof post.pinnedBy === 'string' && post.pinnedBy.includes('@')
           ? 'Administrator'
           : post.pinnedBy;
-      const { reactions: _omitReactions, ...rest } = post;
       return {
-        ...rest,
+        ...post,
         reactions: {},
         ...(safePinnedBy !== undefined ? { pinnedBy: safePinnedBy } : {}),
         imageUrl: sanitizeMediaUrl(post.imageUrl),
@@ -221,7 +220,7 @@ export function writeUserSnapshot(uid: string, partial: Partial<UserOfflineSnaps
 
   if (partial.userSubmissions !== undefined) {
     next.userSubmissions = partial.userSubmissions
-      .slice(0, 60)
+      .slice(0, 120)
       .map((sub) => sanitizeCachedSubmission(sub, true));
   }
   if (partial.masterRegistrations !== undefined) {

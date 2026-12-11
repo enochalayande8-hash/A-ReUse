@@ -25,9 +25,11 @@ import {
   CacheStoreName,
   clearAllUserCacheStore,
   clearUserCacheByUid,
+  deleteMetaRecord,
   deleteStoreRecord,
   estimateBytes,
   getStoreRecord,
+  listMetaRecords,
   listStoreRecords,
   putStoreRecord,
   StoredCacheRecord,
@@ -49,15 +51,21 @@ export type PublicCacheCategory =
   | 'educationCatalog'
   | 'rankings'
   | 'connectPostsPage1'
-  | 'publicUserProfiles';
+  | 'postComments'
+  | 'publicUserProfiles'
+  | 'registeredUsers'
+  | 'systemStats';
 
 export type UserCacheCategory =
   | 'profileDisplay'
+  | 'userProfile'
+  | 'adminCheck'
   | 'userSubmissions'
   | 'masterRegistrations'
   | 'peerQueueItems'
   | 'notifications'
-  | 'badgeStats';
+  | 'badgeStats'
+  | 'adminSubmissions';
 
 export type CacheCategory = PublicCacheCategory | UserCacheCategory;
 
@@ -74,21 +82,27 @@ const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 
 export const CACHE_POLICIES: Record<CacheCategory, CategoryPolicy> = {
-  challenges: { store: 'publicCache', softTtlMs: 30 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'critical', version: 1 },
-  prizes: { store: 'publicCache', softTtlMs: 60 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'normal', version: 1 },
+  challenges: { store: 'publicCache', softTtlMs: 30 * MINUTE, maxRetentionMs: 14 * DAY, priority: 'critical', version: 1 },
+  prizes: { store: 'publicCache', softTtlMs: 60 * MINUTE, maxRetentionMs: 14 * DAY, priority: 'normal', version: 1 },
   orgProfile: { store: 'publicCache', softTtlMs: 12 * HOUR, maxRetentionMs: 30 * DAY, priority: 'critical', version: 1 },
   impactSettings: { store: 'publicCache', softTtlMs: 12 * HOUR, maxRetentionMs: 30 * DAY, priority: 'normal', version: 1 },
   educationCatalog: { store: 'publicCache', softTtlMs: 30 * DAY, maxRetentionMs: 90 * DAY, priority: 'normal', version: 1 },
   rankings: { store: 'publicCache', softTtlMs: 10 * MINUTE, maxRetentionMs: 24 * HOUR, priority: 'normal', version: 1 },
-  connectPostsPage1: { store: 'publicCache', softTtlMs: 3 * MINUTE, maxRetentionMs: 24 * HOUR, priority: 'normal', version: 1 },
-  publicUserProfiles: { store: 'publicCache', softTtlMs: 30 * MINUTE, maxRetentionMs: 24 * HOUR, priority: 'low', version: 1 },
+  connectPostsPage1: { store: 'publicCache', softTtlMs: 3 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'normal', version: 1 },
+  postComments: { store: 'publicCache', softTtlMs: 3 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'low', version: 1 },
+  publicUserProfiles: { store: 'publicCache', softTtlMs: 30 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'low', version: 1 },
+  registeredUsers: { store: 'publicCache', softTtlMs: 10 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'low', version: 1 },
+  systemStats: { store: 'publicCache', softTtlMs: 5 * MINUTE, maxRetentionMs: 24 * HOUR, priority: 'low', version: 1 },
 
-  profileDisplay: { store: 'userCache', softTtlMs: 5 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'critical', version: 1 },
-  userSubmissions: { store: 'userCache', softTtlMs: 5 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'critical', version: 1 },
-  masterRegistrations: { store: 'userCache', softTtlMs: 15 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'critical', version: 1 },
-  peerQueueItems: { store: 'userCache', softTtlMs: 90 * 1000, maxRetentionMs: 12 * HOUR, priority: 'normal', version: 1 },
-  notifications: { store: 'userCache', softTtlMs: 3 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'normal', version: 1 },
+  profileDisplay: { store: 'userCache', softTtlMs: 5 * MINUTE, maxRetentionMs: 14 * DAY, priority: 'critical', version: 1 },
+  userProfile: { store: 'userCache', softTtlMs: 10 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'critical', version: 1 },
+  adminCheck: { store: 'userCache', softTtlMs: 5 * MINUTE, maxRetentionMs: 24 * HOUR, priority: 'normal', version: 1 },
+  userSubmissions: { store: 'userCache', softTtlMs: 5 * MINUTE, maxRetentionMs: 14 * DAY, priority: 'critical', version: 1 },
+  masterRegistrations: { store: 'userCache', softTtlMs: 15 * MINUTE, maxRetentionMs: 14 * DAY, priority: 'critical', version: 1 },
+  peerQueueItems: { store: 'userCache', softTtlMs: 2 * MINUTE, maxRetentionMs: 12 * HOUR, priority: 'normal', version: 1 },
+  notifications: { store: 'userCache', softTtlMs: 10 * MINUTE, maxRetentionMs: 14 * DAY, priority: 'normal', version: 1 },
   badgeStats: { store: 'userCache', softTtlMs: 15 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'normal', version: 1 },
+  adminSubmissions: { store: 'userCache', softTtlMs: 2 * MINUTE, maxRetentionMs: 12 * HOUR, priority: 'normal', version: 1 },
 };
 
 export interface CachedReadResult<T> {
@@ -191,8 +205,19 @@ function sanitizeCategoryData<T>(category: CacheCategory, data: T): T {
   if (category === 'publicUserProfiles' && typeof data === 'object') {
     return sanitizeUserForPublicProfileCache(data as Partial<User>) as T;
   }
+  if (category === 'registeredUsers' && Array.isArray(data)) {
+    return (data as User[]).slice(0, 350).map((u) => sanitizeUserForPublicProfileCache(u)) as T;
+  }
+  if (category === 'userProfile' && typeof data === 'object') {
+    const u = data as Partial<User>;
+    return {
+      ...u,
+      profileImageUrl: sanitizeMediaUrl(u.profileImageUrl),
+      avatarUrl: sanitizeMediaUrl(u.avatarUrl),
+    } as T;
+  }
   if (category === 'notifications' && Array.isArray(data)) {
-    return (data as AppNotification[]).slice(0, 50).map((n) => ({
+    return (data as AppNotification[]).slice(0, 80).map((n) => ({
       ...n,
       actorPhotoUrl: sanitizeMediaUrl(n.actorPhotoUrl),
     })) as T;
@@ -200,7 +225,7 @@ function sanitizeCategoryData<T>(category: CacheCategory, data: T): T {
   if (category === 'connectPostsPage1' && typeof data === 'object') {
     const page = data as { posts?: CommunityPost[]; hasMore?: boolean };
     const safePosts = Array.isArray(page.posts)
-      ? page.posts.slice(0, 40).map((p) => ({
+      ? page.posts.slice(0, 60).map((p) => ({
           ...p,
           imageUrl: sanitizeMediaUrl(p.imageUrl),
           videoUrl: sanitizeMediaUrl(p.videoUrl),
@@ -210,10 +235,25 @@ function sanitizeCategoryData<T>(category: CacheCategory, data: T): T {
       : [];
     return { ...page, posts: safePosts } as T;
   }
+  if (category === 'postComments' && Array.isArray(data)) {
+    return (data as Array<Record<string, any>>).slice(0, 200).map((c) => ({
+      ...c,
+      ...(c.authorPhotoUrl ? { authorPhotoUrl: sanitizeMediaUrl(c.authorPhotoUrl) } : {}),
+    })) as T;
+  }
   if (category === 'userSubmissions' && Array.isArray(data)) {
-    return (data as ProofSubmission[]).slice(0, 60).map((s) => ({
+    return (data as ProofSubmission[]).slice(0, 200).map((s) => ({
       ...s,
       userEmail: '',
+      userProfileImageUrl: sanitizeMediaUrl(s.userProfileImageUrl),
+      evidenceUrl: sanitizeMediaUrl(s.evidenceUrl) || '',
+      proofImageUrl: sanitizeMediaUrl(s.proofImageUrl),
+      videoUrl: sanitizeMediaUrl(s.videoUrl),
+    })) as T;
+  }
+  if (category === 'adminSubmissions' && Array.isArray(data)) {
+    return (data as ProofSubmission[]).slice(0, 250).map((s) => ({
+      ...s,
       userProfileImageUrl: sanitizeMediaUrl(s.userProfileImageUrl),
       evidenceUrl: sanitizeMediaUrl(s.evidenceUrl) || '',
       proofImageUrl: sanitizeMediaUrl(s.proofImageUrl),
@@ -475,6 +515,100 @@ export async function patchCachedCategory<T>(
   return next;
 }
 
+export async function markCategoryStale(
+  category: CacheCategory,
+  options?: { uid?: string; subKey?: string }
+): Promise<void> {
+  const policy = CACHE_POLICIES[category];
+  if (policy.store === 'userCache' && !options?.uid) {
+    // Mark matching category entries in userCache stale without deleting data
+    for (const [key, rec] of Array.from(l1MemoryStore.entries())) {
+      if (rec.category === category) {
+        const updated = { ...rec, softRefreshAt: 0 };
+        l1MemoryStore.set(key, updated);
+        await putStoreRecord(updated).catch(() => {});
+      }
+    }
+    const idbRecords = await listStoreRecords(policy.store).catch(() => []);
+    for (const rec of idbRecords) {
+      if (rec.category === category && rec.softRefreshAt > 0) {
+        const updated = { ...rec, softRefreshAt: 0 };
+        l1MemoryStore.set(rec.key, updated);
+        await putStoreRecord(updated).catch(() => {});
+      }
+    }
+    setCategoryFreshness(category, { freshness: 'stale', source: 'indexeddb' });
+    return;
+  }
+
+  const key = buildKey(policy.store, category, options?.uid, options?.subKey);
+  const existingMem = l1MemoryStore.get(key);
+  if (existingMem) {
+    const updated = { ...existingMem, softRefreshAt: 0 };
+    l1MemoryStore.set(key, updated);
+    await putStoreRecord(updated).catch(() => {});
+    setCategoryFreshness(category, {
+      freshness: 'stale',
+      updatedAt: new Date(updated.savedAt).toISOString(),
+      source: 'memory',
+    });
+    return;
+  }
+
+  const existingIdb = await getStoreRecord(policy.store, key).catch(() => null);
+  if (existingIdb) {
+    const updated = { ...existingIdb, softRefreshAt: 0 };
+    l1MemoryStore.set(key, updated);
+    await putStoreRecord(updated).catch(() => {});
+    setCategoryFreshness(category, {
+      freshness: 'stale',
+      updatedAt: new Date(updated.savedAt).toISOString(),
+      source: 'indexeddb',
+    });
+  }
+}
+
+export async function touchCachedCategoryFreshness(
+  category: CacheCategory,
+  options?: { uid?: string; subKey?: string; customSoftTtlMs?: number }
+): Promise<void> {
+  const policy = CACHE_POLICIES[category];
+  if (policy.store === 'userCache' && !options?.uid) return;
+  const key = buildKey(policy.store, category, options?.uid, options?.subKey);
+  const existing =
+    l1MemoryStore.get(key) || (await getStoreRecord(policy.store, key).catch(() => null));
+  if (!existing) return;
+  const now = Date.now();
+  const softTtl = options?.customSoftTtlMs ?? policy.softTtlMs;
+  const updated: StoredCacheRecord<any> = {
+    ...existing,
+    lastAccessedAt: now,
+    softRefreshAt: now + softTtl,
+    expiresAt: now + policy.maxRetentionMs,
+  };
+  l1MemoryStore.set(key, updated);
+  await putStoreRecord(updated).catch(() => {});
+  setCategoryFreshness(category, {
+    freshness: 'fresh',
+    updatedAt: new Date(updated.savedAt).toISOString(),
+    source: 'indexeddb',
+  });
+}
+
+export function computeStaticVersionTag(payload: unknown): string {
+  try {
+    const raw = JSON.stringify(payload ?? null) || 'null';
+    let hash = 2166136261;
+    for (let i = 0; i < raw.length; i++) {
+      hash ^= raw.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return `fnv1a_${(hash >>> 0).toString(16)}`;
+  } catch {
+    return `ts_${Date.now()}`;
+  }
+}
+
 export async function invalidateCachedCategory(
   category?: CacheCategory,
   options?: { uid?: string; subKey?: string }
@@ -492,12 +626,53 @@ export async function invalidateCachedCategory(
         await deleteStoreRecord(policy.store, key);
       }
     }
+    // Also remove from IndexedDB even if not currently loaded in L1 memory
+    if (!options?.subKey && policy.store === 'publicCache') {
+      const idbRecords = await listStoreRecords(policy.store).catch(() => []);
+      for (const rec of idbRecords) {
+        if (rec.category === category && (rec.key === prefix || rec.key.startsWith(`${prefix}:`))) {
+          await deleteStoreRecord(policy.store, rec.key);
+        }
+      }
+    } else {
+      await deleteStoreRecord(policy.store, prefix);
+    }
+
+    const metaKeyPrefix =
+      policy.store === 'userCache'
+        ? options?.subKey
+          ? `sync_meta:${(options?.uid || '').trim()}:${category}:${options.subKey}`
+          : `sync_meta:${(options?.uid || '').trim()}:${category}`
+        : options?.subKey
+        ? `sync_meta:${category}:${options.subKey}`
+        : `sync_meta:${category}`;
+    const metaRecs = await listMetaRecords().catch(() => []);
+    for (const mRec of metaRecs) {
+      if (
+        mRec.category === category &&
+        (mRec.key === metaKeyPrefix || mRec.key.startsWith(`${metaKeyPrefix}:`))
+      ) {
+        await deleteMetaRecord(mRec.key).catch(() => {});
+      }
+    }
     return;
   }
   for (const [key, rec] of Array.from(l1MemoryStore.entries())) {
     if (rec.category === category) {
       l1MemoryStore.delete(key);
       await deleteStoreRecord(policy.store, key);
+    }
+  }
+  const idbRecords = await listStoreRecords(policy.store).catch(() => []);
+  for (const rec of idbRecords) {
+    if (rec.category === category) {
+      await deleteStoreRecord(policy.store, rec.key);
+    }
+  }
+  const metaRecs = await listMetaRecords().catch(() => []);
+  for (const mRec of metaRecs) {
+    if (mRec.category === category) {
+      await deleteMetaRecord(mRec.key).catch(() => {});
     }
   }
 }

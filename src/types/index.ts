@@ -30,6 +30,7 @@ export interface User {
   accountStatus: AccountStatus;
   adminStatus?: 'ACTIVE' | 'INACTIVE';
   createdAt: string;
+  updatedAt?: string;
   profileImageUrl?: string;
   avatarUrl?: string;
   bio?: string;
@@ -309,6 +310,7 @@ export interface Challenge {
   renewalCount?: number;
   status: ChallengeStatus;
   createdAt: string;
+  updatedAt?: string;
   createdBy: string;
   // Master Challenge configuration
   isMasterChallenge?: boolean;
@@ -332,6 +334,7 @@ export interface Prize {
   winnerInfo?: string;
   paymentStatus?: 'PENDING' | 'PAID' | 'NOT_APPLICABLE';
   createdAt: string;
+  updatedAt?: string;
   createdBy: string;
 }
 

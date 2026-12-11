@@ -2,18 +2,32 @@ import {
   AppNotification,
   Challenge,
   CommunityPost,
+  ConnectComment,
+  Prize,
   ProofSubmission,
 } from '../../types';
+import {
+  deleteMetaRecord,
+  getMetaRecord,
+  putMetaRecord,
+  SyncCheckpointRecord,
+} from './indexedDbStore';
 import {
   CACHE_POLICIES,
   CacheCategory,
   getCachedCategory,
-  invalidateCachedCategory,
+  markCategoryStale,
   patchCachedCategory,
+  setCachedCategory,
+  touchCachedCategoryFreshness,
 } from './cacheManager';
 import {
+  DataFreshness,
   recordBackgroundSync,
+  recordDeduplicatedRequest,
   recordFailedSync,
+  recordIncrementalSync,
+  recordStaticVersionSkip,
   setCategoryFreshness,
 } from './observability';
 
@@ -195,12 +209,29 @@ export async function removeChallengeFromLocalCache(challengeId: string): Promis
   });
 }
 
+export async function patchPrizeInLocalCache(prize: Prize): Promise<void> {
+  await patchCachedCategory<Prize[]>('prizes', (current) => {
+    if (!Array.isArray(current)) return [prize];
+    const filtered = current.filter((p) => p.id !== prize.id);
+    return [prize, ...filtered].sort(
+      (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+    );
+  });
+}
+
+export async function removePrizeFromLocalCache(prizeId: string): Promise<void> {
+  await patchCachedCategory<Prize[]>('prizes', (current) => {
+    if (!Array.isArray(current)) return null;
+    return current.filter((p) => p.id !== prizeId);
+  });
+}
+
 export async function prependCommunityPostInLocalCache(post: CommunityPost): Promise<void> {
   await patchCachedCategory<{ posts: CommunityPost[]; hasMore?: boolean }>(
     'connectPostsPage1',
     (current) => {
       const existing = current?.posts || [];
-      const next = [post, ...existing.filter((p) => p.id !== post.id)].slice(0, 40);
+      const next = [post, ...existing.filter((p) => p.id !== post.id)].slice(0, 60);
       return { posts: next, hasMore: current?.hasMore };
     }
   );
@@ -223,6 +254,87 @@ export async function patchCommunityPostReactionsInLocalCache(
       };
     }
   );
+}
+
+export async function patchCommunityPostPinInLocalCache(
+  postId: string,
+  isPinned: boolean,
+  pinnedAt?: string | null,
+  pinnedBy?: string | null
+): Promise<void> {
+  await patchCachedCategory<{ posts: CommunityPost[]; hasMore?: boolean }>(
+    'connectPostsPage1',
+    (current) => {
+      if (!current?.posts) return null;
+      return {
+        ...current,
+        posts: current.posts.map((p) =>
+          p.id === postId
+            ? {
+                ...p,
+                isPinned,
+                pinnedAt: pinnedAt ?? undefined,
+                pinnedBy: pinnedBy ?? undefined,
+              }
+            : p
+        ),
+      };
+    }
+  );
+}
+
+export async function patchCommunityPostCommentCountInLocalCache(
+  postId: string,
+  delta: number
+): Promise<void> {
+  await patchCachedCategory<{ posts: CommunityPost[]; hasMore?: boolean }>(
+    'connectPostsPage1',
+    (current) => {
+      if (!current?.posts) return null;
+      return {
+        ...current,
+        posts: current.posts.map((p) =>
+          p.id === postId
+            ? { ...p, commentCount: Math.max(0, (Number(p.commentCount) || 0) + delta) }
+            : p
+        ),
+      };
+    }
+  );
+}
+
+export async function patchPostCommentInLocalCache(
+  postId: string,
+  comment: ConnectComment
+): Promise<void> {
+  if (!postId || !comment?.id) return;
+  await patchCachedCategory<ConnectComment[]>(
+    'postComments',
+    (current) => {
+      const list = Array.isArray(current) ? current : [];
+      return [...list.filter((c) => c.id !== comment.id), comment].sort(
+        (a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime()
+      );
+    },
+    { subKey: postId }
+  );
+  await patchCommunityPostCommentCountInLocalCache(postId, 1);
+}
+
+export async function removePostCommentFromLocalCache(
+  postId: string,
+  commentId: string
+): Promise<void> {
+  if (!postId || !commentId) return;
+  await patchCachedCategory<ConnectComment[]>(
+    'postComments',
+    (current) => {
+      if (!Array.isArray(current)) return null;
+      return current.filter((c) => c.id !== commentId);
+    },
+    { subKey: postId }
+  );
+  await patchCommunityPostCommentCountInLocalCache(postId, -1);
 }
 
 export async function removeCommunityPostFromLocalCache(postId: string): Promise<void> {
@@ -255,6 +367,23 @@ export async function patchUserSubmissionInLocalCache(
   );
 }
 
+export async function patchAdminSubmissionInLocalCache(
+  uid: string,
+  submission: ProofSubmission
+): Promise<void> {
+  if (!uid || !submission?.id) return;
+  await patchCachedCategory<ProofSubmission[]>(
+    'adminSubmissions',
+    (current) => {
+      if (!Array.isArray(current)) return null;
+      return [submission, ...current.filter((s) => s.id !== submission.id)].sort(
+        (a, b) => new Date(b.submittedAt || 0).getTime() - new Date(a.submittedAt || 0).getTime()
+      );
+    },
+    { uid }
+  );
+}
+
 export async function patchNotificationReadInLocalCache(
   uid: string,
   notificationId?: string
@@ -274,10 +403,449 @@ export async function patchNotificationReadInLocalCache(
 
 export async function invalidatePublicDataForAdminMutation(): Promise<void> {
   await Promise.all([
-    invalidateCachedCategory('challenges'),
-    invalidateCachedCategory('prizes'),
-    invalidateCachedCategory('rankings'),
-    invalidateCachedCategory('orgProfile'),
-    invalidateCachedCategory('impactSettings'),
+    markCategoryStale('challenges'),
+    markCategoryStale('prizes'),
+    markCategoryStale('rankings'),
+    markCategoryStale('orgProfile'),
+    markCategoryStale('impactSettings'),
   ]);
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Meta-Store Sync Checkpoint Registry & Incremental Sync Engine
+// ---------------------------------------------------------------------------
+
+const inFlightIncrementalSyncs = new Map<string, Promise<any>>();
+
+export function buildCheckpointKey(
+  category: CacheCategory,
+  options?: { uid?: string; subKey?: string }
+): string {
+  const policy = CACHE_POLICIES[category];
+  if (policy.store === 'userCache') {
+    const cleanUid = (options?.uid || '').trim();
+    return options?.subKey
+      ? `sync_meta:${cleanUid}:${category}:${options.subKey}`
+      : `sync_meta:${cleanUid}:${category}`;
+  }
+  return options?.subKey ? `sync_meta:${category}:${options.subKey}` : `sync_meta:${category}`;
+}
+
+export async function getSyncCheckpoint(
+  category: CacheCategory,
+  options?: { uid?: string; subKey?: string }
+): Promise<SyncCheckpointRecord | null> {
+  const policy = CACHE_POLICIES[category];
+  if (policy.store === 'userCache' && !options?.uid) return null;
+  const key = buildCheckpointKey(category, options);
+  return getMetaRecord<SyncCheckpointRecord>(key);
+}
+
+export async function commitSyncCheckpoint(
+  category: CacheCategory,
+  update: {
+    highWaterTimestamp?: string;
+    versionTag?: string;
+    lastFullReconcileAt?: string;
+    itemCount?: number;
+    compositeIndexUnsupported?: boolean;
+  },
+  options?: { uid?: string; subKey?: string }
+): Promise<SyncCheckpointRecord | null> {
+  const policy = CACHE_POLICIES[category];
+  if (policy.store === 'userCache' && !options?.uid) return null;
+  const key = buildCheckpointKey(category, options);
+  const existing = await getMetaRecord<SyncCheckpointRecord>(key);
+  const nowIso = new Date().toISOString();
+  const next: SyncCheckpointRecord = {
+    key,
+    store: 'meta',
+    category,
+    ...(policy.store === 'userCache' && options?.uid ? { uid: options.uid } : {}),
+    ...(options?.subKey ? { subKey: options.subKey } : {}),
+    lastSyncedAt: nowIso,
+    highWaterTimestamp:
+      update.highWaterTimestamp !== undefined
+        ? update.highWaterTimestamp
+        : existing?.highWaterTimestamp || '',
+    ...(update.versionTag !== undefined
+      ? { versionTag: update.versionTag }
+      : existing?.versionTag
+      ? { versionTag: existing.versionTag }
+      : {}),
+    ...(update.lastFullReconcileAt !== undefined
+      ? { lastFullReconcileAt: update.lastFullReconcileAt }
+      : existing?.lastFullReconcileAt
+      ? { lastFullReconcileAt: existing.lastFullReconcileAt }
+      : {}),
+    ...(update.itemCount !== undefined
+      ? { itemCount: update.itemCount }
+      : existing?.itemCount !== undefined
+      ? { itemCount: existing.itemCount }
+      : {}),
+    ...(update.compositeIndexUnsupported !== undefined
+      ? { compositeIndexUnsupported: update.compositeIndexUnsupported }
+      : existing?.compositeIndexUnsupported
+      ? { compositeIndexUnsupported: existing.compositeIndexUnsupported }
+      : {}),
+    updatedAt: Date.now(),
+  };
+  await putMetaRecord(next);
+  return next;
+}
+
+export async function clearSyncCheckpoint(
+  category: CacheCategory,
+  options?: { uid?: string; subKey?: string }
+): Promise<void> {
+  const key = buildCheckpointKey(category, options);
+  await deleteMetaRecord(key);
+}
+
+export function computeMaxIsoTimestamp<T>(
+  items: T[],
+  extractor: (item: T) => Array<string | undefined | null>
+): string {
+  let maxMs = 0;
+  let maxIso = '';
+  for (const item of items) {
+    const candidates = extractor(item);
+    for (const raw of candidates) {
+      if (!raw || typeof raw !== 'string') continue;
+      const ms = Date.parse(raw);
+      if (Number.isFinite(ms) && ms > maxMs) {
+        maxMs = ms;
+        maxIso = raw;
+      }
+    }
+  }
+  return maxIso;
+}
+
+export function mergeRecordsById<T extends { id: string }>(
+  existing: T[],
+  deltas: T[],
+  options?: {
+    deletedIds?: Iterable<string>;
+    sortBy?: (a: T, b: T) => number;
+    maxItems?: number;
+  }
+): T[] {
+  const map = new Map<string, T>();
+  for (const item of existing) {
+    if (item && item.id) map.set(item.id, item);
+  }
+  for (const delta of deltas) {
+    if (delta && delta.id) {
+      const prev = map.get(delta.id);
+      map.set(delta.id, prev ? { ...prev, ...delta } : delta);
+    }
+  }
+  if (options?.deletedIds) {
+    for (const delId of options.deletedIds) {
+      if (delId) map.delete(delId);
+    }
+  }
+  let merged = Array.from(map.values());
+  if (options?.sortBy) {
+    merged = merged.sort(options.sortBy);
+  }
+  if (typeof options?.maxItems === 'number' && options.maxItems > 0 && merged.length > options.maxItems) {
+    merged = merged.slice(0, options.maxItems);
+  }
+  return merged;
+}
+
+export interface IncrementalDeltaResult<T> {
+  items: T[];
+  deletedIds?: string[];
+  highWaterTimestamp?: string;
+  compositeIndexUnsupported?: boolean;
+  /** Optional escape hatch when delta mode discovered full fetch was necessary */
+  replacedAll?: boolean;
+}
+
+export interface IncrementalSyncOptions<T extends { id: string }> {
+  category: CacheCategory;
+  uid?: string;
+  subKey?: string;
+  force?: boolean;
+  forceFullReconcile?: boolean;
+  reconcileIntervalMs?: number;
+  maxItems?: number;
+  sortBy?: (a: T, b: T) => number;
+  extractTimestamps: (item: T) => Array<string | undefined | null>;
+  fetchFull: (checkpoint: SyncCheckpointRecord | null) => Promise<{
+    items: T[];
+    highWaterTimestamp?: string;
+    versionTag?: string;
+  }>;
+  fetchDelta: (
+    highWaterTimestamp: string,
+    existingItems: T[],
+    checkpoint: SyncCheckpointRecord
+  ) => Promise<IncrementalDeltaResult<T>>;
+  /** Optional version check before hitting delta/full queries (returns true if unchanged -> 0 collection reads) */
+  checkVersionUnchanged?: (checkpoint: SyncCheckpointRecord) => Promise<boolean>;
+}
+
+export interface IncrementalSyncOutcome<T> {
+  data: T[];
+  fromCache: boolean;
+  freshness: DataFreshness;
+  mode: 'cache-hit' | 'version-skip' | 'delta' | 'full' | 'stale-fallback' | 'offline-fallback';
+  deltaCount: number;
+  tombstonesCount: number;
+}
+
+export async function runIncrementalSync<T extends { id: string }>(
+  options: IncrementalSyncOptions<T>
+): Promise<IncrementalSyncOutcome<T>> {
+  const {
+    category,
+    uid,
+    subKey,
+    force = false,
+    forceFullReconcile = false,
+    reconcileIntervalMs = 6 * 60 * 60 * 1000,
+    maxItems,
+    sortBy,
+    extractTimestamps,
+    fetchFull,
+    fetchDelta,
+    checkVersionUnchanged,
+  } = options;
+
+  const flightKey = `${buildCheckpointKey(category, { uid, subKey })}:${force ? 'f' : 'n'}:${forceFullReconcile ? 'r' : 'd'}`;
+  const existingFlight = inFlightIncrementalSyncs.get(flightKey);
+  if (existingFlight) {
+    recordDeduplicatedRequest();
+    return existingFlight as Promise<IncrementalSyncOutcome<T>>;
+  }
+
+  const execute = async (): Promise<IncrementalSyncOutcome<T>> => {
+    const cached = await getCachedCategory<T[]>(category, {
+      uid,
+      subKey,
+      allowExpired: true,
+    });
+    const checkpoint = await getSyncCheckpoint(category, { uid, subKey });
+    const cachedItems = Array.isArray(cached?.data) ? cached.data : null;
+
+    if (!isDeviceOnline()) {
+      if (cachedItems) {
+        setCategoryFreshness(category, {
+          freshness: 'offline',
+          updatedAt: cached?.updatedAtIso,
+          source: cached?.source || 'indexeddb',
+        });
+        return {
+          data: cachedItems,
+          fromCache: true,
+          freshness: 'offline',
+          mode: 'offline-fallback',
+          deltaCount: 0,
+          tombstonesCount: 0,
+        };
+      }
+      return {
+        data: [],
+        fromCache: false,
+        freshness: 'offline',
+        mode: 'offline-fallback',
+        deltaCount: 0,
+        tombstonesCount: 0,
+      };
+    }
+
+    if (cached && cached.freshness === 'fresh' && cachedItems && !force && !forceFullReconcile) {
+      return {
+        data: cachedItems,
+        fromCache: true,
+        freshness: 'fresh',
+        mode: 'cache-hit',
+        deltaCount: 0,
+        tombstonesCount: 0,
+      };
+    }
+
+    if (isQuotaCircuitOpen() && cachedItems) {
+      setCategoryFreshness(category, {
+        freshness: 'stale',
+        updatedAt: cached?.updatedAtIso,
+        source: cached?.source || 'indexeddb',
+      });
+      return {
+        data: cachedItems,
+        fromCache: true,
+        freshness: 'stale',
+        mode: 'stale-fallback',
+        deltaCount: 0,
+        tombstonesCount: 0,
+      };
+    }
+
+    try {
+      // Optional lightweight static/manifest version check
+      if (
+        cachedItems &&
+        checkpoint &&
+        !forceFullReconcile &&
+        checkVersionUnchanged &&
+        (await checkVersionUnchanged(checkpoint))
+      ) {
+        await touchCachedCategoryFreshness(category, { uid, subKey });
+        await commitSyncCheckpoint(category, { itemCount: cachedItems.length }, { uid, subKey });
+        recordStaticVersionSkip();
+        return {
+          data: cachedItems,
+          fromCache: true,
+          freshness: 'fresh',
+          mode: 'version-skip',
+          deltaCount: 0,
+          tombstonesCount: 0,
+        };
+      }
+
+      const lastReconcileMs = checkpoint?.lastFullReconcileAt
+        ? Date.parse(checkpoint.lastFullReconcileAt)
+        : 0;
+      const needsReconcile =
+        forceFullReconcile ||
+        !cachedItems ||
+        !checkpoint ||
+        !checkpoint.highWaterTimestamp ||
+        (reconcileIntervalMs > 0 &&
+          (!Number.isFinite(lastReconcileMs) || Date.now() - lastReconcileMs >= reconcileIntervalMs));
+
+      if (!needsReconcile && cachedItems && checkpoint?.highWaterTimestamp) {
+        const deltaRes = await fetchDelta(
+          checkpoint.highWaterTimestamp,
+          cachedItems,
+          checkpoint
+        );
+
+        let merged: T[];
+        let tombstonesCount = 0;
+
+        if (deltaRes.replacedAll) {
+          // Authoritative replacement (e.g. index fallback full read) safely reconciles deletions
+          merged = mergeRecordsById([], deltaRes.items, { sortBy, maxItems });
+          const nextIds = new Set(merged.map((i) => i.id));
+          tombstonesCount = cachedItems.filter((old) => old?.id && !nextIds.has(old.id)).length;
+        } else {
+          const deletedSet = new Set(deltaRes.deletedIds || []);
+          tombstonesCount = deletedSet.size;
+          merged = mergeRecordsById(cachedItems, deltaRes.items, {
+            deletedIds: deletedSet,
+            sortBy,
+            maxItems,
+          });
+        }
+
+        const nextHw =
+          deltaRes.highWaterTimestamp ||
+          computeMaxIsoTimestamp(merged, extractTimestamps) ||
+          checkpoint.highWaterTimestamp;
+
+        // Commit to L1/IndexedDB BEFORE advancing checkpoint
+        await setCachedCategory(category, merged, { uid, subKey });
+        await commitSyncCheckpoint(
+          category,
+          {
+            highWaterTimestamp: nextHw,
+            itemCount: merged.length,
+            ...(deltaRes.replacedAll ? { lastFullReconcileAt: new Date().toISOString() } : {}),
+            ...(deltaRes.compositeIndexUnsupported !== undefined
+              ? { compositeIndexUnsupported: deltaRes.compositeIndexUnsupported }
+              : {}),
+          },
+          { uid, subKey }
+        );
+
+        recordIncrementalSync({
+          deltaCount: deltaRes.items.length,
+          tombstones: tombstonesCount,
+          fullReconcile: Boolean(deltaRes.replacedAll),
+        });
+
+        return {
+          data: merged,
+          fromCache: false,
+          freshness: 'fresh',
+          mode: deltaRes.replacedAll ? 'full' : 'delta',
+          deltaCount: deltaRes.items.length,
+          tombstonesCount,
+        };
+      }
+
+      // Cold start or periodic reconciliation
+      const fullRes = await fetchFull(checkpoint);
+      const sorted = mergeRecordsById([], fullRes.items, { sortBy, maxItems });
+      const prevIds = new Set((cachedItems || []).map((i) => i.id));
+      const nextIds = new Set(sorted.map((i) => i.id));
+      let tombstonesCount = 0;
+      if (prevIds.size > 0) {
+        prevIds.forEach((id) => {
+          if (!nextIds.has(id)) tombstonesCount += 1;
+        });
+      }
+
+      const nextHw =
+        fullRes.highWaterTimestamp ||
+        computeMaxIsoTimestamp(sorted, extractTimestamps) ||
+        new Date().toISOString();
+
+      await setCachedCategory(category, sorted, { uid, subKey });
+      await commitSyncCheckpoint(
+        category,
+        {
+          highWaterTimestamp: nextHw,
+          lastFullReconcileAt: new Date().toISOString(),
+          itemCount: sorted.length,
+          ...(fullRes.versionTag !== undefined ? { versionTag: fullRes.versionTag } : {}),
+        },
+        { uid, subKey }
+      );
+
+      recordIncrementalSync({
+        deltaCount: sorted.length,
+        tombstones: tombstonesCount,
+        fullReconcile: true,
+      });
+
+      return {
+        data: sorted,
+        fromCache: false,
+        freshness: 'fresh',
+        mode: 'full',
+        deltaCount: sorted.length,
+        tombstonesCount,
+      };
+    } catch (err) {
+      // CRITICAL FAILURE SAFETY: preserve existing cached data and DO NOT advance checkpoint or delete records
+      if (cachedItems) {
+        setCategoryFreshness(category, {
+          freshness: 'stale',
+          updatedAt: cached?.updatedAtIso,
+          source: cached?.source || 'indexeddb',
+        });
+        return {
+          data: cachedItems,
+          fromCache: true,
+          freshness: 'stale',
+          mode: 'stale-fallback',
+          deltaCount: 0,
+          tombstonesCount: 0,
+        };
+      }
+      throw err;
+    }
+  };
+
+  const promise = execute().finally(() => {
+    inFlightIncrementalSyncs.delete(flightKey);
+  });
+  inFlightIncrementalSyncs.set(flightKey, promise);
+  return promise;
 }

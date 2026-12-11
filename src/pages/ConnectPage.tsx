@@ -18,12 +18,15 @@ import { getUserBadges } from '../utils/badgeUtils';
 import { mergeCommunityPostsPage } from '../utils/connectUtils';
 import {
   clearConnectDraft,
+  getCachedCategory,
   getUserActionQueue,
   isDeviceOnline,
   processSingleQueuedAction,
   readConnectDraft,
   removeQueuedAction,
   saveConnectDraft,
+  setCachedCategory,
+  shouldFetchCategory,
   StoredQueueItem,
   subscribeActionQueue,
   subscribeSyncStatus,
@@ -258,32 +261,45 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
     }
   }, [bgTasks, lastSubmittedTaskId]);
 
-  // Load registered gamechangers list
+  // Load registered gamechangers list (cache-first + incremental delta sync)
   const loadGamechangers = async () => {
+    const cachedUsers = await getCachedCategory<User[]>('registeredUsers', {
+      allowExpired: true,
+    }).catch(() => null);
+    if (cachedUsers?.data && cachedUsers.data.length > 0) {
+      setGamechangers(cachedUsers.data);
+      if (!(await shouldFetchCategory('registeredUsers'))) {
+        return;
+      }
+    }
+
     setIsGamechangersLoading(true);
     try {
       let list: User[] = [];
 
-      // 1. Try server API
+      // 1. Prefer Firestore incremental delta sync when available
       try {
-        const res = await api.getGamechangers();
-        if (res && res.gamechangers) {
-          list = res.gamechangers;
-        }
-      } catch {
-        // Fallback to Firestore
+        list = await fetchRegisteredUsersFromFirestore();
+      } catch (fsErr) {
+        console.warn('[ConnectPage] Firestore registered users note:', fsErr);
       }
 
-      // 2. Direct Firestore fallback
+      // 2. Express API fallback if Firestore returned empty
       if (list.length === 0) {
         try {
-          list = await fetchRegisteredUsersFromFirestore();
-        } catch (fsErr) {
-          console.warn('[ConnectPage] Firestore registered users note:', fsErr);
+          const res = await api.getGamechangers();
+          if (res && Array.isArray(res.gamechangers) && res.gamechangers.length > 0) {
+            list = res.gamechangers;
+            void setCachedCategory('registeredUsers', list).catch(() => {});
+          }
+        } catch {
+          // Offline / API unavailable
         }
       }
 
-      setGamechangers(list);
+      if (list.length > 0 || !cachedUsers?.data?.length) {
+        setGamechangers(list);
+      }
     } catch (err) {
       console.warn('[ConnectPage] Error loading gamechangers:', err);
     } finally {

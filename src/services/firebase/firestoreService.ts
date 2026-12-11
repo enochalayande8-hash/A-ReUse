@@ -77,19 +77,34 @@ import {
 } from '../../utils/connectUtils';
 import {
   clearUserLocalData,
+  commitSyncCheckpoint,
+  computeStaticVersionTag,
   getCachedCategory,
+  getSyncCheckpoint,
   invalidateCachedCategory,
+  isDeviceOnline,
+  markCategoryStale,
+  patchAdminSubmissionInLocalCache,
   patchChallengeInLocalCache,
   patchCommunityPostReactionsInLocalCache,
+  patchCommunityPostPinInLocalCache,
   patchNotificationReadInLocalCache,
+  patchPostCommentInLocalCache,
+  patchPrizeInLocalCache,
   patchUserSubmissionInLocalCache,
   prependCommunityPostInLocalCache,
   readOrFetchCategory,
+  recordFirestoreReadDocs,
   recordFirestoreRequest,
+  recordStaticVersionSkip,
   removeChallengeFromLocalCache,
   removeCommunityPostFromLocalCache,
+  removePostCommentFromLocalCache,
+  removePrizeFromLocalCache,
   resetQuotaCircuit,
+  runIncrementalSync,
   setCachedCategory,
+  touchCachedCategoryFreshness,
   tripQuotaCircuit,
 } from '../localFirst';
 
@@ -97,6 +112,12 @@ export { CONNECT_FEED_PAGE_SIZE, mergeCommunityPostsPage };
 
 function warnFirestore(context: string, error: unknown) {
   console.warn(`[Firestore] ${context}:`, error);
+}
+
+function isMissingIndexError(err: unknown): boolean {
+  const code = String((err as any)?.code || '').toLowerCase();
+  const msg = String((err as any)?.message || err || '').toLowerCase();
+  return code === 'failed-precondition' || msg.includes('requires an index') || msg.includes('index');
 }
 
 function stripOversizedDataUrls<T extends Record<string, any>>(payload: T): T {
@@ -123,6 +144,45 @@ const FS_USER_TTL_MS = 60_000;
 const FS_USER_DATA_TTL_MS = 120_000;
 const fsValueCache = new Map<string, { value: any; expiresAt: number }>();
 const fsInFlightCache = new Map<string, Promise<any>>();
+
+interface CatalogVersionsDoc {
+  orgProfileUpdatedAt?: string;
+  impactSettingsUpdatedAt?: string;
+  prizesUpdatedAt?: string;
+  challengesUpdatedAt?: string;
+  updatedAt?: string;
+}
+
+async function fetchCatalogVersionsFromFirestore(bypassL1 = false): Promise<CatalogVersionsDoc | null> {
+  if (!db) return null;
+  const cacheKey = 'catalogVersions';
+  if (bypassL1) {
+    fsValueCache.delete(cacheKey);
+  }
+  try {
+    return await cachedFirestoreRead(
+      cacheKey,
+      async () => {
+        const snap = await getDoc(doc(db!, 'settings', 'catalogVersions'));
+        recordFirestoreReadDocs(1);
+        return snap.exists() ? (snap.data() as CatalogVersionsDoc) : null;
+      },
+      300_000
+    );
+  } catch {
+    return null;
+  }
+}
+
+async function bumpCatalogVersionInFirestore(partial: Partial<CatalogVersionsDoc>): Promise<void> {
+  if (!db) return;
+  fsValueCache.delete('catalogVersions');
+  await setDoc(
+    doc(db, 'settings', 'catalogVersions'),
+    { ...partial, updatedAt: new Date().toISOString() },
+    { merge: true }
+  ).catch(() => {});
+}
 
 async function cachedFirestoreRead<T>(
   key: string,
@@ -161,16 +221,19 @@ export function invalidateFirestoreCache(keyPrefix?: string): void {
   if (!keyPrefix) {
     fsValueCache.clear();
     void Promise.all([
-      invalidateCachedCategory('challenges'),
-      invalidateCachedCategory('prizes'),
-      invalidateCachedCategory('rankings'),
-      invalidateCachedCategory('connectPostsPage1'),
-      invalidateCachedCategory('orgProfile'),
-      invalidateCachedCategory('impactSettings'),
-      invalidateCachedCategory('userSubmissions'),
-      invalidateCachedCategory('masterRegistrations'),
-      invalidateCachedCategory('peerQueueItems'),
-      invalidateCachedCategory('notifications'),
+      markCategoryStale('challenges'),
+      markCategoryStale('prizes'),
+      markCategoryStale('rankings'),
+      markCategoryStale('connectPostsPage1'),
+      markCategoryStale('orgProfile'),
+      markCategoryStale('impactSettings'),
+      markCategoryStale('registeredUsers'),
+      markCategoryStale('systemStats'),
+      markCategoryStale('userSubmissions'),
+      markCategoryStale('masterRegistrations'),
+      markCategoryStale('peerQueueItems'),
+      markCategoryStale('notifications'),
+      markCategoryStale('adminSubmissions'),
     ]).catch(() => {});
     return;
   }
@@ -179,18 +242,20 @@ export function invalidateFirestoreCache(keyPrefix?: string): void {
       fsValueCache.delete(key);
     }
   }
-  if (keyPrefix.startsWith('challenges')) void invalidateCachedCategory('challenges');
-  if (keyPrefix.startsWith('prizes')) void invalidateCachedCategory('prizes');
-  if (keyPrefix.startsWith('leaderboard')) void invalidateCachedCategory('rankings');
-  if (keyPrefix.startsWith('communityPosts')) void invalidateCachedCategory('connectPostsPage1');
-  if (keyPrefix.startsWith('orgProfile')) void invalidateCachedCategory('orgProfile');
-  if (keyPrefix.startsWith('impactSettings')) void invalidateCachedCategory('impactSettings');
-  if (keyPrefix.startsWith('userSubmissions_')) void invalidateCachedCategory('userSubmissions');
-  if (keyPrefix.startsWith('myMasterRegs_')) void invalidateCachedCategory('masterRegistrations');
-  if (keyPrefix.startsWith('peerReviewQueue_')) void invalidateCachedCategory('peerQueueItems');
+  if (keyPrefix.startsWith('challenges')) void markCategoryStale('challenges');
+  if (keyPrefix.startsWith('prizes')) void markCategoryStale('prizes');
+  if (keyPrefix.startsWith('leaderboard')) void markCategoryStale('rankings');
+  if (keyPrefix.startsWith('registeredUsers')) void markCategoryStale('registeredUsers');
+  if (keyPrefix.startsWith('communityPosts')) void markCategoryStale('connectPostsPage1');
+  if (keyPrefix.startsWith('orgProfile')) void markCategoryStale('orgProfile');
+  if (keyPrefix.startsWith('impactSettings')) void markCategoryStale('impactSettings');
+  if (keyPrefix.startsWith('userSubmissions_')) void markCategoryStale('userSubmissions');
+  if (keyPrefix.startsWith('adminSubmissions')) void markCategoryStale('adminSubmissions');
+  if (keyPrefix.startsWith('myMasterRegs_')) void markCategoryStale('masterRegistrations');
+  if (keyPrefix.startsWith('peerReviewQueue_')) void markCategoryStale('peerQueueItems');
   if (keyPrefix.startsWith('userDoc_')) {
     const subKey = keyPrefix.slice('userDoc_'.length);
-    if (subKey) void invalidateCachedCategory('publicUserProfiles', { subKey });
+    if (subKey) void markCategoryStale('publicUserProfiles', { subKey });
   }
 }
 
@@ -301,6 +366,27 @@ export async function fetchImpactSettingsFromFirestore(bypassCache = false): Pro
   };
   if (!db) return defaults;
   try {
+    const cached = await getCachedCategory<ImpactSettings>('impactSettings', { allowExpired: true });
+    if (cached && cached.freshness === 'fresh' && !bypassCache) {
+      return cached.data;
+    }
+    if (cached && isDeviceOnline()) {
+      const [checkpoint, versions] = await Promise.all([
+        getSyncCheckpoint('impactSettings'),
+        fetchCatalogVersionsFromFirestore(bypassCache),
+      ]);
+      if (
+        versions?.impactSettingsUpdatedAt &&
+        checkpoint?.versionTag &&
+        checkpoint.versionTag === versions.impactSettingsUpdatedAt
+      ) {
+        await touchCachedCategoryFreshness('impactSettings');
+        await commitSyncCheckpoint('impactSettings', { itemCount: 1 });
+        recordStaticVersionSkip();
+        return cached.data;
+      }
+    }
+
     const res = await readOrFetchCategory<ImpactSettings>({
       category: 'impactSettings',
       force: bypassCache,
@@ -311,11 +397,12 @@ export async function fetchImpactSettingsFromFirestore(bypassCache = false): Pro
             getDoc(doc(db!, 'settings', 'impactSettings')),
             getDoc(doc(db!, 'settings', 'impact')).catch(() => null),
           ]);
+          recordFirestoreReadDocs(2);
           resetQuotaCircuit();
           const primaryData = primarySnap?.exists() ? (primarySnap.data() as Partial<ImpactSettings>) : {};
           const legacyData = legacySnap?.exists() ? (legacySnap.data() as Partial<ImpactSettings>) : {};
           const merged = { ...legacyData, ...primaryData };
-          return {
+          const result: ImpactSettings = {
             bagsInOneReusable: Number(merged.bagsInOneReusable) || defaults.bagsInOneReusable,
             co2eMinGramsPerBag: Number(merged.co2eMinGramsPerBag) || defaults.co2eMinGramsPerBag,
             co2eMaxGramsPerBag: Number(merged.co2eMaxGramsPerBag) || defaults.co2eMaxGramsPerBag,
@@ -323,6 +410,17 @@ export async function fetchImpactSettingsFromFirestore(bypassCache = false): Pro
             updatedAt: merged.updatedAt || defaults.updatedAt,
             updatedBy: merged.updatedBy || defaults.updatedBy,
           };
+          const versions = await fetchCatalogVersionsFromFirestore();
+          await commitSyncCheckpoint('impactSettings', {
+            versionTag:
+              versions?.impactSettingsUpdatedAt ||
+              result.updatedAt ||
+              computeStaticVersionTag(result),
+            highWaterTimestamp: result.updatedAt || new Date().toISOString(),
+            lastFullReconcileAt: new Date().toISOString(),
+            itemCount: 1,
+          });
+          return result;
         } catch (err) {
           if (isTransientOrQuotaFirestoreError(err)) {
             tripQuotaCircuit();
@@ -1480,8 +1578,9 @@ export async function createSubmissionInFirestore(
 
     await setDoc(subRef, stripOversizedDataUrls(cleanPayload));
     await patchUserSubmissionInLocalCache(submission.userId, submission).catch(() => {});
-    invalidateFirestoreCache('userSubmissions_');
-    invalidateFirestoreCache('peerReviewQueue_');
+    fsValueCache.delete(`peerReviewQueue_${submission.userId}`);
+    void markCategoryStale('peerQueueItems', { uid: submission.userId }).catch(() => {});
+    void markCategoryStale('adminSubmissions').catch(() => {});
   } catch (err: any) {
     warnFirestore('createSubmission error', err);
     if (isTransientOrQuotaFirestoreError(err)) {
@@ -1506,24 +1605,100 @@ export async function fetchUserSubmissionsFromFirestore(
 ): Promise<ProofSubmission[]> {
   if (!db || !userId) return [];
   try {
-    const res = await readOrFetchCategory<ProofSubmission[]>({
+    const sortSubs = (a: ProofSubmission, b: ProofSubmission) =>
+      new Date(b.submittedAt || 0).getTime() - new Date(a.submittedAt || 0).getTime();
+
+    const fetchAllForUser = async () => {
+      recordFirestoreRequest(`userSubmissions_${userId}`);
+      try {
+        const snap = await getDocs(
+          query(collection(db!, 'submissions'), where('userId', '==', userId), limit(100))
+        );
+        recordFirestoreReadDocs(snap.size);
+        resetQuotaCircuit();
+        const items = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() } as ProofSubmission))
+          .filter((s) => s.userId === userId)
+          .sort(sortSubs);
+        return { items };
+      } catch (err) {
+        if (isTransientOrQuotaFirestoreError(err)) {
+          tripQuotaCircuit();
+        }
+        throw err;
+      }
+    };
+
+    const outcome = await runIncrementalSync<ProofSubmission>({
       category: 'userSubmissions',
       uid: userId,
       force: bypassCache,
-      emptyIsValid: true,
-      fetcher: async () => {
-        recordFirestoreRequest(`userSubmissions_${userId}`);
+      reconcileIntervalMs: 4 * 60 * 60 * 1000,
+      sortBy: sortSubs,
+      extractTimestamps: (s) => [s.reviewedAt, s.editedAt, s.submittedAt],
+      fetchFull: fetchAllForUser,
+      fetchDelta: async (hw, existingItems, checkpoint) => {
+        recordFirestoreRequest(`userSubmissions_delta_${userId}`);
         try {
-          const snap = await getDocs(
-            query(collection(db!, 'submissions'), where('userId', '==', userId), limit(100))
-          );
+          const openItems = existingItems
+            .filter(
+              (s) =>
+                s?.id &&
+                (s.status === 'PENDING' ||
+                  s.peerReviewStatus === 'AWAITING_OBLIGATION' ||
+                  s.peerReviewStatus === 'PENDING_REVIEWS' ||
+                  s.pointsEntitlementStatus === 'PENDING_OBLIGATION')
+            )
+            .slice(0, 15);
+
+          const updatedMap = new Map<string, ProofSubmission>();
+          const deletedIds: string[] = [];
+
+          if (openItems.length > 0) {
+            const snaps = await Promise.all(
+              openItems.map((s) => getDoc(doc(db!, 'submissions', s.id)).catch(() => null))
+            );
+            recordFirestoreReadDocs(openItems.length);
+            snaps.forEach((snap, idx) => {
+              if (!snap) return;
+              if (!snap.exists()) {
+                deletedIds.push(openItems[idx].id);
+              } else {
+                updatedMap.set(snap.id, { id: snap.id, ...snap.data() } as ProofSubmission);
+              }
+            });
+          }
+
+          let compositeUnsupported = Boolean(checkpoint.compositeIndexUnsupported);
+          if (!compositeUnsupported) {
+            try {
+              const newSnap = await getDocs(
+                query(
+                  collection(db!, 'submissions'),
+                  where('userId', '==', userId),
+                  where('submittedAt', '>', hw),
+                  limit(40)
+                )
+              );
+              recordFirestoreReadDocs(newSnap.size);
+              newSnap.docs.forEach((d) => {
+                updatedMap.set(d.id, { id: d.id, ...d.data() } as ProofSubmission);
+              });
+            } catch (deltaErr) {
+              if (isMissingIndexError(deltaErr)) {
+                compositeUnsupported = true;
+              } else {
+                throw deltaErr;
+              }
+            }
+          }
+
           resetQuotaCircuit();
-          const results = snap.docs
-            .map((d) => ({ id: d.id, ...d.data() } as ProofSubmission))
-            .filter((s) => s.userId === userId);
-          return results.sort(
-            (a, b) => new Date(b.submittedAt || 0).getTime() - new Date(a.submittedAt || 0).getTime()
-          );
+          return {
+            items: Array.from(updatedMap.values()),
+            deletedIds,
+            compositeIndexUnsupported: compositeUnsupported,
+          };
         } catch (err) {
           if (isTransientOrQuotaFirestoreError(err)) {
             tripQuotaCircuit();
@@ -1532,7 +1707,7 @@ export async function fetchUserSubmissionsFromFirestore(
         }
       },
     });
-    return res.data;
+    return outcome.data;
   } catch (err) {
     if (isTransientOrQuotaFirestoreError(err)) {
       reportFirestoreError(err, 'fetchUserSubmissionsFromFirestore');
@@ -1559,26 +1734,115 @@ function markChallengeCycleSwept(key: string): void {
   writeSafeJson(SWEPT_CHALLENGE_KEYS_STORAGE, recent);
 }
 
+function applyLocalChallengeStatusTick(list: Challenge[], now = Date.now()): {
+  swept: Challenge[];
+  needsServerSweep: Challenge[];
+} {
+  const swept: Challenge[] = [];
+  const needsServerSweep: Challenge[] = [];
+  for (const ch of list) {
+    if (ch.status === 'INACTIVE') {
+      swept.push(ch);
+      continue;
+    }
+    const isMaster = isMasterChallenge(ch);
+    const startMs = typeof ch.startAtMs === 'number' ? ch.startAtMs : new Date(ch.startDate).getTime();
+    const effectiveEndDate = isMaster
+      ? ch.endDate
+      : ch.startDate
+      ? computeSevenDayEndDate(ch.startDate)
+      : ch.endDate;
+    let nextStatus = ch.status;
+    const cycleKey = `${ch.id}_${ch.renewalCount || 0}`;
+    if (isChallengeExpired(ch, now)) {
+      nextStatus = 'COMPLETED';
+      if (ch.status !== 'COMPLETED' && !sweptChallengeCycleKeys.has(`exp_${cycleKey}`)) {
+        needsServerSweep.push(ch);
+      }
+    } else if (!Number.isNaN(startMs) && startMs <= now && ch.status === 'UPCOMING') {
+      nextStatus = 'ACTIVE';
+      if (!sweptChallengeCycleKeys.has(`act_${cycleKey}`)) {
+        needsServerSweep.push(ch);
+      }
+    }
+    swept.push(
+      nextStatus !== ch.status || effectiveEndDate !== ch.endDate
+        ? { ...ch, endDate: effectiveEndDate, status: nextStatus }
+        : ch
+    );
+  }
+  return { swept, needsServerSweep };
+}
+
 export async function fetchChallengesFromFirestore(
   throwOnError = false,
   bypassCache = false
 ): Promise<Challenge[]> {
   if (!db) return [];
   try {
-    const res = await readOrFetchCategory<Challenge[]>({
+    const sortCh = (a: Challenge, b: Challenge) =>
+      new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
+
+    const outcome = await runIncrementalSync<Challenge>({
       category: 'challenges',
       force: bypassCache,
-      emptyIsValid: true,
-      fetcher: async () => {
+      reconcileIntervalMs: 6 * 60 * 60 * 1000,
+      sortBy: sortCh,
+      extractTimestamps: (c) => [c.updatedAt, c.renewedAt, c.expiredAt, c.createdAt],
+      fetchFull: async () => {
         recordFirestoreRequest('challenges');
         try {
           const snap = await getDocs(query(collection(db!, 'challenges'), limit(200)));
+          recordFirestoreReadDocs(snap.size);
           resetQuotaCircuit();
           const docs = snap.docs.map((d) => ({ id: d.id, ...d.data() } as Challenge));
           const swept = await sweepChallengeExpirationsInFirestore(docs);
-          return swept.sort(
-            (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+          const sorted = swept.sort(sortCh);
+          return {
+            items: sorted,
+            versionTag: computeStaticVersionTag(sorted),
+          };
+        } catch (err) {
+          if (isTransientOrQuotaFirestoreError(err)) {
+            tripQuotaCircuit();
+          }
+          throw err;
+        }
+      },
+      fetchDelta: async (hw) => {
+        recordFirestoreRequest('challenges_delta');
+        try {
+          const colRef = collection(db!, 'challenges');
+          const [createdSnap, updatedSnap, expiredSnap] = await Promise.all([
+            getDocs(query(colRef, where('createdAt', '>', hw), limit(50))).catch(() => ({
+              docs: [],
+              size: 0,
+            })),
+            getDocs(query(colRef, where('updatedAt', '>', hw), limit(50))).catch(() => ({
+              docs: [],
+              size: 0,
+            })),
+            getDocs(query(colRef, where('expiredAt', '>', hw), limit(50))).catch(() => ({
+              docs: [],
+              size: 0,
+            })),
+          ]);
+          recordFirestoreReadDocs(
+            (createdSnap.docs?.length || 0) +
+              (updatedSnap.docs?.length || 0) +
+              (expiredSnap.docs?.length || 0)
           );
+          resetQuotaCircuit();
+          const deltaMap = new Map<string, Challenge>();
+          [...(createdSnap.docs || []), ...(updatedSnap.docs || []), ...(expiredSnap.docs || [])].forEach(
+            (d: any) => {
+              deltaMap.set(d.id, { id: d.id, ...d.data() } as Challenge);
+            }
+          );
+          const deltaList = Array.from(deltaMap.values());
+          const sweptDeltas =
+            deltaList.length > 0 ? await sweepChallengeExpirationsInFirestore(deltaList) : [];
+          return { items: sweptDeltas };
         } catch (err) {
           if (isTransientOrQuotaFirestoreError(err)) {
             tripQuotaCircuit();
@@ -1587,7 +1851,12 @@ export async function fetchChallengesFromFirestore(
         }
       },
     });
-    return res.data;
+
+    const { swept, needsServerSweep } = applyLocalChallengeStatusTick(outcome.data);
+    if (needsServerSweep.length > 0 && auth?.currentUser && isDeviceOnline()) {
+      void sweepChallengeExpirationsInFirestore(needsServerSweep).catch(() => {});
+    }
+    return swept;
   } catch (err) {
     if (isTransientOrQuotaFirestoreError(err)) {
       reportFirestoreError(err, 'fetchChallengesFromFirestore');
@@ -1699,7 +1968,8 @@ export async function sweepChallengeExpirationsInFirestore(challengesList?: Chal
 export async function saveChallengeToFirestore(challenge: Challenge): Promise<void> {
   if (!db || !challenge?.id) return;
   try {
-    const startIso = challenge.startDate || new Date().toISOString();
+    const nowIso = new Date().toISOString();
+    const startIso = challenge.startDate || nowIso;
     const isMaster = isMasterChallenge(challenge);
     const resolvedEnd = isMaster
       ? challenge.endDate || new Date(Date.parse(startIso) + 86400000).toISOString()
@@ -1709,6 +1979,7 @@ export async function saveChallengeToFirestore(challenge: Challenge): Promise<vo
       ...challenge,
       startDate: startIso,
       endDate: resolvedEnd,
+      updatedAt: nowIso,
       ...(isMaster
         ? {
             isMasterChallenge: true,
@@ -1721,6 +1992,7 @@ export async function saveChallengeToFirestore(challenge: Challenge): Promise<vo
     });
     await setDoc(cRef, sanitized, { merge: true });
     await patchChallengeInLocalCache({ ...challenge, ...sanitized } as Challenge).catch(() => {});
+    void bumpCatalogVersionInFirestore({ challengesUpdatedAt: nowIso });
   } catch (err) {
     console.warn('[Firestore] saveChallenge error:', err);
     throw err;
@@ -1794,6 +2066,7 @@ export async function updateChallengeDetailsInFirestore(
       ? 'UPCOMING'
       : updates.status || existing.status || 'ACTIVE';
 
+  const nowIso = new Date().toISOString();
   // Strictly omit protected Master/peerReview keys when regular Admin edits a standard challenge
   const updatePayload: Record<string, any> = stripUndefinedFields({
     title: cleanTitle,
@@ -1812,11 +2085,13 @@ export async function updateChallengeDetailsInFirestore(
     startDate: cleanStartIso,
     endDate: cleanEndIso,
     status: nextStatus,
+    updatedAt: nowIso,
   });
 
   await updateDoc(cRef, updatePayload);
   const updatedChallenge = { ...existing, ...updatePayload } as Challenge;
   await patchChallengeInLocalCache(updatedChallenge).catch(() => {});
+  void bumpCatalogVersionInFirestore({ challengesUpdatedAt: nowIso });
 
   // Best-effort immutable audit log entry for challenge edits (existing approved points remain preserved)
   const auditId = `aud_chal_edit_${challengeId}_${Date.now()}`;
@@ -1868,7 +2143,11 @@ export async function syncChallengePeerReviewModeInFirestore(
         await updateDoc(d.ref, updates).catch(() => {});
       })
     );
-    invalidateFirestoreCache('challenges');
+    await Promise.all([
+      markCategoryStale('challenges'),
+      markCategoryStale('peerQueueItems'),
+      markCategoryStale('adminSubmissions'),
+    ]).catch(() => {});
   } catch (err) {
     console.warn('[Firestore] syncChallengePeerReviewMode error:', err);
   }
@@ -1900,6 +2179,7 @@ export async function renewChallengeInFirestore(
       renewedAt: nowIso,
       renewedBy: adminUser?.email || adminUser?.id || 'admin',
       renewalCount: nextRenewalCount,
+      updatedAt: nowIso,
     };
 
     await setDoc(cRef, updated, { merge: true });
@@ -1919,6 +2199,7 @@ export async function renewChallengeInFirestore(
     });
 
     await patchChallengeInLocalCache(updated).catch(() => {});
+    void bumpCatalogVersionInFirestore({ challengesUpdatedAt: nowIso });
     return updated;
   } catch (err) {
     console.warn('[Firestore] renewChallenge error:', err);
@@ -1936,18 +2217,60 @@ export async function fetchPrizesFromFirestore(
 ): Promise<Prize[]> {
   if (!db) return [];
   try {
-    const res = await readOrFetchCategory<Prize[]>({
+    const sortPrizes = (a: Prize, b: Prize) =>
+      new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
+
+    const outcome = await runIncrementalSync<Prize>({
       category: 'prizes',
       force: bypassCache,
-      emptyIsValid: true,
-      fetcher: async () => {
+      reconcileIntervalMs: 12 * 60 * 60 * 1000,
+      sortBy: sortPrizes,
+      extractTimestamps: (p) => [p.updatedAt, p.createdAt],
+      checkVersionUnchanged: async (checkpoint) => {
+        if (!checkpoint.versionTag) return false;
+        const versions = await fetchCatalogVersionsFromFirestore(bypassCache);
+        return Boolean(versions?.prizesUpdatedAt && checkpoint.versionTag === versions.prizesUpdatedAt);
+      },
+      fetchFull: async () => {
         recordFirestoreRequest('prizes');
         try {
           const snap = await getDocs(query(collection(db!, 'prizes'), limit(200)));
+          recordFirestoreReadDocs(snap.size);
           resetQuotaCircuit();
-          return snap.docs
+          const items = snap.docs
             .map((d) => ({ id: d.id, ...d.data() } as Prize))
-            .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+            .sort(sortPrizes);
+          const versions = await fetchCatalogVersionsFromFirestore();
+          return {
+            items,
+            versionTag: versions?.prizesUpdatedAt || computeStaticVersionTag(items),
+          };
+        } catch (err) {
+          if (isTransientOrQuotaFirestoreError(err)) {
+            tripQuotaCircuit();
+          }
+          throw err;
+        }
+      },
+      fetchDelta: async (hw) => {
+        recordFirestoreRequest('prizes_delta');
+        try {
+          const colRef = collection(db!, 'prizes');
+          const [createdSnap, updatedSnap] = await Promise.all([
+            getDocs(query(colRef, where('createdAt', '>', hw), limit(50))).catch(() => ({
+              docs: [],
+            })),
+            getDocs(query(colRef, where('updatedAt', '>', hw), limit(50))).catch(() => ({
+              docs: [],
+            })),
+          ]);
+          recordFirestoreReadDocs((createdSnap.docs?.length || 0) + (updatedSnap.docs?.length || 0));
+          resetQuotaCircuit();
+          const map = new Map<string, Prize>();
+          [...(createdSnap.docs || []), ...(updatedSnap.docs || [])].forEach((d: any) => {
+            map.set(d.id, { id: d.id, ...d.data() } as Prize);
+          });
+          return { items: Array.from(map.values()) };
         } catch (err) {
           if (isTransientOrQuotaFirestoreError(err)) {
             tripQuotaCircuit();
@@ -1956,7 +2279,7 @@ export async function fetchPrizesFromFirestore(
         }
       },
     });
-    return res.data;
+    return outcome.data;
   } catch (err) {
     if (isTransientOrQuotaFirestoreError(err)) {
       reportFirestoreError(err, 'fetchPrizesFromFirestore');
@@ -1970,9 +2293,12 @@ export async function fetchPrizesFromFirestore(
 export async function savePrizeToFirestore(prize: Prize): Promise<void> {
   if (!db || !prize?.id) return;
   try {
+    const nowIso = new Date().toISOString();
+    const saved = { ...prize, updatedAt: nowIso };
     const pRef = doc(db, 'prizes', prize.id);
-    await setDoc(pRef, prize, { merge: true });
-    invalidateFirestoreCache('prizes');
+    await setDoc(pRef, saved, { merge: true });
+    await patchPrizeInLocalCache(saved).catch(() => {});
+    void bumpCatalogVersionInFirestore({ prizesUpdatedAt: nowIso });
   } catch (err) {
     console.warn('[Firestore] savePrize error:', err);
   }
@@ -2003,7 +2329,7 @@ async function enrichCommunityPostAuthors(
 
     if (missingAuthorIds.length > 0) {
       const resolvedAuthors = await Promise.all(
-        missingAuthorIds.map((uid) => getUserFromFirestore(uid).catch(() => null))
+        missingAuthorIds.map((uid) => getCachedPublicUserFromFirestore(uid).catch(() => null))
       );
       resolvedAuthors.forEach((u) => {
         if (!u) return;
@@ -2068,9 +2394,7 @@ export async function fetchCommunityPostsPageFromFirestore(options?: {
       );
       mainDocs = mainSnap.docs || [];
     } catch (err) {
-      const code = String((err as any)?.code || '').toLowerCase();
-      const msg = String((err as any)?.message || err || '').toLowerCase();
-      if (!isTransientOrQuotaFirestoreError(err) && (code === 'failed-precondition' || msg.includes('index'))) {
+      if (!isTransientOrQuotaFirestoreError(err) && isMissingIndexError(err)) {
         orderedQueryUsed = false;
         const fallbackSnap = await getDocs(query(collection(db!, 'communityPosts'), limit(pageSize + 1)));
         mainDocs = fallbackSnap.docs || [];
@@ -2080,6 +2404,7 @@ export async function fetchCommunityPostsPageFromFirestore(options?: {
     }
 
     const pinnedSnap = await pinnedPromise;
+    recordFirestoreReadDocs((pinnedSnap.docs?.length || 0) + mainDocs.length);
     const hasMore = orderedQueryUsed && mainDocs.length > pageSize;
     const pageMainDocs = hasMore ? mainDocs.slice(0, pageSize) : mainDocs;
     const lastCursor = hasMore && pageMainDocs.length > 0 ? pageMainDocs[pageMainDocs.length - 1] : null;
@@ -2099,43 +2424,113 @@ export async function fetchCommunityPostsPageFromFirestore(options?: {
   try {
     if (!cursor) {
       const cacheKey = `communityPosts_page1_${pageSize}`;
-      if (!bypassCache) {
-        const l2Cached = await getCachedCategory<{ posts: CommunityPost[]; hasMore?: boolean }>(
-          'connectPostsPage1'
-        );
-        if (l2Cached && l2Cached.freshness === 'fresh') {
-          const l1Cursor = fsValueCache.get('connectPostsPage1_cursor')?.value || null;
+      const l2Cached = await getCachedCategory<{ posts: CommunityPost[]; hasMore?: boolean }>(
+        'connectPostsPage1',
+        { allowExpired: true }
+      );
+      if (!bypassCache && l2Cached && l2Cached.freshness === 'fresh') {
+        const l1Cursor = fsValueCache.get('connectPostsPage1_cursor')?.value || null;
+        return {
+          posts: l2Cached.data.posts || [],
+          lastCursor: l1Cursor,
+          hasMore: Boolean(l2Cached.data.hasMore),
+        };
+      }
+      if (!isDeviceOnline() && l2Cached?.data?.posts?.length) {
+        return {
+          posts: l2Cached.data.posts,
+          lastCursor: null,
+          hasMore: Boolean(l2Cached.data.hasMore),
+        };
+      }
+
+      if (bypassCache) {
+        fsValueCache.delete(cacheKey);
+      }
+
+      try {
+        const checkpoint = await getSyncCheckpoint('connectPostsPage1');
+        const lastReconcileMs = checkpoint?.lastFullReconcileAt
+          ? Date.parse(checkpoint.lastFullReconcileAt)
+          : 0;
+        const canDeltaSyncPosts =
+          Boolean(l2Cached?.data?.posts?.length) &&
+          Boolean(checkpoint?.highWaterTimestamp) &&
+          Number.isFinite(lastReconcileMs) &&
+          Date.now() - lastReconcileMs < 20 * 60 * 1000;
+
+        if (canDeltaSyncPosts && checkpoint?.highWaterTimestamp && l2Cached?.data?.posts) {
+          recordFirestoreRequest('communityPosts_delta');
+          const deltaSnap = await getDocs(
+            query(
+              collection(db!, 'communityPosts'),
+              where('createdAt', '>', checkpoint.highWaterTimestamp),
+              orderBy('createdAt', 'desc'),
+              limit(25)
+            )
+          );
+          recordFirestoreReadDocs(deltaSnap.size);
+          resetQuotaCircuit();
+
+          const rawDeltas = deltaSnap.docs.map((d) => ({ id: d.id, ...d.data() } as CommunityPost));
+          const enrichedDeltas =
+            rawDeltas.length > 0 ? await enrichCommunityPostAuthors(rawDeltas) : [];
+          const mergedPosts =
+            enrichedDeltas.length > 0
+              ? mergeCommunityPostsPage(l2Cached.data.posts, enrichedDeltas).slice(0, 40)
+              : l2Cached.data.posts;
+
+          let nextHw = checkpoint.highWaterTimestamp;
+          for (const p of mergedPosts) {
+            if (p.createdAt && Date.parse(p.createdAt) > Date.parse(nextHw || '')) {
+              nextHw = p.createdAt;
+            }
+          }
+
+          await setCachedCategory('connectPostsPage1', {
+            posts: mergedPosts,
+            hasMore: Boolean(l2Cached.data.hasMore),
+          }).catch(() => {});
+          await commitSyncCheckpoint('connectPostsPage1', {
+            highWaterTimestamp: nextHw,
+            itemCount: mergedPosts.length,
+          });
+
           return {
-            posts: l2Cached.data.posts || [],
-            lastCursor: l1Cursor,
+            posts: mergedPosts,
+            lastCursor: fsValueCache.get('connectPostsPage1_cursor')?.value || null,
             hasMore: Boolean(l2Cached.data.hasMore),
           };
         }
-      } else {
-        fsValueCache.delete(cacheKey);
-        fsValueCache.delete('connectPostsPage1_cursor');
-      }
-      try {
+
         const pageResult = await cachedFirestoreRead(cacheKey, runPage1);
         fsValueCache.set('connectPostsPage1_cursor', {
           value: pageResult.lastCursor || null,
           expiresAt: Date.now() + FS_CACHE_TTL_MS,
         });
+        const topPosts = (pageResult.posts || []).slice(0, 40);
+        let maxCreatedAt = '';
+        for (const p of topPosts) {
+          if (p.createdAt && (!maxCreatedAt || Date.parse(p.createdAt) > Date.parse(maxCreatedAt))) {
+            maxCreatedAt = p.createdAt;
+          }
+        }
         await setCachedCategory('connectPostsPage1', {
-          posts: (pageResult.posts || []).slice(0, 40),
+          posts: topPosts,
           hasMore: pageResult.hasMore,
         }).catch(() => {});
+        await commitSyncCheckpoint('connectPostsPage1', {
+          highWaterTimestamp: maxCreatedAt || new Date().toISOString(),
+          lastFullReconcileAt: new Date().toISOString(),
+          itemCount: topPosts.length,
+        });
         return pageResult;
       } catch (fetchErr) {
-        const staleL2 = await getCachedCategory<{ posts: CommunityPost[]; hasMore?: boolean }>(
-          'connectPostsPage1',
-          { allowExpired: true }
-        );
-        if (staleL2 && Array.isArray(staleL2.data?.posts) && staleL2.data.posts.length > 0) {
+        if (l2Cached && Array.isArray(l2Cached.data?.posts) && l2Cached.data.posts.length > 0) {
           return {
-            posts: staleL2.data.posts,
+            posts: l2Cached.data.posts,
             lastCursor: null,
-            hasMore: Boolean(staleL2.data.hasMore),
+            hasMore: Boolean(l2Cached.data.hasMore),
           };
         }
         throw fetchErr;
@@ -2151,6 +2546,7 @@ export async function fetchCommunityPostsPageFromFirestore(options?: {
         limit(pageSize + 1)
       )
     );
+    recordFirestoreReadDocs(nextSnap.size);
     resetQuotaCircuit();
     const docs = nextSnap.docs || [];
     const hasMore = docs.length > pageSize;
@@ -2261,7 +2657,13 @@ export async function togglePinInFirestore(
     }
 
     await updateDoc(postRef, updatePayload);
-    invalidateFirestoreCache('communityPosts');
+    await patchCommunityPostPinInLocalCache(
+      postId,
+      isPinned,
+      updatePayload.pinnedAt,
+      updatePayload.pinnedBy
+    ).catch(() => {});
+    fsValueCache.delete('communityPosts_page1_' + CONNECT_FEED_PAGE_SIZE);
     return true;
   } catch (err) {
     console.warn('[Firestore] togglePinInFirestore error:', err);
@@ -2283,15 +2685,51 @@ export async function deleteCommunityPostFromFirestore(postId: string): Promise<
   }
 }
 
-export async function fetchPostCommentsFromFirestore(postId: string): Promise<ConnectComment[]> {
+export async function fetchPostCommentsFromFirestore(
+  postId: string,
+  bypassCache = false
+): Promise<ConnectComment[]> {
   if (!db || !postId) return [];
   try {
-    const snap = await getDocs(
-      query(collection(db, 'communityPosts', postId, 'comments'), limit(150))
-    );
-    return snap.docs
-      .map((d) => ({ id: d.id, postId, ...d.data() } as ConnectComment))
-      .sort((a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime());
+    const sortComments = (a: ConnectComment, b: ConnectComment) =>
+      new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime();
+
+    const outcome = await runIncrementalSync<ConnectComment>({
+      category: 'postComments',
+      subKey: postId,
+      force: bypassCache,
+      reconcileIntervalMs: 30 * 60 * 1000,
+      sortBy: sortComments,
+      extractTimestamps: (c) => [c.createdAt],
+      fetchFull: async () => {
+        recordFirestoreRequest(`postComments_${postId}`);
+        const snap = await getDocs(
+          query(collection(db!, 'communityPosts', postId, 'comments'), limit(150))
+        );
+        recordFirestoreReadDocs(snap.size);
+        resetQuotaCircuit();
+        const items = snap.docs
+          .map((d) => ({ id: d.id, postId, ...d.data() } as ConnectComment))
+          .sort(sortComments);
+        return { items };
+      },
+      fetchDelta: async (hw) => {
+        recordFirestoreRequest(`postComments_delta_${postId}`);
+        const snap = await getDocs(
+          query(
+            collection(db!, 'communityPosts', postId, 'comments'),
+            where('createdAt', '>', hw),
+            limit(50)
+          )
+        );
+        recordFirestoreReadDocs(snap.size);
+        resetQuotaCircuit();
+        return {
+          items: snap.docs.map((d) => ({ id: d.id, postId, ...d.data() } as ConnectComment)),
+        };
+      },
+    });
+    return outcome.data;
   } catch (err) {
     warnFirestore('fetchPostComments error', err);
     return [];
@@ -2316,7 +2754,8 @@ export async function addPostCommentInFirestore(
   ) as ConnectComment;
 
   await setDoc(commentRef, cleanComment);
-  invalidateFirestoreCache('communityPosts');
+  await patchPostCommentInLocalCache(postId, cleanComment).catch(() => {});
+  fsValueCache.delete('communityPosts_page1_' + CONNECT_FEED_PAGE_SIZE);
   return cleanComment;
 }
 
@@ -2327,7 +2766,8 @@ export async function deletePostCommentInFirestore(
   if (!db || !postId || !commentId) return false;
   try {
     await deleteDoc(doc(db, 'communityPosts', postId, 'comments', commentId));
-    invalidateFirestoreCache('communityPosts');
+    await removePostCommentFromLocalCache(postId, commentId).catch(() => {});
+    fsValueCache.delete('communityPosts_page1_' + CONNECT_FEED_PAGE_SIZE);
     return true;
   } catch (err) {
     console.warn('[Firestore] deletePostComment error:', err);
@@ -2342,11 +2782,34 @@ export async function deletePostCommentInFirestore(
 export async function saveSettingToFirestore(key: string, data: any): Promise<void> {
   if (!db || !key) return;
   try {
+    const nowIso = new Date().toISOString();
+    const payload = stripOversizedDataUrls({ ...(data || {}), updatedAt: nowIso });
     const sRef = doc(db, 'settings', key);
-    await setDoc(sRef, stripOversizedDataUrls(data || {}), { merge: true });
-    invalidateFirestoreCache(key);
-    if (key === 'orgProfile') await invalidateCachedCategory('orgProfile');
-    if (key === 'impactSettings' || key === 'impact') await invalidateCachedCategory('impactSettings');
+    await setDoc(sRef, payload, { merge: true });
+    for (const k of Array.from(fsValueCache.keys())) {
+      if (k.startsWith(key)) fsValueCache.delete(k);
+    }
+    if (key === 'orgProfile') {
+      const mergedOrg = { ...DEFAULT_ORGANIZATION_PROFILE, ...payload } as OrganizationProfile;
+      await setCachedCategory('orgProfile', mergedOrg).catch(() => {});
+      await commitSyncCheckpoint('orgProfile', {
+        versionTag: nowIso,
+        highWaterTimestamp: nowIso,
+        lastFullReconcileAt: nowIso,
+        itemCount: 1,
+      }).catch(() => {});
+      void bumpCatalogVersionInFirestore({ orgProfileUpdatedAt: nowIso });
+    }
+    if (key === 'impactSettings' || key === 'impact') {
+      await setCachedCategory('impactSettings', payload).catch(() => {});
+      await commitSyncCheckpoint('impactSettings', {
+        versionTag: nowIso,
+        highWaterTimestamp: nowIso,
+        lastFullReconcileAt: nowIso,
+        itemCount: 1,
+      }).catch(() => {});
+      void bumpCatalogVersionInFirestore({ impactSettingsUpdatedAt: nowIso });
+    }
   } catch (err) {
     warnFirestore('saveSetting error', err);
   }
@@ -2386,6 +2849,29 @@ export async function fetchOrgProfileFromFirestore(
 ): Promise<OrganizationProfile> {
   if (!db) return DEFAULT_ORGANIZATION_PROFILE;
   try {
+    const cached = await getCachedCategory<OrganizationProfile>('orgProfile', {
+      allowExpired: true,
+    });
+    if (cached && cached.freshness === 'fresh' && !bypassCache) {
+      return cached.data;
+    }
+    if (cached && isDeviceOnline()) {
+      const [checkpoint, versions] = await Promise.all([
+        getSyncCheckpoint('orgProfile'),
+        fetchCatalogVersionsFromFirestore(bypassCache),
+      ]);
+      if (
+        versions?.orgProfileUpdatedAt &&
+        checkpoint?.versionTag &&
+        checkpoint.versionTag === versions.orgProfileUpdatedAt
+      ) {
+        await touchCachedCategoryFreshness('orgProfile');
+        await commitSyncCheckpoint('orgProfile', { itemCount: 1 });
+        recordStaticVersionSkip();
+        return cached.data;
+      }
+    }
+
     const res = await readOrFetchCategory<OrganizationProfile>({
       category: 'orgProfile',
       force: bypassCache,
@@ -2394,8 +2880,10 @@ export async function fetchOrgProfileFromFirestore(
         recordFirestoreRequest('orgProfile');
         try {
           const snap = await getDoc(doc(db!, 'settings', 'orgProfile'));
+          recordFirestoreReadDocs(1);
           resetQuotaCircuit();
           const profile = snap.exists() ? (snap.data() as Partial<OrganizationProfile>) : null;
+          let resolved: OrganizationProfile = DEFAULT_ORGANIZATION_PROFILE;
           if (profile && profile.orgName) {
             const cleanLogo =
               typeof profile.logoUrl === 'string' &&
@@ -2403,13 +2891,23 @@ export async function fetchOrgProfileFromFirestore(
               !profile.logoUrl.trim().startsWith('blob:')
                 ? profile.logoUrl.trim()
                 : DEFAULT_ORGANIZATION_PROFILE.logoUrl;
-            return {
+            resolved = {
               ...DEFAULT_ORGANIZATION_PROFILE,
               ...profile,
               logoUrl: cleanLogo,
             };
           }
-          return DEFAULT_ORGANIZATION_PROFILE;
+          const versions = await fetchCatalogVersionsFromFirestore();
+          await commitSyncCheckpoint('orgProfile', {
+            versionTag:
+              versions?.orgProfileUpdatedAt ||
+              resolved.updatedAt ||
+              computeStaticVersionTag(resolved),
+            highWaterTimestamp: resolved.updatedAt || new Date().toISOString(),
+            lastFullReconcileAt: new Date().toISOString(),
+            itemCount: 1,
+          });
+          return resolved;
         } catch (err) {
           if (isTransientOrQuotaFirestoreError(err)) {
             tripQuotaCircuit();
@@ -2435,31 +2933,79 @@ export async function fetchOrgProfileFromFirestore(
 
 export async function fetchAdminSubmissionsFromFirestore(
   statusFilter?: string,
-  throwOnError = false
+  throwOnError = false,
+  bypassCache = false
 ): Promise<ProofSubmission[]> {
   if (!db) return [];
+  const adminUid = auth?.currentUser?.uid || 'admin';
+  const sortSubs = (a: ProofSubmission, b: ProofSubmission) =>
+    new Date(b.submittedAt || 0).getTime() - new Date(a.submittedAt || 0).getTime();
+
   try {
-    let snap;
-    if (statusFilter && statusFilter !== 'ALL') {
-      try {
-        snap = await getDocs(
-          query(collection(db, 'submissions'), where('status', '==', statusFilter), limit(200))
-        );
-      } catch (errFilter) {
-        console.warn('[Firestore] Status query failed, falling back to bounded collection read:', errFilter);
-        snap = await getDocs(query(collection(db, 'submissions'), limit(200)));
-      }
-    } else {
-      snap = await getDocs(query(collection(db, 'submissions'), limit(200)));
-    }
+    const outcome = await runIncrementalSync<ProofSubmission>({
+      category: 'adminSubmissions',
+      uid: adminUid,
+      force: bypassCache,
+      reconcileIntervalMs: 2 * 60 * 60 * 1000,
+      sortBy: sortSubs,
+      extractTimestamps: (s) => [s.reviewedAt, s.editedAt, s.submittedAt],
+      fetchFull: async () => {
+        recordFirestoreRequest('adminSubmissions');
+        try {
+          const snap = await getDocs(query(collection(db!, 'submissions'), limit(250)));
+          recordFirestoreReadDocs(snap.size);
+          resetQuotaCircuit();
+          const items = snap.docs
+            .map((d) => ({ id: d.id, ...d.data() } as ProofSubmission))
+            .sort(sortSubs);
+          return { items };
+        } catch (err) {
+          if (isTransientOrQuotaFirestoreError(err)) {
+            tripQuotaCircuit();
+          }
+          throw err;
+        }
+      },
+      fetchDelta: async (hw) => {
+        recordFirestoreRequest('adminSubmissions_delta');
+        try {
+          const colRef = collection(db!, 'submissions');
+          const [subSnap, revSnap, editSnap] = await Promise.all([
+            getDocs(query(colRef, where('submittedAt', '>', hw), limit(80))).catch(() => ({
+              docs: [],
+            })),
+            getDocs(query(colRef, where('reviewedAt', '>', hw), limit(80))).catch(() => ({
+              docs: [],
+            })),
+            getDocs(query(colRef, where('editedAt', '>', hw), limit(50))).catch(() => ({
+              docs: [],
+            })),
+          ]);
+          recordFirestoreReadDocs(
+            (subSnap.docs?.length || 0) + (revSnap.docs?.length || 0) + (editSnap.docs?.length || 0)
+          );
+          resetQuotaCircuit();
+          const deltaMap = new Map<string, ProofSubmission>();
+          [...(subSnap.docs || []), ...(revSnap.docs || []), ...(editSnap.docs || [])].forEach(
+            (d: any) => {
+              deltaMap.set(d.id, { id: d.id, ...d.data() } as ProofSubmission);
+            }
+          );
+          return { items: Array.from(deltaMap.values()) };
+        } catch (err) {
+          if (isTransientOrQuotaFirestoreError(err)) {
+            tripQuotaCircuit();
+          }
+          throw err;
+        }
+      },
+    });
 
-    let results = snap.docs.map((d) => ({ id: d.id, ...d.data() } as ProofSubmission));
-
+    let results = outcome.data;
     if (statusFilter && statusFilter !== 'ALL') {
       results = results.filter((s) => s.status === statusFilter);
     }
-
-    return results.sort((a, b) => new Date(b.submittedAt || 0).getTime() - new Date(a.submittedAt || 0).getTime());
+    return results;
   } catch (err) {
     if (isTransientOrQuotaFirestoreError(err)) {
       reportFirestoreError(err, 'fetchAdminSubmissionsFromFirestore');
@@ -2945,10 +3491,21 @@ export async function reviewSubmissionInFirestore(
       });
     }
 
-    invalidateFirestoreCache('userSubmissions_');
-    invalidateFirestoreCache('peerReviewQueue_');
-    invalidateFirestoreCache('leaderboard');
-    invalidateFirestoreCache('registeredUsers');
+    if (finalSubmission?.userId) {
+      await patchUserSubmissionInLocalCache(finalSubmission.userId, finalSubmission).catch(() => {});
+    }
+    const reviewerUid = auth?.currentUser?.uid || reviewerUser?.id;
+    if (reviewerUid && finalSubmission) {
+      await patchAdminSubmissionInLocalCache(reviewerUid, finalSubmission).catch(() => {});
+    }
+    fsValueCache.delete('leaderboard');
+    await Promise.all([
+      markCategoryStale('userSubmissions', { uid: finalSubmission?.userId }),
+      markCategoryStale('peerQueueItems'),
+      markCategoryStale('rankings'),
+      markCategoryStale('registeredUsers'),
+      markCategoryStale('systemStats'),
+    ]).catch(() => {});
 
     return {
       success: true,
@@ -3290,7 +3847,7 @@ export async function fetchPeerReviewQueueFromFirestore(
 
     if (missingOwnerIds.length > 0) {
       const owners = await Promise.all(
-        missingOwnerIds.map((uid) => getUserFromFirestore(uid).catch(() => null))
+        missingOwnerIds.map((uid) => getCachedPublicUserFromFirestore(uid).catch(() => null))
       );
       owners.forEach((u) => {
         if (!u) return;
@@ -3960,10 +4517,17 @@ export async function submitPeerReviewInFirestore(
     });
   }
 
-  invalidateFirestoreCache('userSubmissions_');
-  invalidateFirestoreCache('peerReviewQueue_');
-  invalidateFirestoreCache('leaderboard');
-  invalidateFirestoreCache('registeredUsers');
+  if (updatedTargetSub?.userId) {
+    await patchUserSubmissionInLocalCache(updatedTargetSub.userId, updatedTargetSub).catch(() => {});
+  }
+  fsValueCache.delete(`peerReviewQueue_${reviewerUid}`);
+  fsValueCache.delete('leaderboard');
+  await Promise.all([
+    markCategoryStale('userSubmissions', { uid: updatedTargetSub?.userId }),
+    markCategoryStale('peerQueueItems', { uid: reviewerUid }),
+    markCategoryStale('rankings'),
+    markCategoryStale('registeredUsers'),
+  ]).catch(() => {});
 
   return {
     submission: updatedTargetSub,
@@ -4137,8 +4701,15 @@ export async function editSubmissionInFirestore(
     };
   });
 
-  invalidateFirestoreCache('userSubmissions_');
-  invalidateFirestoreCache('peerReviewQueue_');
+  if (txRes.submission) {
+    await patchUserSubmissionInLocalCache(ownerUid, txRes.submission).catch(() => {});
+  }
+  fsValueCache.delete(`peerReviewQueue_${ownerUid}`);
+  await Promise.all([
+    markCategoryStale('peerQueueItems', { uid: ownerUid }),
+    markCategoryStale('adminSubmissions'),
+    markCategoryStale('rankings'),
+  ]).catch(() => {});
 
   return {
     ...txRes,
@@ -4149,17 +4720,56 @@ export async function editSubmissionInFirestore(
   };
 }
 
-export async function fetchRegisteredUsersFromFirestore(throwOnError = false): Promise<User[]> {
+export async function fetchRegisteredUsersFromFirestore(
+  throwOnError = false,
+  bypassCache = false
+): Promise<User[]> {
   if (!db) return [];
   if (auth && !auth.currentUser) {
     return [];
   }
   try {
-    return await cachedFirestoreRead('registeredUsers', async () => {
-      const q = query(collection(db!, 'users'), limit(300));
-      const snap = await getDocs(q);
-      return snap.docs.map((d) => ({ id: d.id, ...d.data() } as User));
+    const outcome = await runIncrementalSync<User>({
+      category: 'registeredUsers',
+      force: bypassCache,
+      reconcileIntervalMs: 6 * 60 * 60 * 1000,
+      extractTimestamps: (u) => [u.updatedAt, u.createdAt],
+      fetchFull: async () => {
+        recordFirestoreRequest('registeredUsers');
+        try {
+          const snap = await getDocs(query(collection(db!, 'users'), limit(300)));
+          recordFirestoreReadDocs(snap.size);
+          resetQuotaCircuit();
+          return {
+            items: snap.docs.map((d) => ({ id: d.id, ...d.data() } as User)),
+          };
+        } catch (err) {
+          if (isTransientOrQuotaFirestoreError(err)) {
+            tripQuotaCircuit();
+          }
+          throw err;
+        }
+      },
+      fetchDelta: async (hw) => {
+        recordFirestoreRequest('registeredUsers_delta');
+        try {
+          const snap = await getDocs(
+            query(collection(db!, 'users'), where('updatedAt', '>', hw), limit(100))
+          );
+          recordFirestoreReadDocs(snap.size);
+          resetQuotaCircuit();
+          return {
+            items: snap.docs.map((d) => ({ id: d.id, ...d.data() } as User)),
+          };
+        } catch (err) {
+          if (isTransientOrQuotaFirestoreError(err)) {
+            tripQuotaCircuit();
+          }
+          throw err;
+        }
+      },
     });
+    return outcome.data;
   } catch (err) {
     if (isTransientOrQuotaFirestoreError(err)) {
       reportFirestoreError(err, 'fetchRegisteredUsersFromFirestore');
@@ -4181,7 +4791,7 @@ export async function deleteChallengeFromFirestore(id: string): Promise<void> {
       await Promise.all(groupsSnap.docs.map((d) => deleteDoc(d.ref).catch(() => {})));
     }
     await removeChallengeFromLocalCache(id).catch(() => {});
-    invalidateFirestoreCache('challenges');
+    void bumpCatalogVersionInFirestore({ challengesUpdatedAt: new Date().toISOString() });
   } catch (err) {
     console.warn('[Firestore] deleteChallenge error:', err);
   }
@@ -4191,17 +4801,24 @@ export async function deletePrizeFromFirestore(id: string): Promise<void> {
   if (!db || !id) return;
   try {
     await deleteDoc(doc(db, 'prizes', id));
-    invalidateFirestoreCache('prizes');
+    await removePrizeFromLocalCache(id).catch(() => {});
+    void bumpCatalogVersionInFirestore({ prizesUpdatedAt: new Date().toISOString() });
   } catch (err) {
     console.warn('[Firestore] deletePrize error:', err);
   }
 }
 
-export async function fetchLeaderboardFromFirestore(throwOnError = false): Promise<LeaderboardEntry[]> {
+export async function fetchLeaderboardFromFirestore(
+  throwOnError = false,
+  bypassCache = false
+): Promise<LeaderboardEntry[]> {
   if (!db || getCurrentFirestoreServiceStatus()?.isQuota) return [];
   try {
+    if (bypassCache) {
+      fsValueCache.delete('leaderboard');
+    }
     return await cachedFirestoreRead('leaderboard', async () => {
-      const users = await fetchRegisteredUsersFromFirestore(true);
+      const users = await fetchRegisteredUsersFromFirestore(true, bypassCache);
       return users
         .filter((u) => (u.verifiedPoints || 0) > 0 || (u.verifiedActionsCount || 0) > 0)
         .sort((a, b) => (b.verifiedPoints || 0) - (a.verifiedPoints || 0))
@@ -4603,7 +5220,7 @@ export async function removeAdminFromFirestore(
  * Authoritative System Stats Calculator directly from live Firestore collections.
  * Guarantees that System Stats ALWAYS work on static Vercel, offline/online, or hybrid environments.
  */
-export async function fetchSystemStatsFromFirestore(): Promise<SystemStats> {
+export async function fetchSystemStatsFromFirestore(bypassCache = false): Promise<SystemStats> {
   const defaultStats: SystemStats = {
     registeredUsersCount: 0,
     pendingSubmissionsCount: 0,
@@ -4620,76 +5237,78 @@ export async function fetchSystemStatsFromFirestore(): Promise<SystemStats> {
   if (!db) return defaultStats;
 
   try {
-    const [usersSnap, subsSnap, challengesList, prizesList] = await Promise.all([
-      getDocs(query(collection(db, 'users'), limit(300))).catch(() => ({ docs: [] })),
-      getDocs(query(collection(db, 'submissions'), limit(300))).catch(() => ({ docs: [] })),
-      fetchChallengesFromFirestore().catch(() => [] as Challenge[]),
-      fetchPrizesFromFirestore().catch(() => [] as Prize[]),
-    ]);
+    const res = await readOrFetchCategory<SystemStats>({
+      category: 'systemStats',
+      force: bypassCache,
+      fetcher: async () => {
+        const [users, submissions, challenges, prizes] = await Promise.all([
+          fetchRegisteredUsersFromFirestore(false, bypassCache).catch(() => [] as User[]),
+          fetchAdminSubmissionsFromFirestore('ALL', false, bypassCache).catch(
+            () => [] as ProofSubmission[]
+          ),
+          fetchChallengesFromFirestore(false, bypassCache).catch(() => [] as Challenge[]),
+          fetchPrizesFromFirestore(false, bypassCache).catch(() => [] as Prize[]),
+        ]);
 
-    const users = (usersSnap.docs || []).map((d) => d.data());
-    const submissions = (subsSnap.docs || []).map((d) => d.data());
-    const challenges = challengesList;
-    const prizes = prizesList;
+        const registeredUsersCount = users.length;
+        const pendingSubmissionsCount = submissions.filter((s) => s.status === 'PENDING').length;
+        const approvedSubmissions = submissions.filter((s) => s.status === 'APPROVED');
+        const approvedSubmissionsCount = approvedSubmissions.length;
+        const rejectedSubmissionsCount = submissions.filter((s) => s.status === 'REJECTED').length;
 
-    const registeredUsersCount = users.length;
-    const pendingSubmissionsCount = submissions.filter((s) => s.status === 'PENDING').length;
-    const approvedSubmissions = submissions.filter((s) => s.status === 'APPROVED');
-    const approvedSubmissionsCount = approvedSubmissions.length;
-    const rejectedSubmissionsCount = submissions.filter((s) => s.status === 'REJECTED').length;
+        const bagsFromSubmissions = approvedSubmissions.reduce(
+          (sum, s) => sum + (Number(s.bagsAvoided) || 0),
+          0
+        );
+        const bagsFromUsers = users.reduce(
+          (sum, u) => sum + (Number(u.verifiedBagsAvoided) || 0),
+          0
+        );
+        const totalVerifiedBagsAvoided = Math.max(bagsFromSubmissions, bagsFromUsers);
 
-    // Aggregate bags avoided from approved submissions, with fallback to aggregated user profile tallies
-    const bagsFromSubmissions = approvedSubmissions.reduce(
-      (sum, s) => sum + (Number(s.bagsAvoided) || 0),
-      0
-    );
-    const bagsFromUsers = users.reduce(
-      (sum, u) => sum + (Number(u.verifiedBagsAvoided) || 0),
-      0
-    );
-    const totalVerifiedBagsAvoided = Math.max(bagsFromSubmissions, bagsFromUsers);
+        const co2MinGramsFromSubmissions = approvedSubmissions.reduce(
+          (sum, s) => sum + (Number(s.co2eGramsMin) || 0),
+          0
+        );
+        const co2MaxGramsFromSubmissions = approvedSubmissions.reduce(
+          (sum, s) => sum + (Number(s.co2eGramsMax) || 0),
+          0
+        );
+        const co2MinGramsFromUsers = users.reduce(
+          (sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMin) || 0),
+          0
+        );
+        const co2MaxGramsFromUsers = users.reduce(
+          (sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMax) || 0),
+          0
+        );
 
-    // Aggregate CO2e avoided from approved submissions
-    const co2MinGramsFromSubmissions = approvedSubmissions.reduce(
-      (sum, s) => sum + (Number(s.co2eGramsMin) || 0),
-      0
-    );
-    const co2MaxGramsFromSubmissions = approvedSubmissions.reduce(
-      (sum, s) => sum + (Number(s.co2eGramsMax) || 0),
-      0
-    );
-    const co2MinGramsFromUsers = users.reduce(
-      (sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMin) || 0),
-      0
-    );
-    const co2MaxGramsFromUsers = users.reduce(
-      (sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMax) || 0),
-      0
-    );
+        const totalCo2MinGrams = Math.max(co2MinGramsFromSubmissions, co2MinGramsFromUsers);
+        const totalCo2MaxGrams = Math.max(co2MaxGramsFromSubmissions, co2MaxGramsFromUsers);
 
-    const totalCo2MinGrams = Math.max(co2MinGramsFromSubmissions, co2MinGramsFromUsers);
-    const totalCo2MaxGrams = Math.max(co2MaxGramsFromSubmissions, co2MaxGramsFromUsers);
+        const totalVerifiedActions = Math.max(
+          approvedSubmissionsCount,
+          users.reduce((sum, u) => sum + (Number(u.verifiedActionsCount) || 0), 0)
+        );
 
-    const totalVerifiedActions = Math.max(
-      approvedSubmissionsCount,
-      users.reduce((sum, u) => sum + (Number(u.verifiedActionsCount) || 0), 0)
-    );
+        const activeChallengesCount = challenges.filter((c) => c.status === 'ACTIVE').length;
+        const activePrizesCount = prizes.filter((p) => p.status === 'ACTIVE').length;
 
-    const activeChallengesCount = challenges.filter((c) => c.status === 'ACTIVE').length;
-    const activePrizesCount = prizes.filter((p) => p.status === 'ACTIVE').length;
-
-    return {
-      registeredUsersCount,
-      pendingSubmissionsCount,
-      approvedSubmissionsCount,
-      rejectedSubmissionsCount,
-      totalVerifiedActions,
-      totalVerifiedBagsAvoided,
-      totalCo2eAvoidedKgMin: Number((totalCo2MinGrams / 1000).toFixed(2)),
-      totalCo2eAvoidedKgMax: Number((totalCo2MaxGrams / 1000).toFixed(2)),
-      activeChallengesCount,
-      activePrizesCount,
-    };
+        return {
+          registeredUsersCount,
+          pendingSubmissionsCount,
+          approvedSubmissionsCount,
+          rejectedSubmissionsCount,
+          totalVerifiedActions,
+          totalVerifiedBagsAvoided,
+          totalCo2eAvoidedKgMin: Number((totalCo2MinGrams / 1000).toFixed(2)),
+          totalCo2eAvoidedKgMax: Number((totalCo2MaxGrams / 1000).toFixed(2)),
+          activeChallengesCount,
+          activePrizesCount,
+        };
+      },
+    });
+    return res.data;
   } catch (err) {
     console.warn('[Firestore] fetchSystemStats error:', err);
     return defaultStats;
@@ -4715,9 +5334,9 @@ function normalizeNotificationReadState(
   return notif;
 }
 
-function emitNotificationsChangedEvent(): void {
+function emitNotificationsChangedEvent(kind: 'created' | 'read' = 'created'): void {
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-    window.dispatchEvent(new CustomEvent('areuse:notifications-changed'));
+    window.dispatchEvent(new CustomEvent('areuse:notifications-changed', { detail: { kind } }));
   }
 }
 
@@ -4749,7 +5368,7 @@ export async function createNotificationInFirestore(notification: AppNotificatio
       ...(notification.userId === 'ALL' && !notification.readBy ? { readBy: [] } : {}),
     });
     await setDoc(notifRef, cleanPayload, { merge: true });
-    emitNotificationsChangedEvent();
+    emitNotificationsChangedEvent('created');
 
     // Best-effort server FCM dispatch for phone/background tray delivery
     import('../api')
@@ -4781,46 +5400,94 @@ export async function fetchUserNotificationsFromFirestore(
     new Set([userId, firebaseUid, auth?.currentUser?.uid].filter((v): v is string => Boolean(v && v.trim())))
   );
   if (candidateIds.length === 0) return [];
+  const primaryUid = candidateIds[0];
+
+  const sortNotifs = (a: AppNotification, b: AppNotification) =>
+    new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
+
+  const fetchAllNotifs = async () => {
+    recordFirestoreRequest(`notifications_${primaryUid}`);
+    try {
+      const notifCol = collection(db!, 'notifications');
+      const queries = [
+        getDocs(query(notifCol, where('userId', '==', 'ALL'), limit(25))).catch(() => ({ docs: [] })),
+        ...candidateIds.map((uid) =>
+          getDocs(query(notifCol, where('userId', '==', uid), limit(25))).catch(() => ({ docs: [] }))
+        ),
+      ];
+
+      const snaps = await Promise.all(queries);
+      let readCount = 0;
+      const map = new Map<string, AppNotification>();
+      for (const snap of snaps) {
+        readCount += snap.docs?.length || 0;
+        for (const d of snap.docs || []) {
+          const raw = { id: d.id, ...d.data() } as AppNotification;
+          map.set(d.id, normalizeNotificationReadState(raw, candidateIds));
+        }
+      }
+      recordFirestoreReadDocs(readCount);
+      resetQuotaCircuit();
+
+      return Array.from(map.values()).sort(sortNotifs);
+    } catch (err) {
+      if (isTransientOrQuotaFirestoreError(err)) {
+        tripQuotaCircuit();
+      }
+      throw err;
+    }
+  };
 
   try {
-    const res = await readOrFetchCategory<AppNotification[]>({
+    const outcome = await runIncrementalSync<AppNotification>({
       category: 'notifications',
-      uid: candidateIds[0],
+      uid: primaryUid,
       force: bypassCache,
-      emptyIsValid: true,
-      fetcher: async () => {
-        recordFirestoreRequest(`notifications_${candidateIds[0]}`);
-        try {
-          const notifCol = collection(db!, 'notifications');
-          const queries = [
-            getDocs(query(notifCol, where('userId', '==', 'ALL'), limit(25))).catch(() => ({ docs: [] })),
-            ...candidateIds.map((uid) =>
-              getDocs(query(notifCol, where('userId', '==', uid), limit(25))).catch(() => ({ docs: [] }))
-            ),
-          ];
-
-          const snaps = await Promise.all(queries);
-          resetQuotaCircuit();
-          const map = new Map<string, AppNotification>();
-          for (const snap of snaps) {
-            for (const d of snap.docs || []) {
-              const raw = { id: d.id, ...d.data() } as AppNotification;
-              map.set(d.id, normalizeNotificationReadState(raw, candidateIds));
+      reconcileIntervalMs: 2 * 60 * 60 * 1000,
+      maxItems: 80,
+      sortBy: sortNotifs,
+      extractTimestamps: (n) => [n.createdAt],
+      fetchFull: async () => ({ items: await fetchAllNotifs() }),
+      fetchDelta: async (hw, _existingItems, checkpoint) => {
+        recordFirestoreRequest(`notifications_delta_${primaryUid}`);
+        const notifCol = collection(db!, 'notifications');
+        if (!checkpoint.compositeIndexUnsupported) {
+          try {
+            const deltaSnaps = await Promise.all([
+              getDocs(query(notifCol, where('userId', '==', 'ALL'), where('createdAt', '>', hw), limit(15))),
+              ...candidateIds.map((uid) =>
+                getDocs(query(notifCol, where('userId', '==', uid), where('createdAt', '>', hw), limit(15)))
+              ),
+            ]);
+            let readCount = 0;
+            const deltaMap = new Map<string, AppNotification>();
+            for (const snap of deltaSnaps) {
+              readCount += snap.docs?.length || 0;
+              for (const d of snap.docs || []) {
+                const raw = { id: d.id, ...d.data() } as AppNotification;
+                deltaMap.set(d.id, normalizeNotificationReadState(raw, candidateIds));
+              }
+            }
+            recordFirestoreReadDocs(readCount);
+            resetQuotaCircuit();
+            return { items: Array.from(deltaMap.values()) };
+          } catch (deltaErr) {
+            if (!isMissingIndexError(deltaErr)) {
+              if (isTransientOrQuotaFirestoreError(deltaErr)) {
+                tripQuotaCircuit();
+              }
+              throw deltaErr;
             }
           }
-
-          return Array.from(map.values()).sort(
-            (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-          );
-        } catch (err) {
-          if (isTransientOrQuotaFirestoreError(err)) {
-            tripQuotaCircuit();
-          }
-          throw err;
         }
+        const fullItems = await fetchAllNotifs();
+        return {
+          items: fullItems,
+          compositeIndexUnsupported: true,
+        };
       },
     });
-    return res.data;
+    return outcome.data;
   } catch (err) {
     warnFirestore('fetchUserNotifications error', err);
     return [];
@@ -4914,7 +5581,7 @@ export async function markNotificationReadInFirestore(
     if (readerId) {
       await patchNotificationReadInLocalCache(readerId, notificationId).catch(() => {});
     }
-    emitNotificationsChangedEvent();
+    emitNotificationsChangedEvent('read');
   } catch (err) {
     console.warn('[Firestore] markNotificationRead error:', err);
     if (throwOnError) throw err;
@@ -4943,7 +5610,7 @@ export async function markAllNotificationsReadInFirestore(
       })
     );
     await patchNotificationReadInLocalCache(candidateIds[0] || userId).catch(() => {});
-    emitNotificationsChangedEvent();
+    emitNotificationsChangedEvent('read');
   } catch (err) {
     console.warn('[Firestore] markAllNotificationsRead error:', err);
     if (throwOnError) throw err;

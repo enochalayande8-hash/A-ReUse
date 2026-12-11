@@ -34,6 +34,7 @@ import {
   enqueueOfflineAction,
   getTransientVideoFile,
   isDeviceOnline,
+  markCategoryStale,
   registerQueueProcessor,
   StoredQueueItem,
 } from '../localFirst';
@@ -960,7 +961,7 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
           user: queuedUser,
           skipQueueOnError: true,
           onCompletedRefresh: () => {
-            invalidateFirestoreCache('userSubmissions_');
+            void markCategoryStale('userSubmissions', { uid: item.uid });
             void refreshUserRef.current(true);
           },
         });
@@ -1051,7 +1052,7 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
           user: queuedUser,
           skipQueueOnError: true,
           onCompletedRefresh: () => {
-            invalidateFirestoreCache('communityPosts');
+            // addCommunityPostToFirestore already prepends to connectPostsPage1 cache
           },
         });
         updateTask(taskId, {
@@ -1123,7 +1124,8 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
         );
         clearProfileDraft(targetUid);
         invalidateFirestoreCache('userDoc_' + targetUid);
-        invalidateFirestoreCache('registeredUsers');
+        void markCategoryStale('registeredUsers');
+        void markCategoryStale('userProfile', { uid: targetUid });
         void refreshUserRef.current(true);
         return { ok: true };
       } catch (err: any) {
@@ -1181,9 +1183,8 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
               detail: 'Saving profile picture...',
             });
             await input.updateProfile(input.user.fullName, finalPhotoUrl, input.user.bio);
-            invalidateFirestoreCache('registeredUsers');
-            invalidateFirestoreCache('leaderboard');
-            invalidateFirestoreCache('communityPosts');
+            void markCategoryStale('registeredUsers');
+            void markCategoryStale('rankings');
             input.onSuccessMessage?.('Profile picture updated successfully!');
           }
 

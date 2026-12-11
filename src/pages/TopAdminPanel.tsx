@@ -94,8 +94,13 @@ import {
   createNotificationInFirestore,
   fetchMasterChallengeGroupsFromFirestore,
   syncChallengePeerReviewModeInFirestore,
-  invalidateFirestoreCache,
 } from '../services/firebase/firestoreService';
+import {
+  markCategoryStale,
+  patchChallengeInLocalCache,
+  patchPrizeInLocalCache,
+  removePrizeFromLocalCache,
+} from '../services/localFirst';
 
 interface TopAdminPanelProps {
   challenges: Challenge[];
@@ -522,7 +527,6 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       }
       await saveChallengeToFirestore({ ...challenge, peerReviewEnabled: nextVal });
       await syncChallengePeerReviewModeInFirestore(challenge.id, nextVal);
-      invalidateFirestoreCache('challenges');
       showMsg(
         'success',
         `Peer Review ${nextVal ? 'ENABLED' : 'DISABLED'} for "${challenge.title}".`
@@ -571,7 +575,6 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         await api.deleteChallenge(id).catch(() => null);
       }
       await deleteChallengeFromFirestore(id);
-      invalidateFirestoreCache('challenges');
       showMsg('success', 'Challenge deleted.');
       onRefreshData();
       loadAllAdminData();
@@ -715,7 +718,10 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         rulesText: 'Secret Group IDs are bound per Master Challenge and cannot be switched after registration\nPeer reviews within Master Challenges only pair participants across different groups',
       });
       setMasterDraftGroups([{ groupName: '', secretCode: '' }]);
-      invalidateFirestoreCache('challenges');
+      if (res?.challenge) {
+        await patchChallengeInLocalCache(res.challenge).catch(() => {});
+      }
+      await markCategoryStale('challenges');
       onRefreshData();
       loadAllAdminData();
     } catch (err: any) {
@@ -747,7 +753,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         status: editMasterForm.status,
       });
       await syncChallengePeerReviewModeInFirestore(challengeId, editMasterForm.peerReviewEnabled);
-      invalidateFirestoreCache('challenges');
+      await markCategoryStale('challenges');
       showMsg('success', 'Master Challenge schedule and details updated.');
       setEditingMasterId(null);
       onRefreshData();
@@ -836,7 +842,6 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         user,
         { isTopAdmin: true }
       );
-      invalidateFirestoreCache('challenges');
       showMsg(
         'success',
         `Challenge "${editStandardForm.title.trim()}" updated (+${pts} pts). Applies to future submissions only; prior approved points stay preserved.`
@@ -866,7 +871,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
           : {}),
       });
       setNewGroupDraft({ groupName: '', secretCode: '' });
-      invalidateFirestoreCache('challenges');
+      await markCategoryStale('challenges');
       showMsg('success', 'Participating group added with unique Secret Group ID.');
       await loadGroupsForMasterChallenge(challengeId);
       onRefreshData();
@@ -891,7 +896,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         secretCode: editGroupValues.secretCode.trim().toUpperCase(),
       });
       setEditingGroupId(null);
-      invalidateFirestoreCache('challenges');
+      await markCategoryStale('challenges');
       showMsg('success', 'Group updated.');
       await loadGroupsForMasterChallenge(challengeId);
       onRefreshData();
@@ -907,7 +912,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
     setSavingGroupActionId(group.id);
     try {
       await api.toggleMasterChallengeGroupStatus(challengeId, group.id, nextStatus);
-      invalidateFirestoreCache('challenges');
+      await markCategoryStale('challenges');
       showMsg('success', `Group "${group.groupName}" ${nextStatus === 'ACTIVE' ? 'activated' : 'deactivated'}.`);
       await loadGroupsForMasterChallenge(challengeId);
       onRefreshData();
@@ -923,7 +928,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
     e.preventDefault();
     if (!prizeForm.title || !prizeForm.value) return;
     try {
-      await api.createPrize(prizeForm).catch(async () => {
+      const prizeRes = await api.createPrize(prizeForm).catch(async () => {
         const newPrize: Prize = {
           id: 'prz_' + Date.now(),
           title: prizeForm.title || '',
@@ -936,7 +941,11 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
           createdBy: user?.id || 'admin',
         };
         await savePrizeToFirestore(newPrize);
+        return { prize: newPrize };
       });
+      if (prizeRes?.prize) {
+        await patchPrizeInLocalCache(prizeRes.prize).catch(() => {});
+      }
       showMsg('success', 'Prize declared and published.');
       setShowPrizeForm(false);
       setPrizeForm({
@@ -960,6 +969,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       await api.deletePrize(id).catch(async () => {
         await deletePrizeFromFirestore(id);
       });
+      await removePrizeFromLocalCache(id).catch(() => {});
       showMsg('success', 'Prize removed.');
       onRefreshData();
       loadAllAdminData();

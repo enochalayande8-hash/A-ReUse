@@ -13,6 +13,12 @@ export interface LocalFirstDiagnosticsSnapshot {
   deduplicatedRequests: number;
   backgroundSyncs: number;
   failedSyncs: number;
+  incrementalSyncs: number;
+  fullReconciles: number;
+  deltaRecordsApplied: number;
+  tombstonesRemoved: number;
+  staticVersionSkips: number;
+  firestoreReadDocsEstimated: number;
   offlineOps: number;
   pendingQueueCount: number;
   storageBytesUsed: number;
@@ -32,6 +38,12 @@ const state: LocalFirstDiagnosticsSnapshot = {
   deduplicatedRequests: 0,
   backgroundSyncs: 0,
   failedSyncs: 0,
+  incrementalSyncs: 0,
+  fullReconciles: 0,
+  deltaRecordsApplied: 0,
+  tombstonesRemoved: 0,
+  staticVersionSkips: 0,
+  firestoreReadDocsEstimated: 0,
   offlineOps: 0,
   pendingQueueCount: 0,
   storageBytesUsed: 0,
@@ -85,6 +97,37 @@ export function recordDeduplicatedRequest(): void {
 export function recordFirestoreRequest(section: string): void {
   const key = (section || 'unknown').trim() || 'unknown';
   state.firestoreRequestsBySection[key] = (state.firestoreRequestsBySection[key] || 0) + 1;
+  emit();
+}
+
+export function recordFirestoreReadDocs(count: number): void {
+  if (typeof count === 'number' && Number.isFinite(count) && count > 0) {
+    state.firestoreReadDocsEstimated += Math.floor(count);
+    emit();
+  }
+}
+
+export function recordIncrementalSync(stats: {
+  deltaCount?: number;
+  tombstones?: number;
+  fullReconcile?: boolean;
+}): void {
+  if (stats.fullReconcile) {
+    state.fullReconciles += 1;
+  } else {
+    state.incrementalSyncs += 1;
+  }
+  if (typeof stats.deltaCount === 'number' && stats.deltaCount > 0) {
+    state.deltaRecordsApplied += Math.floor(stats.deltaCount);
+  }
+  if (typeof stats.tombstones === 'number' && stats.tombstones > 0) {
+    state.tombstonesRemoved += Math.floor(stats.tombstones);
+  }
+  emit();
+}
+
+export function recordStaticVersionSkip(): void {
+  state.staticVersionSkips += 1;
   emit();
 }
 
@@ -148,6 +191,12 @@ export function resetLocalFirstDiagnostics(): void {
   state.deduplicatedRequests = 0;
   state.backgroundSyncs = 0;
   state.failedSyncs = 0;
+  state.incrementalSyncs = 0;
+  state.fullReconciles = 0;
+  state.deltaRecordsApplied = 0;
+  state.tombstonesRemoved = 0;
+  state.staticVersionSkips = 0;
+  state.firestoreReadDocsEstimated = 0;
   state.offlineOps = 0;
   state.pendingQueueCount = 0;
   state.storageBytesUsed = 0;

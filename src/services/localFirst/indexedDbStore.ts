@@ -20,6 +20,21 @@ export interface StoredCacheRecord<T = unknown> {
   priority: CachePriority;
 }
 
+export interface SyncCheckpointRecord {
+  key: string;
+  store: 'meta';
+  category: string;
+  uid?: string;
+  subKey?: string;
+  lastSyncedAt: string;
+  highWaterTimestamp: string;
+  versionTag?: string;
+  lastFullReconcileAt?: string;
+  itemCount?: number;
+  compositeIndexUnsupported?: boolean;
+  updatedAt: number;
+}
+
 export type QueuedActionStatus =
   | 'SAVED_LOCALLY'
   | 'WAITING_FOR_CONNECTION'
@@ -298,8 +313,84 @@ export async function listStoreRecords<T = unknown>(
   return listFallbackByStore<StoredCacheRecord<T>>(store);
 }
 
+export async function getMetaRecord<T = SyncCheckpointRecord>(key: string): Promise<T | null> {
+  if (!key) return null;
+  const db = await openDatabase();
+  if (!db) {
+    return readFallback<T>('meta', key);
+  }
+  const fromIdb = await runIdbRequest<T>((database) =>
+    database.transaction(['meta'], 'readonly').objectStore('meta').get(key)
+  );
+  if (fromIdb && typeof fromIdb === 'object') {
+    return fromIdb;
+  }
+  return readFallback<T>('meta', key);
+}
+
+export async function putMetaRecord<T extends { key: string; store: 'meta' }>(record: T): Promise<void> {
+  if (!record?.key) return;
+  const db = await openDatabase();
+  if (!db) {
+    writeFallback('meta', record.key, record);
+    return;
+  }
+  const ok = await runIdbTransaction(['meta'], 'readwrite', (tx) => {
+    tx.objectStore('meta').put(record);
+  });
+  if (!ok) {
+    writeFallback('meta', record.key, record);
+  }
+}
+
+export async function deleteMetaRecord(key: string): Promise<void> {
+  if (!key) return;
+  deleteFallback('meta', key);
+  await runIdbTransaction(['meta'], 'readwrite', (tx) => {
+    tx.objectStore('meta').delete(key);
+  });
+}
+
+export async function listMetaRecords<T = SyncCheckpointRecord>(): Promise<T[]> {
+  const db = await openDatabase();
+  if (!db) {
+    return listFallbackByStore<T>('meta');
+  }
+  const res = await runIdbRequest<T[]>((database) =>
+    database.transaction(['meta'], 'readonly').objectStore('meta').getAll()
+  );
+  if (Array.isArray(res)) return res;
+  return listFallbackByStore<T>('meta');
+}
+
+export async function clearUserMetaByUid(uid: string): Promise<void> {
+  if (!uid) return;
+  const fallbackItems = listFallbackByStore<SyncCheckpointRecord>('meta');
+  fallbackItems.forEach((item) => {
+    if (item?.uid === uid || item?.key?.startsWith(`sync_meta:${uid}:`)) {
+      deleteFallback('meta', item.key);
+    }
+  });
+
+  const db = await openDatabase();
+  if (!db) return;
+
+  const allMeta = await listMetaRecords<SyncCheckpointRecord>();
+  const keysToDelete = allMeta
+    .filter((item) => item?.uid === uid || item?.key?.startsWith(`sync_meta:${uid}:`))
+    .map((item) => item.key);
+
+  if (keysToDelete.length > 0) {
+    await runIdbTransaction(['meta'], 'readwrite', (tx) => {
+      const store = tx.objectStore('meta');
+      keysToDelete.forEach((k) => store.delete(k));
+    });
+  }
+}
+
 export async function clearUserCacheByUid(uid: string): Promise<void> {
   if (!uid) return;
+  await clearUserMetaByUid(uid).catch(() => {});
   const fallbackItems = listFallbackByStore<StoredCacheRecord>('userCache');
   fallbackItems.forEach((item) => {
     if (item?.uid === uid || item?.key?.startsWith(`${uid}:`)) {
@@ -324,6 +415,19 @@ export async function clearUserCacheByUid(uid: string): Promise<void> {
 }
 
 export async function clearAllUserCacheStore(): Promise<void> {
+  const metaFallback = listFallbackByStore<SyncCheckpointRecord>('meta');
+  metaFallback.forEach((item) => {
+    if (item?.uid && item?.key) deleteFallback('meta', item.key);
+  });
+  const allMeta = await listMetaRecords<SyncCheckpointRecord>().catch(() => []);
+  const userMetaKeys = allMeta.filter((m) => Boolean(m?.uid)).map((m) => m.key);
+  if (userMetaKeys.length > 0) {
+    await runIdbTransaction(['meta'], 'readwrite', (tx) => {
+      const store = tx.objectStore('meta');
+      userMetaKeys.forEach((k) => store.delete(k));
+    });
+  }
+
   const fallbackItems = listFallbackByStore<StoredCacheRecord>('userCache');
   fallbackItems.forEach((item) => {
     if (item?.key) deleteFallback('userCache', item.key);

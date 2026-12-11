@@ -226,7 +226,8 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
   }, [isOpen, refreshDiagnostics, refreshFullPushStatus]);
 
   // Fetch notifications from Express API (Firestore live updates come via onSnapshot)
-  const loadApiNotifications = useCallback(async () => {
+  const lastApiNotifLoadAtRef = useRef<number>(0);
+  const loadApiNotifications = useCallback(async (force = false) => {
     const requestUid = isAuthenticated ? user?.id || user?.firebaseUid || '' : '';
     if (!requestUid) {
       fsListRef.current = [];
@@ -236,9 +237,14 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
       return;
     }
 
+    if (!force && lastApiNotifLoadAtRef.current > 0 && Date.now() - lastApiNotifLoadAtRef.current < 30_000) {
+      return;
+    }
+
     try {
       const apiRes = await api.getNotifications().catch(() => ({ notifications: [] }));
       if (activeUidRef.current !== requestUid) return;
+      lastApiNotifLoadAtRef.current = Date.now();
       apiListRef.current = apiRes?.notifications || [];
       mergeAndEmitNotifications(true);
     } catch (err) {
@@ -246,8 +252,8 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
     }
   }, [isAuthenticated, user?.id, user?.firebaseUid, mergeAndEmitNotifications, onUnreadCountChange]);
 
-  // Manual refresh (used only on explicit user refresh or fallback)
-  const loadNotifications = useCallback(async () => {
+  // Incremental / delta notification sync
+  const loadNotifications = useCallback(async (forceSync = false) => {
     const requestUid = isAuthenticated ? user?.id || user?.firebaseUid || '' : '';
     if (!requestUid) {
       fsListRef.current = [];
@@ -257,14 +263,29 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
       return;
     }
 
+    if (!forceSync && !(await shouldFetchCategory('notifications', { uid: requestUid }))) {
+      const cached = await getCachedCategory<AppNotification[]>('notifications', {
+        uid: requestUid,
+        allowExpired: true,
+      }).catch(() => null);
+      if (cached?.data && activeUidRef.current === requestUid) {
+        const overlaid = applyPendingReadOverlay(cached.data);
+        fsListRef.current = overlaid;
+        setNotifications(overlaid);
+        onUnreadCountChange?.(overlaid.filter((n) => !n.read).length);
+      }
+      return;
+    }
+
     setIsLoading(true);
     try {
       const [fsNotifs, apiRes] = await Promise.all([
-        fetchUserNotificationsFromFirestore(user?.id, user?.firebaseUid).catch(() => []),
+        fetchUserNotificationsFromFirestore(user?.id, user?.firebaseUid, forceSync).catch(() => []),
         api.getNotifications().catch(() => ({ notifications: [] })),
       ]);
 
       if (activeUidRef.current !== requestUid) return;
+      lastApiNotifLoadAtRef.current = Date.now();
       fsListRef.current = fsNotifs;
       apiListRef.current = apiRes?.notifications || [];
       mergeAndEmitNotifications(true);
@@ -273,13 +294,21 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
     } finally {
       setIsLoading(false);
     }
-  }, [isAuthenticated, user?.id, user?.firebaseUid, mergeAndEmitNotifications, onUnreadCountChange]);
+  }, [
+    isAuthenticated,
+    user?.id,
+    user?.firebaseUid,
+    mergeAndEmitNotifications,
+    onUnreadCountChange,
+    applyPendingReadOverlay,
+  ]);
 
   useEffect(() => {
     initialSyncDoneRef.current = false;
     fsListRef.current = [];
     apiListRef.current = [];
     lastBackgroundSyncAtRef.current = 0;
+    lastApiNotifLoadAtRef.current = 0;
     setPhoneTestMessage(null);
 
     pendingReadStateRef.current = { markAll: false, ids: new Set() };
@@ -332,7 +361,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
 
       if (await shouldFetchCategory('notifications', { uid: requestUid })) {
         lastBackgroundSyncAtRef.current = Date.now();
-        void loadNotifications();
+        void loadNotifications(false);
       }
     })();
 
@@ -355,18 +384,44 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
         .catch(() => {});
     }
 
-    // Subscribe to foreground FCM push messages to surface alert and refresh notifications
+    // Subscribe to foreground FCM push messages to surface alert and delta-sync notifications
     const unsubscribePush = subscribeForegroundPushMessages((payload) => {
       lastBackgroundSyncAtRef.current = Date.now();
-      loadNotifications();
+      void loadNotifications(true);
       if (getPushPermissionStatus() === 'granted') {
         showLocalDeviceNotification(payload.title, payload.body, payload.linkTab || 'home');
       }
     });
 
-    const handleLocalNotificationMutation = () => {
+    const handleLocalNotificationMutation = (event?: Event) => {
+      const kind = (event as CustomEvent<{ kind?: 'created' | 'read' }> | undefined)?.detail?.kind;
+      if (kind === 'read') {
+        void (async () => {
+          await syncPendingReadStateFromQueue();
+          const cached = await getCachedCategory<AppNotification[]>('notifications', {
+            uid: requestUid,
+            allowExpired: true,
+          }).catch(() => null);
+          if (cancelled || activeUidRef.current !== requestUid || !cached?.data) return;
+          const overlaid = applyPendingReadOverlay(cached.data);
+          const readById = new Map(overlaid.map((item) => [item.id, item.read]));
+          fsListRef.current = overlaid;
+          if (apiListRef.current.length > 0) {
+            apiListRef.current = apiListRef.current.map((item) =>
+              readById.get(item.id) ? { ...item, read: true } : item
+            );
+          }
+          const combined = applyPendingReadOverlay(
+            mergeAndSortNotifications(fsListRef.current, apiListRef.current)
+          );
+          setNotifications(combined);
+          onUnreadCountChange?.(combined.filter((n) => !n.read).length);
+        })();
+        return;
+      }
+
       lastBackgroundSyncAtRef.current = Date.now();
-      loadNotifications();
+      void loadNotifications(true);
     };
 
     const handleForegroundFocus = () => {
@@ -375,7 +430,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
       const now = Date.now();
       if (now - lastBackgroundSyncAtRef.current >= 180_000) {
         lastBackgroundSyncAtRef.current = now;
-        loadNotifications();
+        void loadNotifications(false);
       }
     };
 
@@ -404,7 +459,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
       return;
     }
 
-    loadApiNotifications();
+    void loadApiNotifications(false);
     const userIds = [user?.id, user?.firebaseUid].filter((v): v is string => Boolean(v && v.trim()));
     const unsubscribeFirestore = subscribeToUserNotificationsInFirestore(userIds, (fsNotifs) => {
       if (activeUidRef.current !== requestUid) return;
@@ -482,6 +537,8 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
     const targetNotif = notifications.find((n) => n.id === id);
     const updatedList = notifications.map((n) => (n.id === id ? { ...n, read: true } : n));
     pendingReadStateRef.current.ids.add(id);
+    fsListRef.current = fsListRef.current.map((n) => (n.id === id ? { ...n, read: true } : n));
+    apiListRef.current = apiListRef.current.map((n) => (n.id === id ? { ...n, read: true } : n));
     setNotifications(updatedList);
     if (activeUidRef.current) {
       void setCachedCategory('notifications', updatedList, { uid: activeUidRef.current }).catch(() => {});
@@ -538,6 +595,8 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
   const handleMarkAllAsRead = async () => {
     const updatedList = notifications.map((n) => ({ ...n, read: true }));
     pendingReadStateRef.current.markAll = true;
+    fsListRef.current = fsListRef.current.map((n) => ({ ...n, read: true }));
+    apiListRef.current = apiListRef.current.map((n) => ({ ...n, read: true }));
     setNotifications(updatedList);
     if (onUnreadCountChange) onUnreadCountChange(0);
     if (activeUidRef.current) {

@@ -11,7 +11,6 @@ import { api } from '../services/api';
 import {
   fetchMyMasterChallengeRegistrationsFromFirestore,
   fetchPeerReviewQueueFromFirestore,
-  invalidateFirestoreCache,
   submitPeerReviewInFirestore,
 } from '../services/firebase/firestoreService';
 import { EmptyState } from '../components/EmptyState';
@@ -59,7 +58,13 @@ import {
   ShieldCheck,
   WifiOff,
 } from 'lucide-react';
-import { getCachedCategory, isDeviceOnline, subscribeSyncStatus } from '../services/localFirst';
+import {
+  getCachedCategory,
+  isDeviceOnline,
+  markCategoryStale,
+  shouldFetchCategory,
+  subscribeSyncStatus,
+} from '../services/localFirst';
 
 interface ChallengePageProps {
   challenges?: Challenge[];
@@ -233,6 +238,12 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
           return queueLoadInFlightRef.current;
         }
         if (lastQueueLoadAtRef.current > 0 && now - lastQueueLoadAtRef.current < 10_000) {
+          return;
+        }
+        if (
+          lastQueueLoadAtRef.current > 0 &&
+          !(await shouldFetchCategory('peerQueueItems', { uid: user.id }))
+        ) {
           return;
         }
       }
@@ -476,7 +487,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
         setGroupJoinSuccess(
           `Registered to "${res.registration.groupName}". Your group membership is locked for this Master Challenge.`
         );
-        invalidateFirestoreCache('peerReviewQueue_');
+        await markCategoryStale('peerQueueItems', { uid: user.id });
         await loadPeerReviewQueue(true);
         onChallengeDataUpdated?.();
       }

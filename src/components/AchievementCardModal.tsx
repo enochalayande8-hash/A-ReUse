@@ -6,8 +6,8 @@ import { auth } from '../services/firebase/firebaseConfig';
 import {
   addCommunityPostToFirestore,
   fetchCommunityPostsFromFirestore,
-  invalidateFirestoreCache,
 } from '../services/firebase/firestoreService';
+import { prependCommunityPostInLocalCache } from '../services/localFirst';
 import { generateAchievementCardPng } from '../utils/achievementCard';
 import {
   Download,
@@ -123,8 +123,8 @@ export const AchievementCardModal: React.FC<AchievementCardModalProps> = ({
       const activeUid = auth?.currentUser?.uid || user.id;
       const scopedKey = `${activeUid}_${achievementKey}`;
 
-      // Deduplicate against already shared Connect posts
-      const recentPosts = await fetchCommunityPostsFromFirestore(true).catch(() => []);
+      // Deduplicate against already shared Connect posts (cached/delta first)
+      const recentPosts = await fetchCommunityPostsFromFirestore(false).catch(() => []);
       const existing = recentPosts.find(
         (p) => p.userId === activeUid && p.achievementKey === scopedKey
       );
@@ -198,7 +198,7 @@ export const AchievementCardModal: React.FC<AchievementCardModalProps> = ({
         await addCommunityPostToFirestore(createdPost);
       }
 
-      invalidateFirestoreCache('communityPosts');
+      await prependCommunityPostInLocalCache(createdPost).catch(() => {});
       void api
         .emitNotification({
           event: 'ACHIEVEMENT_SHARED',

@@ -62,9 +62,12 @@ import {
   clearAllUserLocalData,
   clearUserLocalData,
   enqueueOfflineAction,
+  getCachedCategory,
   isDeviceOnline,
+  markCategoryStale,
   persistActiveDisplayProfileHint,
   readActiveDisplayProfileHint,
+  setCachedCategory,
 } from '../localFirst';
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
@@ -256,30 +259,63 @@ async function resolveUserSession(
     const cleanEmail = (fbUser.email || '').toLowerCase().trim();
     const isTopAdmin = isDesignatedTopAdmin(cleanEmail, fbUser.uid);
 
-    // 1. Read authoritative user profile & metrics from Firestore FIRST (merging UID + email docs safely)
+    // 1. Reuse fresh cached userProfile/adminCheck when available, otherwise read Firestore
     let existingUser: User | null = null;
+    let usedFreshCachedProfile = false;
     let profileReadFailed = false;
     let sessionServiceError: FirestoreServiceErrorState | null = getCurrentFirestoreServiceStatus();
 
-    try {
-      existingUser = await resolveUserByIdentityFromFirestore(
-        fbUser.uid,
-        cleanEmail,
-        CURRENT_TERMS_VERSION,
-        bypassCache
-      );
-      if (
-        sessionServiceError?.context?.includes('resolveUserSession') ||
-        sessionServiceError?.context === 'onAuthStateChanged' ||
-        sessionServiceError?.context === 'refreshUser'
-      ) {
-        clearFirestoreServiceStatus();
-        sessionServiceError = null;
+    const canReuseCachedSession =
+      !bypassCache && !effectiveExtraFields && !effectiveFullName && !inMemoryFallbackUser;
+
+    const [cachedProfileRes, cachedAdminCheckRes] = canReuseCachedSession
+      ? await Promise.all([
+          getCachedCategory<User>('userProfile', { uid: fbUser.uid }).catch(() => null),
+          !isTopAdmin
+            ? getCachedCategory<{ isAdmin: boolean }>('adminCheck', { uid: fbUser.uid }).catch(() => null)
+            : Promise.resolve(null),
+        ])
+      : [null, null];
+
+    const isCachedProfileComplete = Boolean(
+      cachedProfileRes?.freshness === 'fresh' &&
+        cachedProfileRes.data &&
+        cachedProfileRes.data.id === fbUser.uid &&
+        cachedProfileRes.data.email &&
+        cachedProfileRes.data.role &&
+        cachedProfileRes.data.membershipCategory &&
+        cachedProfileRes.data.termsAccepted === true &&
+        cachedProfileRes.data.termsVersion === CURRENT_TERMS_VERSION
+    );
+
+    if (isCachedProfileComplete && cachedProfileRes?.data) {
+      existingUser = cachedProfileRes.data;
+      usedFreshCachedProfile = true;
+    } else {
+      try {
+        existingUser = await resolveUserByIdentityFromFirestore(
+          fbUser.uid,
+          cleanEmail,
+          CURRENT_TERMS_VERSION,
+          bypassCache
+        );
+        if (
+          sessionServiceError?.context?.includes('resolveUserSession') ||
+          sessionServiceError?.context === 'onAuthStateChanged' ||
+          sessionServiceError?.context === 'refreshUser'
+        ) {
+          clearFirestoreServiceStatus();
+          sessionServiceError = null;
+        }
+      } catch (fsErr) {
+        profileReadFailed = true;
+        if (cachedProfileRes?.data && cachedProfileRes.data.id === fbUser.uid) {
+          existingUser = cachedProfileRes.data;
+        } else {
+          sessionServiceError = reportFirestoreError(fsErr, 'resolveUserSession.readProfile');
+          console.warn('[Firestore] Profile read failed during session resolution:', fsErr);
+        }
       }
-    } catch (fsErr) {
-      profileReadFailed = true;
-      sessionServiceError = reportFirestoreError(fsErr, 'resolveUserSession.readProfile');
-      console.warn('[Firestore] Profile read failed during session resolution:', fsErr);
     }
 
     const cachedOnboarding = readVerifiedOnboardingSnapshot(fbUser.uid);
@@ -289,7 +325,7 @@ async function resolveUserSession(
         ? inMemoryFallbackUser
         : null;
 
-    if (profileReadFailed && sameUidFallback) {
+    if (profileReadFailed && !existingUser && sameUidFallback) {
       existingUser = sameUidFallback;
     }
 
@@ -310,19 +346,31 @@ async function resolveUserSession(
         ).catch(() => {});
       }
     } else if (!profileReadFailed) {
-      const isAppointed = await checkIfUserIsAdminInFirestore(fbUser.uid, cleanEmail, {
-        existingUserRole: existingUser?.role,
-        bypassCache,
-      });
+      let isAppointed = false;
+      if (canReuseCachedSession && cachedAdminCheckRes?.freshness === 'fresh' && cachedAdminCheckRes.data) {
+        isAppointed = Boolean(cachedAdminCheckRes.data.isAdmin);
+      } else {
+        isAppointed = await checkIfUserIsAdminInFirestore(fbUser.uid, cleanEmail, {
+          existingUserRole: existingUser?.role,
+          bypassCache,
+        });
+        if (isSessionCurrent(capturedEpoch, fbUser?.uid)) {
+          void setCachedCategory('adminCheck', { isAdmin: isAppointed }, { uid: fbUser.uid }).catch(
+            () => {}
+          );
+        }
+      }
       if (isAppointed) {
         resolvedRole = 'ADMIN';
         resolvedAdminStatus = 'ACTIVE';
-        ensureAdminRecordInFirestore(
-          fbUser.uid,
-          cleanEmail,
-          effectiveFullName || existingUser?.fullName || fbUser.displayName,
-          'ADMIN'
-        ).catch(() => {});
+        if (existingUser?.role !== 'ADMIN') {
+          ensureAdminRecordInFirestore(
+            fbUser.uid,
+            cleanEmail,
+            effectiveFullName || existingUser?.fullName || fbUser.displayName,
+            'ADMIN'
+          ).catch(() => {});
+        }
       } else if (resolvedRole === 'ADMIN') {
         resolvedRole = 'REGISTERED_USER';
         resolvedAdminStatus = 'INACTIVE';
@@ -452,13 +500,20 @@ async function resolveUserSession(
       }
     }
 
-    // Persist verified onboarding snapshot locally only if this session is still active
+    // Persist verified onboarding & IndexedDB profile cache only if this session is still active
     if (isSessionCurrent(capturedEpoch, fbUser?.uid)) {
       persistVerifiedOnboardingSnapshot(resolvedUser);
+      if (!profileReadFailed) {
+        void setCachedCategory('userProfile', resolvedUser, { uid: fbUser.uid }).catch(() => {});
+        void setCachedCategory('adminCheck', { isAdmin: isPrivilegedAdmin }, { uid: fbUser.uid }).catch(
+          () => {}
+        );
+      }
     }
 
-    // 3. Synchronize backend Express session (hydrating db.json up to Firestore truth, NEVER downgrading)
-    if (!profileReadFailed) {
+    // 3. Synchronize backend Express session (skip redundant call when returning session already cached & token exists)
+    const existingToken = getStoredToken();
+    if (!profileReadFailed && (!usedFreshCachedProfile || !existingToken)) {
       try {
         const res = await api.firebaseSession({
           uid: fbUser.uid,
@@ -521,6 +576,7 @@ async function resolveUserSession(
           if (isTopAdmin) mergedUser.role = 'TOP_ADMIN';
           if (isSessionCurrent(capturedEpoch, fbUser?.uid)) {
             persistVerifiedOnboardingSnapshot(mergedUser);
+            void setCachedCategory('userProfile', mergedUser, { uid: fbUser.uid }).catch(() => {});
           }
           return {
             user: mergedUser,
@@ -537,7 +593,7 @@ async function resolveUserSession(
 
     return {
       user: resolvedUser,
-      token: idToken,
+      token: existingToken && usedFreshCachedProfile ? existingToken : idToken,
       serviceError: sessionServiceError,
       profileReadFailed: profileReadFailed && !cachedOnboarding?.termsAccepted && !sameUidFallback?.termsAccepted,
       isReturningMember,
@@ -927,6 +983,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 };
                 persistVerifiedOnboardingSnapshot(updatedSnapshot);
                 persistActiveDisplayProfileHint(updatedSnapshot);
+                void setCachedCategory('userProfile', updatedSnapshot, { uid: userId }).catch(() => {});
+                if (
+                  prev.verifiedPoints !== nextVerifiedPoints ||
+                  prev.verifiedActionsCount !== nextVerifiedActions
+                ) {
+                  void markCategoryStale('userSubmissions', { uid: userId }).catch(() => {});
+                }
                 return updatedSnapshot;
               }
               return prev;
@@ -1392,6 +1455,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (bypassCache) {
         reconciledSessionUidSet.delete(auth.currentUser.uid);
         invalidateFirestoreCache('userDoc_' + auth.currentUser.uid);
+        await Promise.all([
+          markCategoryStale('userProfile', { uid: auth.currentUser.uid }),
+          markCategoryStale('adminCheck', { uid: auth.currentUser.uid }),
+        ]).catch(() => {});
       }
       try {
         const session = await resolveUserSession(
@@ -1544,6 +1611,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
       persistVerifiedOnboardingSnapshot(mergedLocal);
       persistActiveDisplayProfileHint(mergedLocal);
+      if (targetId) {
+        void setCachedCategory('userProfile', mergedLocal, { uid: targetId }).catch(() => {});
+      }
       setUser(mergedLocal);
       if (isOnboardingUpdate && mergedLocal.termsAccepted === true && mergedLocal.termsVersion === CURRENT_TERMS_VERSION) {
         clearAgreementSkippedInSession(targetId);
@@ -1555,9 +1625,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       // Best-effort sync to backend API without letting stale db.json overwrite Firestore metrics
       await api.updateProfile(payload).catch(() => null);
     }
-    invalidateFirestoreCache('registeredUsers');
-    invalidateFirestoreCache('leaderboard');
-    invalidateFirestoreCache('communityPosts');
+    if (targetId) {
+      invalidateFirestoreCache('userDoc_' + targetId);
+      void markCategoryStale('publicUserProfiles', { subKey: targetId }).catch(() => {});
+    }
+    void markCategoryStale('registeredUsers').catch(() => {});
+    void markCategoryStale('rankings').catch(() => {});
   };
 
   const isTopAdmin =

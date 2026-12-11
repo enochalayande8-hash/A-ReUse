@@ -44,6 +44,7 @@ import {
   flushPendingActions,
   getCachedCategory,
   isDeviceOnline,
+  markCategoryStale,
   setCachedCategory,
   shouldFetchCategory,
   subscribeSyncStatus,
@@ -162,10 +163,14 @@ const MainContent: React.FC = () => {
   const lastUserFetchAtRef = useRef<number>(0);
   const lastUserFetchKeyRef = useRef<string>('');
   const hydratedSnapshotUidRef = useRef<string>('');
+  const lastMemberListSyncUidRef = useRef<string>('');
+  const lastMemberListSyncAtRef = useRef<number>(0);
   const activeUserIdRef = useRef<string>(user?.id || '');
   activeUserIdRef.current = user?.id || '';
   const isAdminRef = useRef<boolean>(isAdmin);
   isAdminRef.current = isAdmin;
+  const isOptimisticSessionRef = useRef<boolean>(isOptimisticSession);
+  isOptimisticSessionRef.current = isOptimisticSession;
   const challengesRef = useRef<Challenge[]>(challenges);
   challengesRef.current = challenges;
 
@@ -535,15 +540,16 @@ const MainContent: React.FC = () => {
 
       const userSnap = readUserSnapshot(requestUid);
       if (hydratedSnapshotUidRef.current !== requestUid) {
+        const prevHydratedUid = hydratedSnapshotUidRef.current;
         hydratedSnapshotUidRef.current = requestUid;
         userFetchInFlightRef.current = null;
         lastUserFetchKeyRef.current = '';
         lastUserFetchAtRef.current = 0;
-        invalidateFirestoreCache('userSubmissions_');
-        invalidateFirestoreCache('myMasterRegs_');
-        invalidateFirestoreCache('peerReviewQueue_');
-        invalidateFirestoreCache('adminSubmissions');
-        invalidateFirestoreCache('adminCheck_');
+        if (prevHydratedUid && prevHydratedUid !== requestUid) {
+          lastMemberListSyncUidRef.current = '';
+          lastMemberListSyncAtRef.current = 0;
+          setPendingReviewsCount(0);
+        }
         setUserSubmissions(
           userSnap && Array.isArray(userSnap.userSubmissions) ? userSnap.userSubmissions : []
         );
@@ -553,7 +559,6 @@ const MainContent: React.FC = () => {
         setPeerQueueItems(
           userSnap && Array.isArray(userSnap.peerQueueItems) ? userSnap.peerQueueItems : []
         );
-        setPendingReviewsCount(0);
       }
 
       const fetchKey = `${requestUid}|${isAdmin ? '1' : '0'}`;
@@ -574,7 +579,11 @@ const MainContent: React.FC = () => {
 
       const run = async () => {
         try {
-          if (!userSnap?.userSubmissions?.length || !userSnap?.masterRegistrations?.length || !userSnap?.peerQueueItems?.length) {
+          if (
+            !userSnap?.userSubmissions?.length ||
+            !userSnap?.masterRegistrations?.length ||
+            !userSnap?.peerQueueItems?.length
+          ) {
             const [idbSubs, idbMasterRegs, idbPeer] = await Promise.all([
               getCachedCategory<ProofSubmission[]>('userSubmissions', {
                 uid: requestUid,
@@ -605,108 +614,149 @@ const MainContent: React.FC = () => {
             return;
           }
 
-          let fsSubsOk = false;
-          let fsMasterRegsOk = false;
-          let fsPeerOk = false;
-          const shouldFetchPeerQueue = await shouldFetchCategory('peerQueueItems', {
-            uid: requestUid,
-            force,
-          });
-          const [subRes, fsSubs, apiMasterRegs, fsMasterRegs, apiPeer, fsPeer] = await Promise.all([
-            api.getMySubmissions().catch(() => ({ submissions: [] })),
-            fetchUserSubmissionsFromFirestore(requestUid, true, force)
-              .then((res) => {
-                fsSubsOk = true;
-                return res;
-              })
-              .catch(() => [] as ProofSubmission[]),
-            api.getMyMasterChallengeRegistrations().catch(() => null),
-            fetchMyMasterChallengeRegistrationsFromFirestore(requestUid, force)
-              .then((res) => {
-                fsMasterRegsOk = true;
-                return res;
-              })
-              .catch(() => [] as MasterChallengeRegistration[]),
-            shouldFetchPeerQueue ? api.getPeerReviewQueue().catch(() => null) : Promise.resolve(null),
-            shouldFetchPeerQueue
-              ? fetchPeerReviewQueueFromFirestore(
-                  requestUid,
-                  undefined,
-                  user?.email,
-                  challengesRef.current
-                )
-                  .then((res) => {
-                    fsPeerOk = !res?.degraded;
-                    return res;
-                  })
-                  .catch(() => null)
-              : Promise.resolve(null),
-          ]);
-
-          if (activeUserIdRef.current !== requestUid) {
+          // During pre-auth optimistic display hydration, local caches render immediately;
+          // wait until Firebase Auth / token resolves before running authenticated member queries.
+          if (isOptimisticSessionRef.current) {
             return;
           }
 
-          const subMap = new Map<string, ProofSubmission>();
-          (subRes.submissions || []).forEach((s) => s?.id && subMap.set(s.id, s));
-          (fsSubs || []).forEach((s) => s?.id && subMap.set(s.id, s));
-          const subs = Array.from(subMap.values()).sort(
-            (a, b) => new Date(b.submittedAt || 0).getTime() - new Date(a.submittedAt || 0).getTime()
-          );
-          setUserSubmissions((prev) => (fsSubsOk || subs.length > 0 ? subs : prev));
+          const memberListsSyncedRecently =
+            !force &&
+            lastMemberListSyncUidRef.current === requestUid &&
+            lastMemberListSyncAtRef.current > 0 &&
+            Date.now() - lastMemberListSyncAtRef.current < 20_000;
 
-          const masterMap = new Map<string, MasterChallengeRegistration>();
-          (apiMasterRegs?.registrations || []).forEach((r) => r?.challengeId && masterMap.set(r.challengeId, r));
-          (fsMasterRegs || []).forEach((r) => r?.challengeId && masterMap.set(r.challengeId, r));
-          const nextMasterRegs = Array.from(masterMap.values());
-          setMasterRegistrations((prev) =>
-            fsMasterRegsOk || apiMasterRegs !== null || nextMasterRegs.length > 0 ? nextMasterRegs : prev
-          );
-
-          if (shouldFetchPeerQueue) {
-            const peerMap = new Map<string, PeerReviewQueueItem>();
-            apiPeer?.assignments?.forEach((a) => {
-              if (a?.submission?.id) peerMap.set(a.submission.id, a);
-            });
-            fsPeer?.assignments?.forEach((a) => {
-              if (a?.submission?.id) peerMap.set(a.submission.id, a);
-            });
-            const nextPeerItems = Array.from(peerMap.values());
-            setPeerQueueItems((prev) =>
-              fsPeerOk || apiPeer !== null || nextPeerItems.length > 0 ? nextPeerItems : prev
-            );
-            if (fsPeerOk || apiPeer !== null || nextPeerItems.length > 0) {
-              writeUserSnapshot(requestUid, { peerQueueItems: nextPeerItems });
-            }
-          }
-
-          const userSnapUpdates: Parameters<typeof writeUserSnapshot>[1] = {};
-          if (fsSubsOk || subs.length > 0) userSnapUpdates.userSubmissions = subs;
-          if (fsMasterRegsOk || apiMasterRegs !== null || nextMasterRegs.length > 0) {
-            userSnapUpdates.masterRegistrations = nextMasterRegs;
-          }
-          if (Object.keys(userSnapUpdates).length > 0) {
-            writeUserSnapshot(requestUid, userSnapUpdates);
-          }
-
-          if (isAdmin) {
-            let fsPendingOk = false;
-            const [apiAdminRes, fsPendingSubs] = await Promise.all([
-              api.getAdminSubmissions('PENDING').catch(() => ({ submissions: [] })),
-              fetchAdminSubmissionsFromFirestore('PENDING', true)
-                .then((res) => {
-                  fsPendingOk = true;
-                  return res;
-                })
-                .catch(() => [] as ProofSubmission[]),
+          if (!memberListsSyncedRecently) {
+            const [shouldFetchSubs, shouldFetchMasterRegs, shouldFetchPeerQueue] = await Promise.all([
+              shouldFetchCategory('userSubmissions', { uid: requestUid, force }),
+              shouldFetchCategory('masterRegistrations', { uid: requestUid, force }),
+              shouldFetchCategory('peerQueueItems', { uid: requestUid, force }),
             ]);
+
+            let fsSubsOk = false;
+            let fsMasterRegsOk = false;
+            let fsPeerOk = false;
+
+            const [subRes, fsSubs, apiMasterRegs, fsMasterRegs, apiPeer, fsPeer] = await Promise.all([
+              shouldFetchSubs ? api.getMySubmissions().catch(() => null) : Promise.resolve(null),
+              shouldFetchSubs
+                ? fetchUserSubmissionsFromFirestore(requestUid, true, force)
+                    .then((res) => {
+                      fsSubsOk = true;
+                      return res;
+                    })
+                    .catch(() => [] as ProofSubmission[])
+                : Promise.resolve(null),
+              shouldFetchMasterRegs
+                ? api.getMyMasterChallengeRegistrations().catch(() => null)
+                : Promise.resolve(null),
+              shouldFetchMasterRegs
+                ? fetchMyMasterChallengeRegistrationsFromFirestore(requestUid, force)
+                    .then((res) => {
+                      fsMasterRegsOk = true;
+                      return res;
+                    })
+                    .catch(() => [] as MasterChallengeRegistration[])
+                : Promise.resolve(null),
+              shouldFetchPeerQueue ? api.getPeerReviewQueue().catch(() => null) : Promise.resolve(null),
+              shouldFetchPeerQueue
+                ? fetchPeerReviewQueueFromFirestore(
+                    requestUid,
+                    undefined,
+                    user?.email,
+                    challengesRef.current
+                  )
+                    .then((res) => {
+                      fsPeerOk = !res?.degraded;
+                      return res;
+                    })
+                    .catch(() => null)
+                : Promise.resolve(null),
+            ]);
+
             if (activeUserIdRef.current !== requestUid) {
               return;
             }
-            const pendingMap = new Map<string, ProofSubmission>();
-            (apiAdminRes.submissions || []).forEach((s) => s?.id && pendingMap.set(s.id, s));
-            (fsPendingSubs || []).forEach((s) => s?.id && pendingMap.set(s.id, s));
-            setPendingReviewsCount((prev) => (fsPendingOk || pendingMap.size > 0 ? pendingMap.size : prev));
+
+            const userSnapUpdates: Parameters<typeof writeUserSnapshot>[1] = {};
+
+            if (shouldFetchSubs) {
+              const subMap = new Map<string, ProofSubmission>();
+              (subRes?.submissions || []).forEach((s) => s?.id && subMap.set(s.id, s));
+              (fsSubs || []).forEach((s) => s?.id && subMap.set(s.id, s));
+              const subs = Array.from(subMap.values()).sort(
+                (a, b) => new Date(b.submittedAt || 0).getTime() - new Date(a.submittedAt || 0).getTime()
+              );
+              setUserSubmissions((prev) => (fsSubsOk || subs.length > 0 ? subs : prev));
+              if (fsSubsOk || subs.length > 0) userSnapUpdates.userSubmissions = subs;
+            }
+
+            if (shouldFetchMasterRegs) {
+              const masterMap = new Map<string, MasterChallengeRegistration>();
+              (apiMasterRegs?.registrations || []).forEach(
+                (r) => r?.challengeId && masterMap.set(r.challengeId, r)
+              );
+              (fsMasterRegs || []).forEach((r) => r?.challengeId && masterMap.set(r.challengeId, r));
+              const nextMasterRegs = Array.from(masterMap.values());
+              setMasterRegistrations((prev) =>
+                fsMasterRegsOk || apiMasterRegs !== null || nextMasterRegs.length > 0
+                  ? nextMasterRegs
+                  : prev
+              );
+              if (fsMasterRegsOk || apiMasterRegs !== null || nextMasterRegs.length > 0) {
+                userSnapUpdates.masterRegistrations = nextMasterRegs;
+              }
+            }
+
+            if (shouldFetchPeerQueue) {
+              const peerMap = new Map<string, PeerReviewQueueItem>();
+              apiPeer?.assignments?.forEach((a) => {
+                if (a?.submission?.id) peerMap.set(a.submission.id, a);
+              });
+              fsPeer?.assignments?.forEach((a) => {
+                if (a?.submission?.id) peerMap.set(a.submission.id, a);
+              });
+              const nextPeerItems = Array.from(peerMap.values());
+              setPeerQueueItems((prev) =>
+                fsPeerOk || apiPeer !== null || nextPeerItems.length > 0 ? nextPeerItems : prev
+              );
+              if (fsPeerOk || apiPeer !== null || nextPeerItems.length > 0) {
+                userSnapUpdates.peerQueueItems = nextPeerItems;
+              }
+            }
+
+            if (Object.keys(userSnapUpdates).length > 0) {
+              writeUserSnapshot(requestUid, userSnapUpdates);
+            }
+
+            lastMemberListSyncUidRef.current = requestUid;
+            lastMemberListSyncAtRef.current = Date.now();
+          }
+
+          if (isAdmin) {
+            const shouldFetchAdminPending = await shouldFetchCategory('adminSubmissions', {
+              uid: requestUid,
+              force,
+            });
+            if (shouldFetchAdminPending) {
+              let fsPendingOk = false;
+              const [apiAdminRes, fsPendingSubs] = await Promise.all([
+                api.getAdminSubmissions('PENDING').catch(() => ({ submissions: [] })),
+                fetchAdminSubmissionsFromFirestore('PENDING', true)
+                  .then((res) => {
+                    fsPendingOk = true;
+                    return res;
+                  })
+                  .catch(() => [] as ProofSubmission[]),
+              ]);
+              if (activeUserIdRef.current !== requestUid) {
+                return;
+              }
+              const pendingMap = new Map<string, ProofSubmission>();
+              (apiAdminRes.submissions || []).forEach((s) => s?.id && pendingMap.set(s.id, s));
+              (fsPendingSubs || []).forEach((s) => s?.id && pendingMap.set(s.id, s));
+              setPendingReviewsCount((prev) => (fsPendingOk || pendingMap.size > 0 ? pendingMap.size : prev));
+            }
           } else {
             setPendingReviewsCount(0);
           }
@@ -813,10 +863,13 @@ const MainContent: React.FC = () => {
     if (!canFlushSession || !user?.id) return;
 
     let cancelled = false;
-    void flushPendingActions(user.id).then((completed) => {
+    void flushPendingActions(user.id).then(async (completed) => {
       if (!cancelled && completed > 0) {
-        invalidateFirestoreCache('userSubmissions_');
-        invalidateFirestoreCache('communityPosts');
+        await Promise.all([
+          markCategoryStale('userSubmissions', { uid: user.id }),
+          markCategoryStale('connectPostsPage1'),
+          markCategoryStale('userProfile', { uid: user.id }),
+        ]);
         fetchUserData(true);
         fetchPublicData({ force: true });
         refreshUser(true);
@@ -841,15 +894,27 @@ const MainContent: React.FC = () => {
     let unsubPush: (() => void) | null = null;
     if (isAuthenticated && user?.id) {
       unsubPush = subscribeForegroundPushMessages((payload) => {
-        invalidateFirestoreCache('userDoc_' + user.id);
-        invalidateFirestoreCache('userSubmissions_');
-        invalidateFirestoreCache('peerReviewQueue_');
-        invalidateFirestoreCache('communityPosts');
-        invalidateFirestoreCache('leaderboard');
-        invalidateFirestoreCache('challenges');
-        fetchPublicData({ force: true, freshRankings: payload?.linkTab === 'rank' });
-        fetchUserData(true);
-        refreshUser(true);
+        const uid = user.id;
+        const tab = payload?.linkTab;
+        const staleTasks: Array<Promise<void>> = [
+          markCategoryStale('notifications', { uid }),
+          markCategoryStale('userSubmissions', { uid }),
+          markCategoryStale('userProfile', { uid }),
+        ];
+        if (tab === 'challenges' || tab === 'challenge') {
+          staleTasks.push(markCategoryStale('challenges'));
+          staleTasks.push(markCategoryStale('peerQueueItems', { uid }));
+        } else if (tab === 'connect') {
+          staleTasks.push(markCategoryStale('connectPostsPage1'));
+        } else if (tab === 'rank') {
+          staleTasks.push(markCategoryStale('rankings'));
+        }
+        invalidateFirestoreCache('userDoc_' + uid);
+        void Promise.all(staleTasks).then(() => {
+          fetchPublicData({ force: true, freshRankings: tab === 'rank' });
+          fetchUserData(true);
+          refreshUser(true);
+        });
       });
     }
     return () => {
@@ -878,41 +943,65 @@ const MainContent: React.FC = () => {
   };
 
   const handleProofSubmitted = () => {
-    if (user?.id) {
-      invalidateFirestoreCache('userDoc_' + user.id);
+    const uid = user?.id;
+    const staleOps: Array<Promise<void>> = [];
+    if (uid) {
+      invalidateFirestoreCache('userDoc_' + uid);
+      staleOps.push(markCategoryStale('userSubmissions', { uid }));
+      staleOps.push(markCategoryStale('peerQueueItems', { uid }));
+      staleOps.push(markCategoryStale('userProfile', { uid }));
     }
-    invalidateFirestoreCache('userSubmissions_');
-    invalidateFirestoreCache('peerReviewQueue_');
-    fetchUserData(true);
-    refreshUser(true);
+    void Promise.all(staleOps).then(() => {
+      fetchUserData(true);
+      refreshUser(true);
+    });
   };
 
   const handleAdminReviewDone = () => {
-    invalidateFirestoreCache('userSubmissions_');
-    invalidateFirestoreCache('peerReviewQueue_');
-    invalidateFirestoreCache('adminSubmissions');
-    invalidateFirestoreCache('leaderboard');
-    invalidateFirestoreCache('registeredUsers');
-    if (user?.id) {
-      invalidateFirestoreCache('userDoc_' + user.id);
+    const uid = user?.id;
+    const staleOps: Array<Promise<void>> = [
+      markCategoryStale('userSubmissions'),
+      markCategoryStale('peerQueueItems'),
+      markCategoryStale('adminSubmissions'),
+      markCategoryStale('rankings'),
+      markCategoryStale('registeredUsers'),
+      markCategoryStale('systemStats'),
+    ];
+    if (uid) {
+      invalidateFirestoreCache('userDoc_' + uid);
+      staleOps.push(markCategoryStale('userProfile', { uid }));
     }
-    fetchUserData(true);
-    fetchPublicData({ force: true, freshRankings: true });
-    refreshUser(true);
+    void Promise.all(staleOps).then(() => {
+      fetchUserData(true);
+      fetchPublicData({ force: true, freshRankings: true });
+      refreshUser(true);
+    });
   };
 
   const handleChallengeDataUpdated = useCallback(() => {
-    invalidateFirestoreCache('challenges');
-    invalidateFirestoreCache('userSubmissions_');
-    invalidateFirestoreCache('peerReviewQueue_');
-    fetchUserData(true);
-    fetchPublicData({ force: true, freshRankings: true });
+    void Promise.all([
+      markCategoryStale('challenges'),
+      markCategoryStale('userSubmissions'),
+      markCategoryStale('peerQueueItems'),
+    ]).then(() => {
+      fetchUserData(true);
+      fetchPublicData({ force: true, freshRankings: true });
+    });
   }, [fetchUserData, fetchPublicData]);
 
-  const handleMasterRegistrationAdded = useCallback((reg: MasterChallengeRegistration) => {
-    invalidateFirestoreCache('myMasterRegs_');
-    setMasterRegistrations((prev) => [...prev.filter((r) => r.challengeId !== reg.challengeId), reg]);
-  }, []);
+  const handleMasterRegistrationAdded = useCallback(
+    (reg: MasterChallengeRegistration) => {
+      setMasterRegistrations((prev) => {
+        const next = [...prev.filter((r) => r.challengeId !== reg.challengeId), reg];
+        if (user?.id) {
+          void setCachedCategory('masterRegistrations', next, { uid: user.id }).catch(() => {});
+          writeUserSnapshot(user.id, { masterRegistrations: next });
+        }
+        return next;
+      });
+    },
+    [user?.id]
+  );
 
   const handleLoadMorePosts = useCallback(async () => {
     if (isLoadingMorePosts || !hasMorePosts || !postsNextCursorRef.current) return;
@@ -1120,8 +1209,9 @@ const MainContent: React.FC = () => {
             isLoadingMorePosts={isLoadingMorePosts}
             onLoadMorePosts={handleLoadMorePosts}
             onPostCreated={() => {
-              invalidateFirestoreCache('communityPosts');
-              fetchPublicData({ force: true, freshRankings: true });
+              void markCategoryStale('connectPostsPage1').then(() => {
+                fetchPublicData({ force: true });
+              });
             }}
             onNavigateToAuth={() => handleOpenAuth('login')}
           />
@@ -1134,8 +1224,16 @@ const MainContent: React.FC = () => {
             onNavigateToTopAdmin={isTopAdmin ? () => setCurrentTab('top-admin') : undefined}
             onNavigateToAuth={() => handleOpenAuth('login')}
             onProfileUpdated={() => {
-              invalidateFirestoreCache();
-              fetchPublicData({ force: true, freshRankings: true });
+              const uid = user?.id;
+              if (uid) invalidateFirestoreCache('userDoc_' + uid);
+              void Promise.all([
+                ...(uid ? [markCategoryStale('userProfile', { uid })] : []),
+                ...(uid ? [markCategoryStale('publicUserProfiles', { subKey: uid })] : []),
+                markCategoryStale('registeredUsers'),
+                markCategoryStale('rankings'),
+              ]).then(() => {
+                fetchPublicData({ force: true, freshRankings: true });
+              });
             }}
           />
         </div>
@@ -1147,8 +1245,9 @@ const MainContent: React.FC = () => {
             onNavigateToPeerReview={handleNavigateToPeerReview}
             onReviewCompleted={handleAdminReviewDone}
             onChallengesUpdated={() => {
-              invalidateFirestoreCache('challenges');
-              fetchPublicData({ force: true });
+              void markCategoryStale('challenges').then(() => {
+                fetchPublicData({ force: true });
+              });
             }}
           />
         )}
@@ -1160,9 +1259,19 @@ const MainContent: React.FC = () => {
             pendingPeerReviewsCount={pendingPeerChallengeReviewsCount}
             onNavigateToPeerReview={handleNavigateToPeerReview}
             onRefreshData={() => {
-              invalidateFirestoreCache();
-              fetchPublicData({ force: true, freshRankings: true });
-              fetchUserData(true);
+              void Promise.all([
+                markCategoryStale('challenges'),
+                markCategoryStale('prizes'),
+                markCategoryStale('rankings'),
+                markCategoryStale('orgProfile'),
+                markCategoryStale('impactSettings'),
+                markCategoryStale('registeredUsers'),
+                markCategoryStale('adminSubmissions'),
+                markCategoryStale('systemStats'),
+              ]).then(() => {
+                fetchPublicData({ force: true, freshRankings: true });
+                fetchUserData(true);
+              });
             }}
           />
         )}
