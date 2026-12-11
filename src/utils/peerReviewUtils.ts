@@ -1,4 +1,10 @@
-import { ProofSubmission } from '../types';
+import {
+  Challenge,
+  MasterChallengeRegistration,
+  PeerReviewVote,
+  ProofSubmission,
+} from '../types';
+import { isChallengeActive, isMasterChallenge } from './challengeUtils';
 
 export const STANDARD_PEER_REVIEWS = 5;
 export const AVAILABILITY_WAIT_HOURS = 6;
@@ -230,4 +236,191 @@ export function computeReviewerAvailabilityWaitInfo(
     eligibleForRelease,
     alreadyReleased,
   };
+}
+
+export interface PeerReviewFilterParams {
+  submissions: ProofSubmission[];
+  ownSubmissions: ProofSubmission[];
+  ownVotes: Array<PeerReviewVote & { submissionId: string; challengeId: string }>;
+  challenges: Challenge[];
+  myMasterRegs: MasterChallengeRegistration[];
+  selfIds: Set<string>;
+  selfEmails: Set<string>;
+  challengeIdFilter?: string;
+  nowMs?: number;
+}
+
+export function selectEligiblePeerReviewChallengeIds(params: {
+  challenges: Challenge[];
+  ownSubmissions: ProofSubmission[];
+  ownVotes: Array<PeerReviewVote & { submissionId: string; challengeId: string }>;
+  selfIds: Set<string>;
+  challengeIdFilter?: string;
+  nowMs?: number;
+}): {
+  eligibleChallengeIds: string[];
+  heldObligationChallengeIds: Set<string>;
+} {
+  const nowMs = params.nowMs ?? Date.now();
+  const challengeMap = new Map<string, Challenge>();
+  params.challenges.forEach((c) => {
+    if (c?.id) challengeMap.set(c.id, c);
+  });
+
+  const voteCountByChallenge = new Map<string, number>();
+  for (const v of params.ownVotes) {
+    if (!v?.challengeId || !params.selfIds.has(v.reviewerId)) continue;
+    voteCountByChallenge.set(v.challengeId, (voteCountByChallenge.get(v.challengeId) || 0) + 1);
+  }
+
+  const heldObligationChallengeIds = new Set<string>();
+  for (const s of params.ownSubmissions) {
+    if (!s?.challengeId || s.peerReviewEnabled !== true) continue;
+    const ch = challengeMap.get(s.challengeId);
+    if (!ch || ch.peerReviewEnabled !== true) continue;
+    const isHeldOrPending =
+      s.pointsEntitlementStatus === 'PENDING_OBLIGATION' ||
+      s.peerReviewStatus === 'AWAITING_OBLIGATION' ||
+      s.status === 'PENDING';
+    if (isHeldOrPending && (voteCountByChallenge.get(s.challengeId) || 0) < STANDARD_PEER_REVIEWS) {
+      heldObligationChallengeIds.add(s.challengeId);
+    }
+  }
+
+  const eligibleSet = new Set<string>();
+  for (const ch of params.challenges) {
+    if (!ch?.id || ch.peerReviewEnabled !== true) continue;
+    if (params.challengeIdFilter) {
+      if (ch.id === params.challengeIdFilter) {
+        eligibleSet.add(ch.id);
+      }
+      continue;
+    }
+    if (isChallengeActive(ch, nowMs) || heldObligationChallengeIds.has(ch.id)) {
+      eligibleSet.add(ch.id);
+    }
+  }
+
+  return {
+    eligibleChallengeIds: Array.from(eligibleSet),
+    heldObligationChallengeIds,
+  };
+}
+
+export function filterAndSortPeerReviewCandidates(params: PeerReviewFilterParams): {
+  eligibleToReview: ProofSubmission[];
+  obligations: Record<string, { completed: number; required: number; challengeTitle: string }>;
+  eligibleChallengeIds: string[];
+} {
+  const {
+    submissions,
+    ownSubmissions,
+    ownVotes,
+    challenges,
+    myMasterRegs,
+    selfIds,
+    selfEmails,
+    challengeIdFilter,
+    nowMs = Date.now(),
+  } = params;
+
+  const isOwnSub = (s: ProofSubmission) =>
+    selfIds.has(s.userId) ||
+    (Boolean(s.userEmail) && selfEmails.has(s.userEmail.toLowerCase().trim()));
+
+  const challengeMap = new Map<string, Challenge>();
+  challenges.forEach((c) => {
+    if (c?.id) challengeMap.set(c.id, c);
+  });
+
+  const myMasterRegByChallenge = new Map<string, MasterChallengeRegistration>();
+  myMasterRegs.forEach((reg) => {
+    if (reg?.challengeId) {
+      myMasterRegByChallenge.set(reg.challengeId, reg);
+    }
+  });
+
+  const { eligibleChallengeIds } = selectEligiblePeerReviewChallengeIds({
+    challenges,
+    ownSubmissions,
+    ownVotes,
+    selfIds,
+    challengeIdFilter,
+    nowMs,
+  });
+  const eligibleChallengeSet = new Set<string>(eligibleChallengeIds);
+
+  const obligations: Record<string, { completed: number; required: number; challengeTitle: string }> = {};
+  const myParticipatedChallengeIds = new Set<string>();
+  [...ownSubmissions, ...submissions].forEach((s) => {
+    if (isOwnSub(s) && s.challengeId) {
+      const ch = challengeMap.get(s.challengeId);
+      if (s.peerReviewEnabled === true && ch?.peerReviewEnabled === true) {
+        myParticipatedChallengeIds.add(s.challengeId);
+      }
+    }
+  });
+
+  for (const cId of myParticipatedChallengeIds) {
+    const ch = challengeMap.get(cId);
+    const completed = ownVotes.filter(
+      (v) => selfIds.has(v.reviewerId) && v.challengeId === cId
+    ).length;
+    obligations[cId] = {
+      completed,
+      required: STANDARD_PEER_REVIEWS,
+      challengeTitle: ch?.title || 'Challenge',
+    };
+  }
+
+  const votedSubIds = new Set<string>();
+  ownVotes.forEach((v) => {
+    if (v?.submissionId && selfIds.has(v.reviewerId)) {
+      votedSubIds.add(v.submissionId);
+    }
+  });
+
+  const eligibleToReview = submissions
+    .filter((s) => {
+      if (!s?.id || isOwnSub(s)) return false;
+      if (s.peerReviewStatus === 'OVERRIDDEN') return false;
+
+      const isPersonal =
+        s.submissionCategory === 'PERSONAL' || (!s.challengeId && s.submissionCategory !== 'CHALLENGE');
+      const completed = s.peerReviewCompletedCount ?? (s.peerReviewVotes?.length || 0);
+
+      if (isPersonal) {
+        if (challengeIdFilter) return false;
+        if (s.status !== 'PENDING') return false;
+        if (completed >= 1) return false;
+      } else {
+        const ch = challengeMap.get(s.challengeId || '');
+        if (!s.peerReviewEnabled || !s.challengeId || ch?.peerReviewEnabled !== true) return false;
+        if (challengeIdFilter && s.challengeId !== challengeIdFilter) return false;
+        if (!eligibleChallengeSet.has(s.challengeId)) return false;
+
+        if (isMasterChallenge(ch) || s.isMasterChallenge === true) {
+          const myReg = myMasterRegByChallenge.get(s.challengeId);
+          if (!myReg || !s.masterGroupId || myReg.groupRecordId === s.masterGroupId) {
+            return false;
+          }
+        }
+      }
+
+      const alreadyVoted =
+        votedSubIds.has(s.id) ||
+        (s.peerReviewVotes || []).some((v) => selfIds.has(v.reviewerId));
+      return !alreadyVoted;
+    })
+    .sort((a, b) => {
+      const countA = a.peerReviewCompletedCount ?? (a.peerReviewVotes?.length || 0);
+      const countB = b.peerReviewCompletedCount ?? (b.peerReviewVotes?.length || 0);
+      const under5A = countA < STANDARD_PEER_REVIEWS ? 0 : 1;
+      const under5B = countB < STANDARD_PEER_REVIEWS ? 0 : 1;
+      if (under5A !== under5B) return under5A - under5B;
+      if (countA !== countB) return countA - countB;
+      return new Date(a.submittedAt || 0).getTime() - new Date(b.submittedAt || 0).getTime();
+    });
+
+  return { eligibleToReview, obligations, eligibleChallengeIds };
 }

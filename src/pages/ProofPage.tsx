@@ -133,6 +133,17 @@ export const ProofPage: React.FC<ProofPageProps> = ({
   }, [propMasterRegistrations]);
 
   useEffect(() => {
+    setEditingSubId(null);
+    setEditError(null);
+    setError(null);
+    setSuccessMsg(null);
+    setInlineGroupCode('');
+    setMasterJoinError(null);
+    setAchievementSub(null);
+    setPreviewModalSubmission(null);
+  }, [user?.id, isAuthenticated]);
+
+  useEffect(() => {
     return () => {
       if (videoObjectUrlRef.current) {
         URL.revokeObjectURL(videoObjectUrlRef.current);

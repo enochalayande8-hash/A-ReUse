@@ -105,6 +105,8 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
   userSubmissionsRef.current = Array.isArray(userSubmissions) ? userSubmissions : [];
   const queueLoadInFlightRef = useRef<Promise<void> | null>(null);
   const lastQueueLoadAtRef = useRef<number>(0);
+  const activeUserIdRef = useRef<string>(user?.id || '');
+  activeUserIdRef.current = isAuthenticated ? user?.id || '' : '';
   const refreshUserRef = useRef(refreshUser);
   refreshUserRef.current = refreshUser;
   const onChallengeDataUpdatedRef = useRef(onChallengeDataUpdated);
@@ -147,11 +149,31 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
   const [groupJoinSuccess, setGroupJoinSuccess] = useState<string | null>(null);
   const groupCodeInputRef = useRef<HTMLInputElement | null>(null);
 
+  const propMasterRegsRef = useRef(propMasterRegistrations);
+  propMasterRegsRef.current = propMasterRegistrations;
+
   useEffect(() => {
     if (Array.isArray(propMasterRegistrations)) {
       setMasterRegs(propMasterRegistrations);
     }
   }, [propMasterRegistrations]);
+
+  useEffect(() => {
+    lastQueueLoadAtRef.current = 0;
+    queueLoadInFlightRef.current = null;
+    setQueueItems([]);
+    setObligations({});
+    setAvailabilityWaits({});
+    setPeerComments({});
+    setPeerFeedback(null);
+    setEligibilityError(null);
+    setGroupCodeInput('');
+    setGroupJoinError(null);
+    setGroupJoinSuccess(null);
+    if (!Array.isArray(propMasterRegsRef.current)) {
+      setMasterRegs([]);
+    }
+  }, [user?.id, isAuthenticated]);
 
   const selectedChallenge =
     activeChallenges.find((c) => c.id === selectedChallengeId) || activeChallenges[0] || null;
@@ -210,18 +232,22 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
         }
       }
 
+      const requestUid = user.id;
       const run = async () => {
         setIsLoadingQueue(true);
         try {
           const [apiRes, fsRes] = await Promise.all([
             api.getPeerReviewQueue().catch(() => null),
             fetchPeerReviewQueueFromFirestore(
-              user.id,
+              requestUid,
               undefined,
               user.email,
               challengesRef.current
             ).catch(() => null),
           ]);
+          if (activeUserIdRef.current !== requestUid) {
+            return;
+          }
           const mySubs = userSubmissionsRef.current;
 
           const challengeById = new Map<string, Challenge>();

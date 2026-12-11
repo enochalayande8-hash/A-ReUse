@@ -1,5 +1,6 @@
 import { doc, setDoc, getDoc, onSnapshot, deleteDoc } from 'firebase/firestore';
 import { db } from '../firebase/firebaseConfig';
+import { registerActiveFirestoreListener } from './sessionIsolation';
 import { User } from '../../types';
 import { setStoredToken } from '../api';
 
@@ -85,17 +86,19 @@ export function listenForHandoffCompletion(
   };
 
   // 1. Real-time Firestore snapshot listener
-  const unsubscribeSnapshot = onSnapshot(
-    hRef,
-    (snap) => {
-      if (snap.exists()) {
-        checkData(snap.data());
+  const unsubscribeSnapshot = registerActiveFirestoreListener(
+    onSnapshot(
+      hRef,
+      (snap) => {
+        if (snap.exists()) {
+          checkData(snap.data());
+        }
+      },
+      (error) => {
+        console.warn('[ChromeAuthHandoff] onSnapshot listener note:', error);
+        if (onError) onError(error);
       }
-    },
-    (error) => {
-      console.warn('[ChromeAuthHandoff] onSnapshot listener note:', error);
-      if (onError) onError(error);
-    }
+    )
   );
 
   // 2. Window focus & visibility listener (fires when user switches back from Chrome to APK)

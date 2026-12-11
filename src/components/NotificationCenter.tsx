@@ -7,6 +7,7 @@ import {
   markNotificationReadInFirestore,
   markAllNotificationsReadInFirestore,
 } from '../services/firebase/firestoreService';
+import { mergeAndSortNotifications } from '../utils/notificationUtils';
 import { useAuth } from '../services/auth/AuthContext';
 import {
   requestAndRegisterPushNotifications,
@@ -87,6 +88,11 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
   const fsListRef = useRef<AppNotification[]>([]);
   const apiListRef = useRef<AppNotification[]>([]);
   const initialSyncDoneRef = useRef<boolean>(false);
+  const lastBackgroundSyncAtRef = useRef<number>(0);
+  const isOpenRef = useRef<boolean>(isOpen);
+  isOpenRef.current = isOpen;
+  const activeUidRef = useRef<string>(user?.id || user?.firebaseUid || '');
+  activeUidRef.current = isAuthenticated ? user?.id || user?.firebaseUid || '' : '';
 
   const refreshDiagnostics = useCallback(() => {
     setPushDiagnostics(getPushDiagnostics());
@@ -123,17 +129,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
 
   const mergeAndEmitNotifications = useCallback(
     (allowOsAlert: boolean) => {
-      const mergedMap = new Map<string, AppNotification>();
-      fsListRef.current.forEach((n) => mergedMap.set(n.id, n));
-      apiListRef.current.forEach((n) => {
-        if (!mergedMap.has(n.id)) {
-          mergedMap.set(n.id, n);
-        }
-      });
-
-      const combined = Array.from(mergedMap.values()).sort(
-        (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-      );
+      const combined = mergeAndSortNotifications(fsListRef.current, apiListRef.current);
 
       setNotifications(combined);
       const unreadCount = combined.filter((n) => !n.read).length;
@@ -204,7 +200,8 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
 
   // Fetch notifications from Express API (Firestore live updates come via onSnapshot)
   const loadApiNotifications = useCallback(async () => {
-    if (!isAuthenticated || (!user?.id && !user?.firebaseUid)) {
+    const requestUid = isAuthenticated ? user?.id || user?.firebaseUid || '' : '';
+    if (!requestUid) {
       fsListRef.current = [];
       apiListRef.current = [];
       setNotifications([]);
@@ -214,6 +211,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
 
     try {
       const apiRes = await api.getNotifications().catch(() => ({ notifications: [] }));
+      if (activeUidRef.current !== requestUid) return;
       apiListRef.current = apiRes?.notifications || [];
       mergeAndEmitNotifications(true);
     } catch (err) {
@@ -223,7 +221,8 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
 
   // Manual refresh (used only on explicit user refresh or fallback)
   const loadNotifications = useCallback(async () => {
-    if (!isAuthenticated || (!user?.id && !user?.firebaseUid)) {
+    const requestUid = isAuthenticated ? user?.id || user?.firebaseUid || '' : '';
+    if (!requestUid) {
       fsListRef.current = [];
       apiListRef.current = [];
       setNotifications([]);
@@ -238,6 +237,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
         api.getNotifications().catch(() => ({ notifications: [] })),
       ]);
 
+      if (activeUidRef.current !== requestUid) return;
       fsListRef.current = fsNotifs;
       apiListRef.current = apiRes?.notifications || [];
       mergeAndEmitNotifications(true);
@@ -250,20 +250,20 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
 
   useEffect(() => {
     initialSyncDoneRef.current = false;
+    fsListRef.current = [];
+    apiListRef.current = [];
+    lastBackgroundSyncAtRef.current = 0;
+    setPhoneTestMessage(null);
+    setNotifications([]);
+    onUnreadCountChange?.(0);
 
-    if (!isAuthenticated || (!user?.id && !user?.firebaseUid)) {
-      setNotifications([]);
-      onUnreadCountChange?.(0);
+    const requestUid = isAuthenticated ? user?.id || user?.firebaseUid || '' : '';
+    if (!requestUid) {
       return;
     }
 
-    loadApiNotifications();
-
-    const userIds = [user?.id, user?.firebaseUid].filter((v): v is string => Boolean(v && v.trim()));
-    const unsubscribeFirestore = subscribeToUserNotificationsInFirestore(userIds, (fsNotifs) => {
-      fsListRef.current = fsNotifs;
-      mergeAndEmitNotifications(true);
-    });
+    lastBackgroundSyncAtRef.current = Date.now();
+    loadNotifications();
 
     if (user?.id) {
       syncExistingPushRegistration(user.id)
@@ -284,19 +284,65 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
         .catch(() => {});
     }
 
-    // Subscribe to foreground FCM push messages to surface alert and refresh API list
+    // Subscribe to foreground FCM push messages to surface alert and refresh notifications
     const unsubscribePush = subscribeForegroundPushMessages((payload) => {
-      loadApiNotifications();
+      lastBackgroundSyncAtRef.current = Date.now();
+      loadNotifications();
       if (getPushPermissionStatus() === 'granted') {
         showLocalDeviceNotification(payload.title, payload.body, payload.linkTab || 'home');
       }
     });
 
+    const handleLocalNotificationMutation = () => {
+      lastBackgroundSyncAtRef.current = Date.now();
+      loadNotifications();
+    };
+
+    const handleForegroundFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (isOpenRef.current) return;
+      const now = Date.now();
+      if (now - lastBackgroundSyncAtRef.current >= 180_000) {
+        lastBackgroundSyncAtRef.current = now;
+        loadNotifications();
+      }
+    };
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('areuse:notifications-changed', handleLocalNotificationMutation);
+      window.addEventListener('focus', handleForegroundFocus);
+      document.addEventListener('visibilitychange', handleForegroundFocus);
+    }
+
+    return () => {
+      unsubscribePush();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('areuse:notifications-changed', handleLocalNotificationMutation);
+        window.removeEventListener('focus', handleForegroundFocus);
+        document.removeEventListener('visibilitychange', handleForegroundFocus);
+      }
+    };
+  }, [user?.id, user?.firebaseUid, isAuthenticated, loadNotifications, onUnreadCountChange, refreshDiagnostics]);
+
+  // Attach live Firestore notification listeners ONLY while the notification drawer is open
+  useEffect(() => {
+    const requestUid = isAuthenticated ? user?.id || user?.firebaseUid || '' : '';
+    if (!requestUid || !isOpen) {
+      return;
+    }
+
+    loadApiNotifications();
+    const userIds = [user?.id, user?.firebaseUid].filter((v): v is string => Boolean(v && v.trim()));
+    const unsubscribeFirestore = subscribeToUserNotificationsInFirestore(userIds, (fsNotifs) => {
+      if (activeUidRef.current !== requestUid) return;
+      fsListRef.current = fsNotifs;
+      mergeAndEmitNotifications(true);
+    });
+
     return () => {
       unsubscribeFirestore();
-      unsubscribePush();
     };
-  }, [user?.id, user?.firebaseUid, isAuthenticated, loadApiNotifications, mergeAndEmitNotifications, onUnreadCountChange, refreshDiagnostics]);
+  }, [user?.id, user?.firebaseUid, isAuthenticated, isOpen, loadApiNotifications, mergeAndEmitNotifications]);
 
   // Request browser / phone notifications permission and register FCM push token
   const handleRequestPhonePermission = async () => {

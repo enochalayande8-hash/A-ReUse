@@ -902,6 +902,16 @@ export const disablePushNotifications = async (userId: string, token?: string): 
   ]);
 };
 
+export const resetLocalPushSessionCache = (prevUserId?: string | null): void => {
+  if (prevUserId) {
+    syncedTokenByUser.delete(prevUserId);
+  } else {
+    syncedTokenByUser.clear();
+  }
+  clearStaleCachedToken();
+  notifyDiagnosticsListeners();
+};
+
 export const unregisterDevicePushOnLogout = async (userId?: string): Promise<void> => {
   const cachedToken = getCachedFcmToken();
   if (!cachedToken) return;

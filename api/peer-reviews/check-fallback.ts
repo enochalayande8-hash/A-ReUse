@@ -30,6 +30,12 @@ function getAnchorMs(sub: Record<string, any>): number {
   return Number.isNaN(parsed) ? Date.now() : parsed;
 }
 
+function isMissingIndexError(err: unknown): boolean {
+  const code = String((err as any)?.code || '').toLowerCase();
+  const msg = String((err as any)?.message || err || '').toLowerCase();
+  return code === 'failed-precondition' || code === '9' || msg.includes('requires an index');
+}
+
 export default async function handler(req: ApiRequest, res: ApiResponse): Promise<void> {
   if (!allowMethods(req, res, ['POST'])) {
     return;
@@ -47,14 +53,83 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
 
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
+    const allowAllTargets = isActiveAdminCaller(caller);
+    const targetSubIdFilter =
+      typeof body?.submissionId === 'string' && body.submissionId.trim()
+        ? body.submissionId.trim()
+        : null;
+
+    let precheckedCallerSubs: Array<Record<string, any>> | null = null;
+    if (!allowAllTargets) {
+      let ownSnap;
+      try {
+        ownSnap = await adminDb
+          .collection('submissions')
+          .where('userId', '==', caller.uid)
+          .where('peerReviewEnabled', '==', true)
+          .limit(40)
+          .get();
+      } catch (err) {
+        if (!isMissingIndexError(err)) throw err;
+        ownSnap = await adminDb
+          .collection('submissions')
+          .where('userId', '==', caller.uid)
+          .limit(50)
+          .get();
+      }
+
+      precheckedCallerSubs = ownSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Record<string, any>));
+      const hasHeld = precheckedCallerSubs.some(
+        (s) =>
+          s.submissionCategory === 'CHALLENGE' &&
+          s.pointsEntitlementStatus === 'PENDING_OBLIGATION' &&
+          s.peerReviewStatus !== 'OVERRIDDEN'
+      );
+      const hasFallbackEligible = precheckedCallerSubs.some((s) => {
+        if (targetSubIdFilter && s.id !== targetSubIdFilter) return false;
+        if (s.submissionCategory !== 'CHALLENGE' && !s.challengeId) return false;
+        if (s.peerReviewStatus === 'OVERRIDDEN' || s.peerReviewFallbackApplied === true) return false;
+        if (s.status !== 'PENDING') return false;
+        const completed = Number(s.peerReviewCompletedCount || 0);
+        if (completed < MIN_VALID_PEER_REVIEWS || completed >= STANDARD_PEER_REVIEWS) return false;
+        return nowMs - getAnchorMs(s) >= SIX_HOURS_MS;
+      });
+
+      if (!hasHeld && !hasFallbackEligible) {
+        sendJson(res, 200, {
+          success: true,
+          releasedSubmissionIds: [],
+          fallbackFinalizedIds: [],
+          waitStartedSubmissionIds: [],
+        });
+        return;
+      }
+    }
+
+    let strictPendingQueryUsed = false;
+    const fetchPendingPeerSubs = async () => {
+      try {
+        const snap = await adminDb
+          .collection('submissions')
+          .where('peerReviewEnabled', '==', true)
+          .where('status', '==', 'PENDING')
+          .limit(150)
+          .get();
+        strictPendingQueryUsed = true;
+        return snap;
+      } catch (err) {
+        if (!isMissingIndexError(err)) throw err;
+        return adminDb
+          .collection('submissions')
+          .where('peerReviewEnabled', '==', true)
+          .limit(150)
+          .get();
+      }
+    };
 
     const [settingsSnap, subsSnap, challengesSnap] = await Promise.all([
       adminDb.collection('settings').doc('impactSettings').get(),
-      adminDb
-        .collection('submissions')
-        .where('peerReviewEnabled', '==', true)
-        .limit(200)
-        .get(),
+      fetchPendingPeerSubs(),
       adminDb.collection('challenges').limit(100).get(),
     ]);
 
@@ -66,7 +141,10 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
     const challengeMap = new Map<string, Record<string, any>>();
     challengesSnap.docs.forEach((d) => challengeMap.set(d.id, { id: d.id, ...d.data() }));
 
-    const allPeerSubs = subsSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Record<string, any>));
+    const mergedSubMap = new Map<string, Record<string, any>>();
+    (precheckedCallerSubs || []).forEach((s) => mergedSubMap.set(s.id, s));
+    subsSnap.docs.forEach((d) => mergedSubMap.set(d.id, { id: d.id, ...d.data() }));
+    const allPeerSubs = Array.from(mergedSubMap.values());
 
     const releasedSubmissionIds: string[] = [];
     const fallbackFinalizedIds: string[] = [];
@@ -108,9 +186,9 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         const completedObligationCount = votesSnap.size;
         const remainingNeeded = Math.max(0, STANDARD_PEER_REVIEWS - completedObligationCount);
 
-        const availableOthers = allPeerSubs.filter((s) => {
+        const isAvailableOther = (s: Record<string, any>) => {
           if (s.userId === caller.uid || s.challengeId !== cId) return false;
-          if (s.peerReviewStatus === 'OVERRIDDEN') return false;
+          if (s.peerReviewStatus === 'OVERRIDDEN' || s.peerReviewEnabled !== true) return false;
           if (isMaster) {
             if (!callerGroupId || !s.masterGroupId || s.masterGroupId === callerGroupId) {
               return false;
@@ -118,7 +196,26 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
           }
           const votes = Array.isArray(s.peerReviewVotes) ? s.peerReviewVotes : [];
           return !votes.some((v: any) => v.reviewerId === caller.uid);
-        });
+        };
+
+        let availableOthers = allPeerSubs.filter(isAvailableOther);
+        // Since >5 extra reviews on finalized challenge submissions still satisfy obligation, verify non-PENDING challenge subs before releasing 6h wait
+        if (availableOthers.length < remainingNeeded && strictPendingQueryUsed) {
+          try {
+            const challengeAllSnap = await adminDb
+              .collection('submissions')
+              .where('challengeId', '==', cId)
+              .where('peerReviewEnabled', '==', true)
+              .limit(50)
+              .get();
+            const extraSubs = challengeAllSnap.docs.map(
+              (d) => ({ id: d.id, ...d.data() } as Record<string, any>)
+            );
+            availableOthers = extraSubs.filter(isAvailableOther);
+          } catch {
+            // Keep pending set if challenge composite index is absent
+          }
+        }
 
         const matchingHeld = callerHeldSubs.filter((s) => s.challengeId === cId);
         const isConstrained = remainingNeeded > 0 && availableOthers.length < remainingNeeded;
@@ -296,12 +393,6 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
     }
 
     // 2) Submitter-side >= 6h fallback proportional scoring (>= 2 valid peer reviews)
-    const allowAllTargets = isActiveAdminCaller(caller);
-    const targetSubIdFilter =
-      typeof body?.submissionId === 'string' && body.submissionId.trim()
-        ? body.submissionId.trim()
-        : null;
-
     const candidateSubsForFallback = allPeerSubs.filter((s) => {
       if (targetSubIdFilter && s.id !== targetSubIdFilter) return false;
       if (!allowAllTargets && s.userId !== caller.uid) return false;

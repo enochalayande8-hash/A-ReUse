@@ -11,7 +11,7 @@ import {
   type ApiResponse,
 } from './_lib/notificationAuth.js';
 
-const RANKINGS_CACHE_TTL_MS = 5 * 60 * 1000;
+const RANKINGS_CACHE_TTL_MS = 10 * 60 * 1000;
 const RANKINGS_FRESH_COOLDOWN_MS = 60_000;
 const RANKINGS_ADMIN_FRESH_COOLDOWN_MS = 15_000;
 const RANKINGS_SNAPSHOT_DOC_ID = 'rankingsSnapshot';
@@ -24,6 +24,7 @@ const MAX_REG_DOCS_SCAN = 3000;
 let cachedRankingsPayload: Record<string, unknown> | null = null;
 let cachedRankingsExpiresAt = 0;
 let cachedRankingsComputedAt = 0;
+let cachedRankingsOrigin: 'COMPUTED' | 'SNAPSHOT' | null = null;
 let inFlightRankingsPromise: Promise<Record<string, unknown>> | null = null;
 
 function isMasterChallengeDoc(data: Record<string, any>): boolean {
@@ -70,13 +71,18 @@ function sendCachedRankingsJson(
   res: ApiResponse,
   payload: Record<string, unknown>,
   bypassCdnCache: boolean,
-  staleMeta?: { stale: true; staleReason: 'QUOTA_EXCEEDED' | 'UNAVAILABLE' | 'SNAPSHOT' }
+  staleMeta?: {
+    stale: true;
+    staleReason: 'QUOTA_EXCEEDED' | 'UNAVAILABLE' | 'SNAPSHOT';
+    snapshotSavedAt?: string;
+  }
 ): void {
   const responseBody = staleMeta
     ? {
         ...payload,
         stale: true,
         staleReason: staleMeta.staleReason,
+        ...(staleMeta.snapshotSavedAt ? { snapshotSavedAt: staleMeta.snapshotSavedAt } : {}),
       }
     : payload;
 
@@ -86,7 +92,7 @@ function sendCachedRankingsJson(
     'Cache-Control',
     bypassCdnCache || staleMeta
       ? 'no-store'
-      : 'public, max-age=30, s-maxage=60, stale-while-revalidate=1800'
+      : 'public, max-age=60, s-maxage=120, stale-while-revalidate=86400'
   );
   if (staleMeta) {
     res.setHeader('X-Rankings-Stale', '1');
@@ -453,6 +459,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         cachedRankingsPayload = snapshot.payload;
         cachedRankingsComputedAt = snapshot.computedAtMs;
         cachedRankingsExpiresAt = snapshot.computedAtMs + RANKINGS_CACHE_TTL_MS;
+        cachedRankingsOrigin = 'SNAPSHOT';
 
         if (canServeSnapshot) {
           sendCachedRankingsJson(res, snapshot.payload, forceFresh);
@@ -468,6 +475,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
           cachedRankingsPayload = payload;
           cachedRankingsComputedAt = finishedAt;
           cachedRankingsExpiresAt = finishedAt + RANKINGS_CACHE_TTL_MS;
+          cachedRankingsOrigin = 'COMPUTED';
           await writePersistentRankingsSnapshot(db, payload, finishedAt);
           return payload;
         })
@@ -484,15 +492,19 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
   } catch (err: any) {
     const kind = classifyAdminFirestoreError(err);
     const reason = sanitizeServerErrorReason(err);
+    if (cachedRankingsPayload) {
+      console.warn(`[RankingsAPI] Serving stale ${cachedRankingsOrigin || 'CACHED'} rankings (${kind}):`, reason);
+      sendCachedRankingsJson(res, cachedRankingsPayload, true, {
+        stale: true,
+        staleReason: kind === 'UNKNOWN' ? 'SNAPSHOT' : kind,
+        ...(cachedRankingsComputedAt > 0
+          ? { snapshotSavedAt: new Date(cachedRankingsComputedAt).toISOString() }
+          : {}),
+      });
+      return;
+    }
     if (kind === 'QUOTA_EXCEEDED' || kind === 'UNAVAILABLE') {
       console.warn(`[RankingsAPI] Firestore ${kind}:`, reason);
-      if (cachedRankingsPayload) {
-        sendCachedRankingsJson(res, cachedRankingsPayload, true, {
-          stale: true,
-          staleReason: kind,
-        });
-        return;
-      }
       sendJson(res, 503, {
         error:
           kind === 'QUOTA_EXCEEDED'

@@ -15,6 +15,7 @@ import {
 } from '../services/firebase/firestoreService';
 import { compressImageFile } from '../utils/mediaCompression';
 import { getUserBadges } from '../utils/badgeUtils';
+import { mergeCommunityPostsPage } from '../utils/connectUtils';
 import { EmptyState } from '../components/EmptyState';
 import { ImageModal } from '../components/ImageModal';
 import { UserProfileModal } from '../components/UserProfileModal';
@@ -47,6 +48,9 @@ import {
 interface ConnectPageProps {
   posts?: CommunityPost[];
   isDataUnavailable?: boolean;
+  hasMorePosts?: boolean;
+  isLoadingMorePosts?: boolean;
+  onLoadMorePosts?: () => Promise<void> | void;
   onPostCreated: () => void;
   onNavigateToAuth: () => void;
 }
@@ -56,6 +60,9 @@ const REACTION_EMOJIS = ['👍', '❤️', '🌱', '👏', '🔥'] as const;
 export const ConnectPage: React.FC<ConnectPageProps> = ({
   posts = [],
   isDataUnavailable = false,
+  hasMorePosts = false,
+  isLoadingMorePosts = false,
+  onLoadMorePosts,
   onPostCreated,
   onNavigateToAuth,
 }) => {
@@ -113,13 +120,9 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
   const [replyTargetByPost, setReplyTargetByPost] = useState<Record<string, ConnectComment | null>>({});
   const [submittingCommentByPost, setSubmittingCommentByPost] = useState<Record<string, boolean>>({});
 
-  // Sort posts: Pinned posts first, then chronological descending
+  // Sort & deduplicate posts: Pinned posts first, then chronological descending
   const sortPosts = (rawPosts: CommunityPost[]): CommunityPost[] => {
-    return [...rawPosts].sort((a, b) => {
-      if (a.isPinned && !b.isPinned) return -1;
-      if (!a.isPinned && b.isPinned) return 1;
-      return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
-    });
+    return mergeCommunityPostsPage([], rawPosts);
   };
 
   useEffect(() => {
@@ -127,6 +130,18 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
       setLocalPosts(sortPosts(posts));
     }
   }, [posts]);
+
+  useEffect(() => {
+    setShowCreateModal(false);
+    setExpandedCommentsByPost({});
+    setCommentsByPost({});
+    setCommentDraftByPost({});
+    setReplyTargetByPost({});
+    setDeleteConfirmPost(null);
+    setSelectedProfileUser(null);
+    setError(null);
+    setSuccessMsg(null);
+  }, [user?.id, isAuthenticated]);
 
   useEffect(() => {
     return () => {
@@ -1395,6 +1410,19 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
               </div>
             );
           })}
+
+          {hasMorePosts && onLoadMorePosts && (
+            <div className="pt-2 pb-1 flex justify-center">
+              <button
+                type="button"
+                onClick={() => onLoadMorePosts()}
+                disabled={isLoadingMorePosts}
+                className="px-5 py-2.5 rounded-xl bg-white hover:bg-[#fbf7ed] border border-[#eadfce] text-xs font-bold text-[#40281d] shadow-2xs disabled:opacity-60 transition-colors cursor-pointer"
+              >
+                {isLoadingMorePosts ? 'Loading older discussions...' : 'Load Older Discussions'}
+              </button>
+            </div>
+          )}
         </div>
       )}
 

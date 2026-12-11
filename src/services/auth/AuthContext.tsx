@@ -35,9 +35,17 @@ import {
 } from '../firebase/firestoreService';
 import { removeUserSnapshot, clearAllUserSnapshots } from '../../utils/offlineSnapshotCache';
 import { doc, onSnapshot } from 'firebase/firestore';
-import { db } from '../firebase/firebaseConfig';
-import { unregisterDevicePushOnLogout } from '../firebase/messagingService';
+import { db, getFirestoreInstanceEpoch } from '../firebase/firebaseConfig';
+import { resetLocalPushSessionCache, unregisterDevicePushOnLogout } from '../firebase/messagingService';
 import { isAndroidAppOrWebView, readSafeJson, writeSafeJson } from '../firebase/safeStorage';
+import {
+  coordinateAccountTransition,
+  getActiveSessionUid,
+  getSessionEpoch,
+  isSessionCurrent,
+  registerActiveFirestoreListener,
+  setActiveSessionUid,
+} from './sessionIsolation';
 import {
   classifyFirestoreError,
   clearFirestoreServiceStatus,
@@ -213,6 +221,7 @@ async function resolveUserSession(
   profileReadFailed: boolean;
   isReturningMember: boolean;
 }> {
+  const capturedEpoch = getSessionEpoch();
   const cleanEmailKey = (fbUser?.email || '').toLowerCase().trim();
   const pendingSignup = cleanEmailKey ? pendingSignupByEmail.get(cleanEmailKey) : undefined;
   const effectiveFullName = customFullName || pendingSignup?.fullName;
@@ -291,7 +300,10 @@ async function resolveUserSession(
         ).catch(() => {});
       }
     } else if (!profileReadFailed) {
-      const isAppointed = await checkIfUserIsAdminInFirestore(fbUser.uid, cleanEmail);
+      const isAppointed = await checkIfUserIsAdminInFirestore(fbUser.uid, cleanEmail, {
+        existingUserRole: existingUser?.role,
+        bypassCache,
+      });
       if (isAppointed) {
         resolvedRole = 'ADMIN';
         resolvedAdminStatus = 'ACTIVE';
@@ -401,13 +413,13 @@ async function resolveUserSession(
     });
 
     if (!profileReadFailed) {
-      // 2. Reconcile verified stats & wiped profile fields only once per session when record looks missing/incomplete
+      // 2. Reconcile verified stats & wiped profile fields only when record looks missing or incomplete
       const shouldReconcile =
         !freshSignupDetected &&
         !reconciledSessionUidSet.has(fbUser.uid) &&
         (!existingUser ||
-          ((Number(resolvedUser.verifiedPoints) || 0) === 0 &&
-            (Number(resolvedUser.verifiedActionsCount) || 0) === 0) ||
+          existingUser.verifiedPoints === undefined ||
+          existingUser.verifiedActionsCount === undefined ||
           isGenericDisplayName(resolvedUser.fullName, cleanEmail) ||
           !resolvedUser.membershipCategory);
 
@@ -425,13 +437,15 @@ async function resolveUserSession(
         resolvedUser.fullName !== existingUser.fullName ||
         (resolvedUser.verifiedPoints || 0) > (existingUser.verifiedPoints || 0);
 
-      if (needsSaveUser) {
+      if (needsSaveUser && isSessionCurrent(capturedEpoch, fbUser?.uid)) {
         await saveUserToFirestore(resolvedUser, existingUser).catch(() => {});
       }
     }
 
-    // Persist verified onboarding snapshot locally as a defensive guard against transient quota errors
-    persistVerifiedOnboardingSnapshot(resolvedUser);
+    // Persist verified onboarding snapshot locally only if this session is still active
+    if (isSessionCurrent(capturedEpoch, fbUser?.uid)) {
+      persistVerifiedOnboardingSnapshot(resolvedUser);
+    }
 
     // 3. Synchronize backend Express session (hydrating db.json up to Firestore truth, NEVER downgrading)
     if (!profileReadFailed) {
@@ -495,7 +509,9 @@ async function resolveUserSession(
             ),
           };
           if (isTopAdmin) mergedUser.role = 'TOP_ADMIN';
-          persistVerifiedOnboardingSnapshot(mergedUser);
+          if (isSessionCurrent(capturedEpoch, fbUser?.uid)) {
+            persistVerifiedOnboardingSnapshot(mergedUser);
+          }
           return {
             user: mergedUser,
             token: res.token,
@@ -537,8 +553,57 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [profileReadDegraded, setProfileReadDegraded] = useState<boolean>(false);
   const [agreementSkipped, setAgreementSkipped] = useState<boolean>(false);
   const [isReturningMember, setIsReturningMember] = useState<boolean>(false);
+  const [firestoreEpoch, setFirestoreEpoch] = useState<number>(() => getFirestoreInstanceEpoch());
   const latestUserRef = useRef<User | null>(null);
   latestUserRef.current = user;
+
+  const transitionAccountSession = useCallback(
+    async (
+      previousUid: string | null | undefined,
+      nextUid: string | null | undefined,
+      forceTeardown = false
+    ): Promise<number> => {
+      const cleanPrev = previousUid?.trim() || null;
+      const cleanNext = nextUid?.trim() || null;
+      const { epoch } = await coordinateAccountTransition({
+        previousUid: cleanPrev,
+        nextUid: cleanNext,
+        forceTeardown,
+        clearSnapshots: (prev) => {
+          if (prev) {
+            removeUserSnapshot(prev);
+            clearAgreementSkippedInSession(prev);
+            freshSignupUidSet.delete(prev);
+            reconciledSessionUidSet.delete(prev);
+          }
+          clearAllUserSnapshots();
+        },
+        invalidateCaches: () => {
+          inFlightSessionByUid.clear();
+          invalidateFirestoreCache();
+        },
+        resetUiState: () => {
+          setAgreementSkipped(false);
+          setIsReturningMember(false);
+          setProfileReadDegraded(false);
+          setStoredToken(null);
+          setToken(null);
+          setUser(null);
+        },
+        resetLocalPushCache: (prev) => {
+          resetLocalPushSessionCache(prev);
+        },
+        clearPersistence: async () => {
+          await clearClientFirestoreCacheOnSignOut().catch(() => {
+            invalidateFirestoreCache();
+          });
+          setFirestoreEpoch(getFirestoreInstanceEpoch());
+        },
+      });
+      return epoch;
+    },
+    []
+  );
 
   useEffect(() => {
     return subscribeFirestoreServiceStatus((nextError) => {
@@ -556,10 +621,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (currentToken) {
         api.getMe()
           .then((res) => {
-            if (isMounted) setUser(res.user);
+            if (isMounted) {
+              setActiveSessionUid(res.user?.id || null);
+              setUser(res.user);
+            }
           })
           .catch(() => {
             if (isMounted) {
+              setActiveSessionUid(null);
               setStoredToken(null);
               setToken(null);
               setUser(null);
@@ -581,7 +650,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       .then(async (result) => {
         if (result && result.user && isMounted) {
           try {
-            const session = await resolveUserSession(result.user, undefined, undefined, latestUserRef.current);
+            const prevUid =
+              latestUserRef.current?.id || latestUserRef.current?.firebaseUid || getActiveSessionUid();
+            const epoch = await transitionAccountSession(prevUid, result.user.uid);
+            const fallbackUser =
+              prevUid && prevUid === result.user.uid ? latestUserRef.current : null;
+            const session = await resolveUserSession(result.user, undefined, undefined, fallbackUser);
+            if (!isMounted || !isSessionCurrent(epoch, result.user.uid)) return;
             setStoredToken(session.token);
             setToken(session.token);
             setUser(session.user);
@@ -609,13 +684,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       if (fbUser) {
         try {
-          const prevUid = latestUserRef.current?.id || latestUserRef.current?.firebaseUid;
-          if (prevUid && prevUid !== fbUser.uid) {
-            removeUserSnapshot(prevUid);
-            invalidateFirestoreCache();
-          }
-          const session = await resolveUserSession(fbUser, undefined, undefined, latestUserRef.current);
-          if (isMounted) {
+          const prevUid =
+            latestUserRef.current?.id || latestUserRef.current?.firebaseUid || getActiveSessionUid();
+          const epoch = await transitionAccountSession(prevUid, fbUser.uid);
+          const fallbackUser =
+            prevUid && prevUid === fbUser.uid ? latestUserRef.current : null;
+          const session = await resolveUserSession(fbUser, undefined, undefined, fallbackUser);
+          if (isMounted && isSessionCurrent(epoch, fbUser.uid)) {
             setStoredToken(session.token);
             setToken(session.token);
             setUser(session.user);
@@ -634,24 +709,42 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           if (isMounted) setIsLoading(false);
         }
       } else {
+        const prevUid =
+          latestUserRef.current?.id || latestUserRef.current?.firebaseUid || getActiveSessionUid();
         const currentToken = getStoredToken();
         if (currentToken) {
           try {
             const res = await api.getMe();
             if (isMounted) {
+              const apiUid = res.user?.id || res.user?.firebaseUid || '';
+              if (prevUid && apiUid && prevUid !== apiUid) {
+                await transitionAccountSession(prevUid, apiUid);
+              } else {
+                setActiveSessionUid(apiUid || null);
+              }
               setUser(res.user);
               setIsReturningMember(true);
             }
           } catch {
             if (isMounted) {
-              setStoredToken(null);
-              setToken(null);
-              setUser(null);
-              setIsReturningMember(false);
+              if (prevUid) {
+                await transitionAccountSession(prevUid, null);
+              } else {
+                setActiveSessionUid(null);
+                setStoredToken(null);
+                setToken(null);
+                setUser(null);
+                setIsReturningMember(false);
+              }
             }
           }
-        } else {
-          if (isMounted) setUser(null);
+        } else if (isMounted) {
+          if (prevUid) {
+            await transitionAccountSession(prevUid, null);
+          } else {
+            setActiveSessionUid(null);
+            setUser(null);
+          }
         }
         if (isMounted) setIsLoading(false);
       }
@@ -661,7 +754,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       isMounted = false;
       unsubscribe();
     };
-  }, []);
+  }, [transitionAccountSession]);
 
   // Real-time synchronization of profile fields, stats, terms, and administrative status
   useEffect(() => {
@@ -670,20 +763,26 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const userId = auth?.currentUser?.uid || user.id || (user as any).firebaseUid;
     if (!userId) return;
 
+    let isListenerActive = true;
     let unsubUser: (() => void) | null = null;
     try {
       const uRef = doc(db, 'users', userId);
-      unsubUser = onSnapshot(
-        uRef,
-        (snap) => {
-          if (!snap.metadata?.fromCache && getCurrentFirestoreServiceStatus()) {
-            clearFirestoreServiceStatus();
-            setProfileReadDegraded(false);
-          }
-          if (snap.exists()) {
-            const data = snap.data();
-            setUser((prev) => {
-              if (!prev) return null;
+      unsubUser = registerActiveFirestoreListener(
+        onSnapshot(
+          uRef,
+          (snap) => {
+            if (!isListenerActive) return;
+            const currentUid = getActiveSessionUid();
+            if (currentUid && currentUid !== userId) return;
+            if (!snap.metadata?.fromCache && getCurrentFirestoreServiceStatus()) {
+              clearFirestoreServiceStatus();
+              setProfileReadDegraded(false);
+            }
+            if (snap.exists()) {
+              const data = snap.data();
+              setUser((prev) => {
+                if (!prev) return null;
+                if (prev.id !== userId && prev.firebaseUid !== userId) return prev;
               const nextRole = isOwner ? 'TOP_ADMIN' : (data.role || prev.role);
               const nextFullName =
                 data.fullName && !isGenericDisplayName(data.fullName, prev.email)
@@ -793,24 +892,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           }
         },
         (err) => {
+          if (!isListenerActive) return;
           console.warn('[AuthContext] User doc snapshot listener error:', err);
           if (isTransientOrQuotaFirestoreError(err)) {
             reportFirestoreError(err, 'AuthContext.onSnapshot');
           }
         }
+      )
       );
     } catch (err) {
       console.warn('[AuthContext] Note subscribing to user doc:', err);
     }
 
     return () => {
+      isListenerActive = false;
       if (unsubUser) unsubUser();
     };
-  }, [user?.id, user?.email]);
+  }, [user?.id, user?.email, firestoreEpoch]);
 
   const login = async (email: string, password: string) => {
     setIsLoading(true);
     const cleanEmail = email.trim();
+    const prevUid =
+      latestUserRef.current?.id || latestUserRef.current?.firebaseUid || getActiveSessionUid();
     let fbError: any = null;
 
     try {
@@ -819,7 +923,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         try {
           const userCredential = await signInWithEmailAndPassword(auth, cleanEmail, password);
           const fbUser = userCredential.user;
-          const session = await resolveUserSession(fbUser, undefined, undefined, latestUserRef.current);
+          const epoch = await transitionAccountSession(prevUid, fbUser.uid);
+          const fallbackUser =
+            prevUid && prevUid === fbUser.uid ? latestUserRef.current : null;
+          const session = await resolveUserSession(fbUser, undefined, undefined, fallbackUser);
+          if (!isSessionCurrent(epoch, fbUser.uid)) return;
 
           setStoredToken(session.token);
           setToken(session.token);
@@ -839,6 +947,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       try {
         const localRes = await api.login({ email: cleanEmail, password });
         if (localRes && localRes.user) {
+          const nextUid = localRes.user.id || localRes.user.firebaseUid || '';
+          const epoch = await transitionAccountSession(prevUid, nextUid);
+          if (nextUid && !isSessionCurrent(epoch, nextUid)) return;
           setStoredToken(localRes.token);
           setToken(localRes.token);
           setUser(localRes.user);
@@ -853,7 +964,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       }
 
-      // 3. If both failed, display clear, actionable Firebase error
+      // 3. If both failed, display clear, actionable Firebase error (previous Account A remains intact)
       if (fbError) {
         if (fbError.code === 'auth/invalid-credential' || fbError.code === 'auth/wrong-password') {
           throw new Error('Incorrect email or password. If you have not created an account yet, please click "Sign Up" below.');
@@ -881,6 +992,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setIsLoading(true);
     const cleanEmail = email.trim();
     const cleanName = fullName.trim();
+    const prevUid =
+      latestUserRef.current?.id || latestUserRef.current?.firebaseUid || getActiveSessionUid();
     let fbError: any = null;
 
     try {
@@ -912,6 +1025,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         try {
           const userCredential = await createUserWithEmailAndPassword(auth, cleanEmail, password);
           const fbUser = userCredential.user;
+          const epoch = await transitionAccountSession(prevUid, fbUser.uid);
 
           if (cleanName && fbUser) {
             await updateFirebaseProfile(fbUser, { displayName: cleanName }).catch(() => {});
@@ -922,6 +1036,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           }
 
           const session = await resolveUserSession(fbUser, cleanName, extraFields);
+          if (!isSessionCurrent(epoch, fbUser.uid)) return;
 
           clearAgreementSkippedInSession(fbUser?.uid);
           setAgreementSkipped(false);
@@ -954,6 +1069,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         });
 
         if (res && res.user) {
+          const nextUid = res.user.id || res.user.firebaseUid || '';
+          const epoch = await transitionAccountSession(prevUid, nextUid);
+          if (nextUid && !isSessionCurrent(epoch, nextUid)) return;
           setStoredToken(res.token);
           setToken(res.token);
           setUser(res.user);
@@ -979,6 +1097,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const loginWithGoogle = async () => {
     setIsLoading(true);
+    const prevUid =
+      latestUserRef.current?.id || latestUserRef.current?.firebaseUid || getActiveSessionUid();
     try {
       if (!auth) {
         throw new Error('Google Authentication is initializing. Please sign in with email and password in the meantime.');
@@ -1016,7 +1136,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       if (resultUser) {
-        const session = await resolveUserSession(resultUser, undefined, undefined, latestUserRef.current);
+        const epoch = await transitionAccountSession(prevUid, resultUser.uid);
+        const fallbackUser =
+          prevUid && prevUid === resultUser.uid ? latestUserRef.current : null;
+        const session = await resolveUserSession(resultUser, undefined, undefined, fallbackUser);
+        if (!isSessionCurrent(epoch, resultUser.uid)) return;
         setStoredToken(session.token);
         setToken(session.token);
         setUser(session.user);
@@ -1040,7 +1164,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const loginWithHandoffData = async (data: { uid: string; email: string; fullName: string; token: string }) => {
     setIsLoading(true);
+    const prevUid =
+      latestUserRef.current?.id || latestUserRef.current?.firebaseUid || getActiveSessionUid();
     try {
+      const epoch = await transitionAccountSession(prevUid, data.uid);
       const cleanEmail = (data.email || '').toLowerCase().trim();
       const isTop = isDesignatedTopAdmin(cleanEmail, data.uid);
 
@@ -1055,6 +1182,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         console.warn('[Firestore] Note reading user document on handoff:', fsErr);
       }
 
+      if (!isSessionCurrent(epoch, data.uid)) return;
+
       if (existingUser) {
         let resolvedUser: User = { ...existingUser, id: data.uid, firebaseUid: data.uid };
         if (isTop) {
@@ -1066,9 +1195,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           resolvedUser,
           isTop || resolvedUser.role === 'ADMIN'
         );
+        if (!isSessionCurrent(epoch, data.uid)) return;
+        persistVerifiedOnboardingSnapshot(resolvedUser);
         setStoredToken(data.token);
         setToken(data.token);
         setUser(resolvedUser);
+        setIsReturningMember(true);
+        setAgreementSkipped(hasSkippedAgreementInSession(data.uid));
         return;
       }
 
@@ -1094,7 +1227,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
 
       newUser = await reconcileUserStatsFromFirestore(newUser, initialRole === 'TOP_ADMIN');
+      if (!isSessionCurrent(epoch, data.uid)) return;
       await saveUserToFirestore(newUser).catch(() => {});
+      persistVerifiedOnboardingSnapshot(newUser);
       setStoredToken(data.token);
       setToken(data.token);
       setUser(newUser);
@@ -1104,32 +1239,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const logout = async () => {
-    const logoutUid = user?.id || auth?.currentUser?.uid;
+    const logoutUid =
+      user?.id || user?.firebaseUid || auth?.currentUser?.uid || getActiveSessionUid();
     setIsLoading(true);
     try {
-      await unregisterDevicePushOnLogout(logoutUid).catch(() => {});
+      await unregisterDevicePushOnLogout(logoutUid || undefined).catch(() => {});
       if (auth) {
         await firebaseSignOut(auth).catch(() => {});
       }
       await api.logout().catch(() => {});
     } finally {
-      clearAgreementSkippedInSession(logoutUid);
-      if (logoutUid) {
-        freshSignupUidSet.delete(logoutUid);
-        reconciledSessionUidSet.delete(logoutUid);
-      }
-      removeUserSnapshot(logoutUid);
-      clearAllUserSnapshots();
-      setAgreementSkipped(false);
-      setIsReturningMember(false);
-      setProfileReadDegraded(false);
-      setStoredToken(null);
-      setToken(null);
-      setUser(null);
-      await Promise.resolve();
-      await clearClientFirestoreCacheOnSignOut().catch(() => {
-        invalidateFirestoreCache();
-      });
+      await transitionAccountSession(logoutUid, null, true);
       setIsLoading(false);
     }
   };

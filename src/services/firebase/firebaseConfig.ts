@@ -25,6 +25,10 @@ import {
   User as FirebaseUser,
   Auth,
 } from 'firebase/auth';
+import {
+  cleanupAllActiveFirestoreListeners,
+  registerActiveFirestoreListener,
+} from '../auth/sessionIsolation';
 import firebaseAppletConfig from '../../../firebase-applet-config.json';
 
 // Web app's Firebase configuration loaded from canonical applet config with environment variable overrides
@@ -94,27 +98,50 @@ function createFirestoreInstance(): Firestore | null {
 export let db: Firestore = createFirestoreInstance() as Firestore;
 export let firestore: Firestore = db;
 
+let persistenceResetInFlight: Promise<void> | null = null;
+let firestoreInstanceEpoch = 1;
+
+export function getFirestoreInstanceEpoch(): number {
+  return firestoreInstanceEpoch;
+}
+
+export { registerActiveFirestoreListener, cleanupAllActiveFirestoreListeners };
+
 /**
- * Safely clears local IndexedDB persistence on sign-out and immediately re-creates
- * the Firestore client instance so subsequent sign-ins in the same SPA session continue working.
+ * Safely unsubscribes active listeners, clears local IndexedDB persistence when no other tab
+ * holds the lock, and re-creates the Firestore client instance so subsequent sign-ins work cleanly.
  */
 export async function clearClientFirestorePersistenceOnSignOut(): Promise<void> {
   if (!app || !db) return;
-  const previousDb = db;
-  try {
-    await terminate(previousDb);
-    await clearIndexedDbPersistence(previousDb).catch(() => {
-      // Expected if another open tab still holds a multi-tab IndexedDB lock
-    });
-  } catch {
-    // Ignore cleanup errors on restricted environments
-  } finally {
-    const freshDb = createFirestoreInstance();
-    if (freshDb) {
-      db = freshDb;
-      firestore = freshDb;
-    }
+  if (persistenceResetInFlight) {
+    return persistenceResetInFlight;
   }
+
+  const run = async () => {
+    cleanupAllActiveFirestoreListeners();
+    const previousDb = db;
+    try {
+      await terminate(previousDb);
+      await clearIndexedDbPersistence(previousDb).catch(() => {
+        // Expected when another open tab holds the persistentMultipleTabManager lock
+      });
+    } catch {
+      // Ignore cleanup errors on restricted environments
+    } finally {
+      const freshDb = createFirestoreInstance();
+      if (freshDb) {
+        db = freshDb;
+        firestore = freshDb;
+        firestoreInstanceEpoch += 1;
+      }
+    }
+  };
+
+  persistenceResetInFlight = run().finally(() => {
+    persistenceResetInFlight = null;
+  });
+
+  return persistenceResetInFlight;
 }
 
 export const googleProvider = new GoogleAuthProvider();

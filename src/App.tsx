@@ -41,7 +41,8 @@ import { api, ApiHttpError } from './services/api';
 import {
   fetchChallengesFromFirestore,
   fetchPrizesFromFirestore,
-  fetchCommunityPostsFromFirestore,
+  fetchCommunityPostsPageFromFirestore,
+  CONNECT_FEED_PAGE_SIZE,
   fetchOrgProfileFromFirestore,
   fetchUserSubmissionsFromFirestore,
   fetchAdminSubmissionsFromFirestore,
@@ -52,6 +53,7 @@ import {
   invalidateFirestoreCache,
   verifyFirestoreConnection,
 } from './services/firebase/firestoreService';
+import { mergeCommunityPostsPage } from './utils/connectUtils';
 import {
   Challenge,
   Prize,
@@ -133,17 +135,25 @@ const MainContent: React.FC = () => {
     updatedAt: initialPublicSnapshot?.savedAt,
   }));
   const [postsUnavailable, setPostsUnavailable] = useState<boolean>(false);
+  const [hasMorePosts, setHasMorePosts] = useState<boolean>(false);
+  const [isLoadingMorePosts, setIsLoadingMorePosts] = useState<boolean>(false);
   const [preselectedChallengeId, setPreselectedChallengeId] = useState<string | null>(null);
   const [focusedChallengeId, setFocusedChallengeId] = useState<string | null>(null);
 
   const publicFetchInFlightRef = useRef<Promise<void> | null>(null);
   const lastPublicFetchAtRef = useRef<number>(0);
+  const postsNextCursorRef = useRef<any>(null);
+  const loadedExtraPostsRef = useRef<CommunityPost[]>([]);
   const userFetchInFlightRef = useRef<Promise<void> | null>(null);
   const lastUserFetchAtRef = useRef<number>(0);
   const lastUserFetchKeyRef = useRef<string>('');
   const hydratedSnapshotUidRef = useRef<string>('');
+  const activeUserIdRef = useRef<string>(user?.id || '');
+  activeUserIdRef.current = user?.id || '';
   const isAdminRef = useRef<boolean>(isAdmin);
   isAdminRef.current = isAdmin;
+  const challengesRef = useRef<Challenge[]>(challenges);
+  challengesRef.current = challenges;
 
   const normalizeTab = (tab?: string | null): string => {
     if (!tab) return 'home';
@@ -204,7 +214,7 @@ const MainContent: React.FC = () => {
             orgRes,
             fsChallenges,
             fsPrizes,
-            fsPosts,
+            fsPostsPage,
             fsOrg,
           ] = await Promise.all([
             api.getChallenges().catch(() => ({ challenges: [] })),
@@ -244,7 +254,11 @@ const MainContent: React.FC = () => {
                 }
                 return [] as Prize[];
               }),
-            fetchCommunityPostsFromFirestore(true)
+            fetchCommunityPostsPageFromFirestore({
+              pageSize: CONNECT_FEED_PAGE_SIZE,
+              bypassCache: force,
+              throwOnError: true,
+            })
               .then((res) => {
                 fsPostsOk = true;
                 return res;
@@ -253,7 +267,7 @@ const MainContent: React.FC = () => {
                 if (isTransientOrQuotaFirestoreError(err)) {
                   reportFirestoreError(err, 'fetchPublicData.communityPosts');
                 }
-                return [] as CommunityPost[];
+                return { posts: [] as CommunityPost[], lastCursor: null, hasMore: false };
               }),
             fetchOrgProfileFromFirestore(true)
               .then((res) => {
@@ -294,31 +308,17 @@ const MainContent: React.FC = () => {
             (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
           );
 
-          const postMap = new Map<string, CommunityPost>();
-          (postRes.posts || []).forEach((p) => p?.id && postMap.set(p.id, p));
-          (fsPosts || []).forEach((p) => {
-            if (!p?.id) return;
-            const prev = postMap.get(p.id);
-            if (!prev) {
-              postMap.set(p.id, p);
-            } else {
-              const resolvedAvatar =
-                p.userProfileImageUrl || p.userAvatarUrl || prev.userProfileImageUrl || prev.userAvatarUrl;
-              postMap.set(p.id, {
-                ...prev,
-                ...p,
-                ...(resolvedAvatar
-                  ? { userProfileImageUrl: resolvedAvatar, userAvatarUrl: resolvedAvatar }
-                  : {}),
-                userMembershipCategory: p.userMembershipCategory || prev.userMembershipCategory,
-              });
+          const fsPosts = fsPostsPage.posts || [];
+          const safePosts = mergeCommunityPostsPage(
+            mergeCommunityPostsPage(postRes.posts || [], fsPosts),
+            loadedExtraPostsRef.current
+          );
+          if (fsPostsOk) {
+            if (loadedExtraPostsRef.current.length === 0) {
+              postsNextCursorRef.current = fsPostsPage.lastCursor;
+              setHasMorePosts(Boolean(fsPostsPage.hasMore));
             }
-          });
-          const safePosts = Array.from(postMap.values()).sort((a, b) => {
-            if (a.isPinned && !b.isPinned) return -1;
-            if (!a.isPinned && b.isPinned) return 1;
-            return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
-          });
+          }
 
           const rankMap = new Map<string, LeaderboardEntry>();
           (rankRes.leaderboard || []).forEach((r) => r?.userId && rankMap.set(r.userId, r));
@@ -388,11 +388,15 @@ const MainContent: React.FC = () => {
               updatedAt: rankingsRes.generatedAt || new Date().toISOString(),
             });
           } else if (rankingsRes?.stale) {
-            setRankingsStaleInfo({
+            setRankingsStaleInfo((prev) => ({
               isStale: true,
-              updatedAt: rankingsRes.generatedAt || initialPublicSnapshot?.savedAt,
+              updatedAt:
+                rankingsRes.snapshotSavedAt ||
+                rankingsRes.generatedAt ||
+                prev.updatedAt ||
+                initialPublicSnapshot?.savedAt,
               reason: rankingsRes.staleReason || 'QUOTA_EXCEEDED',
-            });
+            }));
           } else if (fsRankOk) {
             setRankingsStaleInfo({
               isStale: false,
@@ -427,7 +431,7 @@ const MainContent: React.FC = () => {
           if (resolvedChallengeRankings) snapshotUpdates.challengeLeaderboards = resolvedChallengeRankings;
           if (resolvedMasterRankings) snapshotUpdates.masterChallengeLeaderboards = resolvedMasterRankings;
           if (resolvedParticipantCounts) snapshotUpdates.participantCounts = resolvedParticipantCounts;
-          if (fsPostsOk || safePosts.length > 0) snapshotUpdates.communityPosts = safePosts;
+          if (fsPostsOk || safePosts.length > 0) snapshotUpdates.communityPosts = safePosts.slice(0, 40);
           if (fsOrgOk || orgRes.profile) snapshotUpdates.orgProfile = safeOrgProfile;
           if (Object.keys(snapshotUpdates).length > 0) {
             writePublicSnapshot(snapshotUpdates);
@@ -456,8 +460,10 @@ const MainContent: React.FC = () => {
   // Fetch User-specific & Admin Data (Deduplicated & shares masterRegistrations across all tabs)
   const fetchUserData = useCallback(
     async (force = false) => {
-      if (!isAuthenticated || !user?.id) {
+      const requestUid = user?.id || '';
+      if (!isAuthenticated || !requestUid) {
         hydratedSnapshotUidRef.current = '';
+        userFetchInFlightRef.current = null;
         setUserSubmissions([]);
         setMasterRegistrations([]);
         setPendingReviewsCount(0);
@@ -467,9 +473,17 @@ const MainContent: React.FC = () => {
         return;
       }
 
-      if (hydratedSnapshotUidRef.current !== user.id) {
-        hydratedSnapshotUidRef.current = user.id;
-        const userSnap = readUserSnapshot(user.id);
+      if (hydratedSnapshotUidRef.current !== requestUid) {
+        hydratedSnapshotUidRef.current = requestUid;
+        userFetchInFlightRef.current = null;
+        lastUserFetchKeyRef.current = '';
+        lastUserFetchAtRef.current = 0;
+        invalidateFirestoreCache('userSubmissions_');
+        invalidateFirestoreCache('myMasterRegs_');
+        invalidateFirestoreCache('peerReviewQueue_');
+        invalidateFirestoreCache('adminSubmissions');
+        invalidateFirestoreCache('adminCheck_');
+        const userSnap = readUserSnapshot(requestUid);
         setUserSubmissions(
           userSnap && Array.isArray(userSnap.userSubmissions) ? userSnap.userSubmissions : []
         );
@@ -482,7 +496,7 @@ const MainContent: React.FC = () => {
         setPendingReviewsCount(0);
       }
 
-      const fetchKey = `${user.id}|${isAdmin ? '1' : '0'}`;
+      const fetchKey = `${requestUid}|${isAdmin ? '1' : '0'}`;
       const now = Date.now();
       if (!force) {
         if (userFetchInFlightRef.current && lastUserFetchKeyRef.current === fetchKey) {
@@ -505,27 +519,36 @@ const MainContent: React.FC = () => {
           let fsPeerOk = false;
           const [subRes, fsSubs, apiMasterRegs, fsMasterRegs, apiPeer, fsPeer] = await Promise.all([
             api.getMySubmissions().catch(() => ({ submissions: [] })),
-            fetchUserSubmissionsFromFirestore(user.id, true)
+            fetchUserSubmissionsFromFirestore(requestUid, true)
               .then((res) => {
                 fsSubsOk = true;
                 return res;
               })
               .catch(() => [] as ProofSubmission[]),
             api.getMyMasterChallengeRegistrations().catch(() => null),
-            fetchMyMasterChallengeRegistrationsFromFirestore(user.id)
+            fetchMyMasterChallengeRegistrationsFromFirestore(requestUid)
               .then((res) => {
                 fsMasterRegsOk = true;
                 return res;
               })
               .catch(() => [] as MasterChallengeRegistration[]),
             api.getPeerReviewQueue().catch(() => null),
-            fetchPeerReviewQueueFromFirestore(user.id, undefined, user.email)
+            fetchPeerReviewQueueFromFirestore(
+              requestUid,
+              undefined,
+              user?.email,
+              challengesRef.current
+            )
               .then((res) => {
                 fsPeerOk = !res?.degraded;
                 return res;
               })
               .catch(() => null),
           ]);
+
+          if (activeUserIdRef.current !== requestUid) {
+            return;
+          }
 
           const subMap = new Map<string, ProofSubmission>();
           (subRes.submissions || []).forEach((s) => s?.id && subMap.set(s.id, s));
@@ -564,7 +587,7 @@ const MainContent: React.FC = () => {
             userSnapUpdates.peerQueueItems = nextPeerItems;
           }
           if (Object.keys(userSnapUpdates).length > 0) {
-            writeUserSnapshot(user.id, userSnapUpdates);
+            writeUserSnapshot(requestUid, userSnapUpdates);
           }
 
           if (isAdmin) {
@@ -578,6 +601,9 @@ const MainContent: React.FC = () => {
                 })
                 .catch(() => [] as ProofSubmission[]),
             ]);
+            if (activeUserIdRef.current !== requestUid) {
+              return;
+            }
             const pendingMap = new Map<string, ProofSubmission>();
             (apiAdminRes.submissions || []).forEach((s) => s?.id && pendingMap.set(s.id, s));
             (fsPendingSubs || []).forEach((s) => s?.id && pendingMap.set(s.id, s));
@@ -707,6 +733,34 @@ const MainContent: React.FC = () => {
     invalidateFirestoreCache('myMasterRegs_');
     setMasterRegistrations((prev) => [...prev.filter((r) => r.challengeId !== reg.challengeId), reg]);
   }, []);
+
+  const handleLoadMorePosts = useCallback(async () => {
+    if (isLoadingMorePosts || !hasMorePosts || !postsNextCursorRef.current) return;
+    setIsLoadingMorePosts(true);
+    try {
+      const pageRes = await fetchCommunityPostsPageFromFirestore({
+        pageSize: CONNECT_FEED_PAGE_SIZE,
+        cursor: postsNextCursorRef.current,
+        throwOnError: true,
+      });
+      postsNextCursorRef.current = pageRes.lastCursor;
+      setHasMorePosts(Boolean(pageRes.hasMore));
+      if (pageRes.posts.length > 0) {
+        loadedExtraPostsRef.current = mergeCommunityPostsPage(
+          loadedExtraPostsRef.current,
+          pageRes.posts
+        );
+        setCommunityPosts((prev) => mergeCommunityPostsPage(prev, pageRes.posts));
+      }
+    } catch (err) {
+      if (isTransientOrQuotaFirestoreError(err)) {
+        reportFirestoreError(err, 'handleLoadMorePosts');
+      }
+      console.warn('[App] Load more Connect posts note:', err);
+    } finally {
+      setIsLoadingMorePosts(false);
+    }
+  }, [isLoadingMorePosts, hasMorePosts]);
 
   // Existing members missing membership classification or updated Community Rules / Terms acceptance
   // Never show onboarding prompt while auth is loading, when a Firestore read error prevented loading the profile, or user deferred
@@ -881,6 +935,9 @@ const MainContent: React.FC = () => {
           <ConnectPage
             posts={communityPosts}
             isDataUnavailable={postsUnavailable}
+            hasMorePosts={hasMorePosts}
+            isLoadingMorePosts={isLoadingMorePosts}
+            onLoadMorePosts={handleLoadMorePosts}
             onPostCreated={() => {
               invalidateFirestoreCache('communityPosts');
               fetchPublicData({ force: true, freshRankings: true });
