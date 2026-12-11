@@ -1,0 +1,468 @@
+import { readSafeJson, removeSafeKey, writeSafeJson } from '../firebase/safeStorage';
+import { setStorageMetrics } from './observability';
+
+export type CacheStoreName = 'publicCache' | 'userCache' | 'meta';
+export type AllStoreName = CacheStoreName | 'actionQueue';
+export type CachePriority = 'critical' | 'normal' | 'low';
+
+export interface StoredCacheRecord<T = unknown> {
+  key: string;
+  store: CacheStoreName;
+  uid?: string;
+  category: string;
+  data: T;
+  savedAt: number;
+  lastAccessedAt: number;
+  softRefreshAt: number;
+  expiresAt: number;
+  version: number;
+  bytesEstimate: number;
+  priority: CachePriority;
+}
+
+export type QueuedActionStatus =
+  | 'SAVED_LOCALLY'
+  | 'WAITING_FOR_CONNECTION'
+  | 'UPLOADING'
+  | 'SUBMITTED'
+  | 'FAILED'
+  | 'NEEDS_ATTENTION';
+
+export type QueuedActionKind =
+  | 'proof_submit'
+  | 'connect_post'
+  | 'mark_notification_read'
+  | 'profile_update';
+
+export interface StoredQueueItem {
+  operationId: string;
+  uid: string;
+  kind: QueuedActionKind;
+  title: string;
+  status: QueuedActionStatus;
+  statusLabel: string;
+  payload: Record<string, any>;
+  attempts: number;
+  lastError?: string;
+  createdAt: number;
+  updatedAt: number;
+  nextRetryAt?: number;
+  bytesEstimate: number;
+}
+
+const DB_NAME = 'areuse_local_first_v1';
+const DB_VERSION = 1;
+export const DEFAULT_CACHE_BUDGET_BYTES = 10 * 1024 * 1024; // 10 MB cache budget
+
+const FALLBACK_PREFIX = 'areuse_lf_fb_';
+const memoryFallback = new Map<string, any>();
+
+let dbPromise: Promise<IDBDatabase | null> | null = null;
+let idbDisabled = false;
+
+export function estimateBytes(value: unknown): number {
+  try {
+    const json = JSON.stringify(value);
+    return typeof json === 'string' ? json.length * 2 : 128;
+  } catch {
+    return 512;
+  }
+}
+
+function hasIndexedDb(): boolean {
+  if (idbDisabled) return false;
+  try {
+    return typeof indexedDB !== 'undefined' && indexedDB !== null;
+  } catch {
+    return false;
+  }
+}
+
+async function openDatabase(): Promise<IDBDatabase | null> {
+  if (!hasIndexedDb()) return null;
+  if (dbPromise) return dbPromise;
+
+  dbPromise = new Promise<IDBDatabase | null>((resolve) => {
+    try {
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
+
+      req.onupgradeneeded = () => {
+        try {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('publicCache')) {
+            const pub = db.createObjectStore('publicCache', { keyPath: 'key' });
+            pub.createIndex('category', 'category', { unique: false });
+          }
+          if (!db.objectStoreNames.contains('userCache')) {
+            const usr = db.createObjectStore('userCache', { keyPath: 'key' });
+            usr.createIndex('uid', 'uid', { unique: false });
+            usr.createIndex('category', 'category', { unique: false });
+          }
+          if (!db.objectStoreNames.contains('actionQueue')) {
+            const q = db.createObjectStore('actionQueue', { keyPath: 'operationId' });
+            q.createIndex('uid', 'uid', { unique: false });
+            q.createIndex('status', 'status', { unique: false });
+          }
+          if (!db.objectStoreNames.contains('meta')) {
+            db.createObjectStore('meta', { keyPath: 'key' });
+          }
+        } catch (upgradeErr) {
+          console.warn('[LocalFirstDB] Upgrade note:', upgradeErr);
+        }
+      };
+
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          try {
+            db.close();
+          } catch {
+            // ignore
+          }
+          dbPromise = null;
+        };
+        resolve(db);
+      };
+
+      req.onerror = () => {
+        idbDisabled = true;
+        dbPromise = null;
+        resolve(null);
+      };
+
+      req.onblocked = () => {
+        resolve(null);
+      };
+    } catch {
+      idbDisabled = true;
+      dbPromise = null;
+      resolve(null);
+    }
+  });
+
+  return dbPromise;
+}
+
+function makeFallbackKey(store: AllStoreName, id: string): string {
+  return `${FALLBACK_PREFIX}${store}_${id}`;
+}
+
+function readFallback<T>(store: AllStoreName, id: string): T | null {
+  const fk = makeFallbackKey(store, id);
+  if (memoryFallback.has(fk)) {
+    return memoryFallback.get(fk) as T;
+  }
+  const disk = readSafeJson<T>(fk);
+  if (disk !== null) {
+    memoryFallback.set(fk, disk);
+  }
+  return disk;
+}
+
+function writeFallback<T>(store: AllStoreName, id: string, value: T): void {
+  const fk = makeFallbackKey(store, id);
+  memoryFallback.set(fk, value);
+  writeSafeJson(fk, value);
+}
+
+function deleteFallback(store: AllStoreName, id: string): void {
+  const fk = makeFallbackKey(store, id);
+  memoryFallback.delete(fk);
+  removeSafeKey(fk);
+}
+
+function listFallbackByStore<T>(store: AllStoreName): T[] {
+  const prefix = `${FALLBACK_PREFIX}${store}_`;
+  const map = new Map<string, T>();
+
+  for (const [k, v] of memoryFallback.entries()) {
+    if (k.startsWith(prefix) && v) {
+      map.set(k, v as T);
+    }
+  }
+
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const k = window.localStorage.key(i);
+        if (k && k.startsWith(prefix) && !map.has(k)) {
+          const parsed = readSafeJson<T>(k);
+          if (parsed) {
+            map.set(k, parsed);
+            memoryFallback.set(k, parsed);
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore storage access issues
+  }
+
+  return Array.from(map.values());
+}
+
+function runIdbRequest<T>(fn: (db: IDBDatabase) => IDBRequest<T>): Promise<T | null> {
+  return openDatabase().then((db) => {
+    if (!db) return null;
+    return new Promise<T | null>((resolve) => {
+      try {
+        const req = fn(db);
+        req.onsuccess = () => resolve(req.result ?? null);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  });
+}
+
+function runIdbTransaction(
+  storeNames: AllStoreName[],
+  mode: IDBTransactionMode,
+  executor: (tx: IDBTransaction) => void
+): Promise<boolean> {
+  return openDatabase().then((db) => {
+    if (!db) return false;
+    return new Promise<boolean>((resolve) => {
+      try {
+        const tx = db.transaction(storeNames, mode);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+        executor(tx);
+      } catch {
+        resolve(false);
+      }
+    });
+  });
+}
+
+export async function getStoreRecord<T>(
+  store: CacheStoreName,
+  key: string
+): Promise<StoredCacheRecord<T> | null> {
+  const db = await openDatabase();
+  if (!db) {
+    return readFallback<StoredCacheRecord<T>>(store, key);
+  }
+
+  const fromIdb = await runIdbRequest<StoredCacheRecord<T>>((database) =>
+    database.transaction([store], 'readonly').objectStore(store).get(key)
+  );
+  if (fromIdb && typeof fromIdb === 'object') {
+    return fromIdb;
+  }
+  return readFallback<StoredCacheRecord<T>>(store, key);
+}
+
+export async function putStoreRecord<T>(
+  record: StoredCacheRecord<T>
+): Promise<void> {
+  const db = await openDatabase();
+  if (!db) {
+    writeFallback(record.store, record.key, record);
+    await enforceStorageBudget();
+    return;
+  }
+
+  const ok = await runIdbTransaction([record.store], 'readwrite', (tx) => {
+    tx.objectStore(record.store).put(record);
+  });
+  if (!ok) {
+    writeFallback(record.store, record.key, record);
+  }
+  await enforceStorageBudget();
+}
+
+export async function deleteStoreRecord(
+  store: CacheStoreName,
+  key: string
+): Promise<void> {
+  deleteFallback(store, key);
+  await runIdbTransaction([store], 'readwrite', (tx) => {
+    tx.objectStore(store).delete(key);
+  });
+}
+
+export async function listStoreRecords<T = unknown>(
+  store: CacheStoreName
+): Promise<Array<StoredCacheRecord<T>>> {
+  const db = await openDatabase();
+  if (!db) {
+    return listFallbackByStore<StoredCacheRecord<T>>(store);
+  }
+  const res = await runIdbRequest<Array<StoredCacheRecord<T>>>((database) =>
+    database.transaction([store], 'readonly').objectStore(store).getAll()
+  );
+  if (Array.isArray(res)) return res;
+  return listFallbackByStore<StoredCacheRecord<T>>(store);
+}
+
+export async function clearUserCacheByUid(uid: string): Promise<void> {
+  if (!uid) return;
+  const fallbackItems = listFallbackByStore<StoredCacheRecord>('userCache');
+  fallbackItems.forEach((item) => {
+    if (item?.uid === uid || item?.key?.startsWith(`${uid}:`)) {
+      deleteFallback('userCache', item.key);
+    }
+  });
+
+  const db = await openDatabase();
+  if (!db) return;
+
+  const allUser = await listStoreRecords('userCache');
+  const keysToDelete = allUser
+    .filter((item) => item?.uid === uid || item?.key?.startsWith(`${uid}:`))
+    .map((item) => item.key);
+
+  if (keysToDelete.length > 0) {
+    await runIdbTransaction(['userCache'], 'readwrite', (tx) => {
+      const store = tx.objectStore('userCache');
+      keysToDelete.forEach((k) => store.delete(k));
+    });
+  }
+}
+
+export async function clearAllUserCacheStore(): Promise<void> {
+  const fallbackItems = listFallbackByStore<StoredCacheRecord>('userCache');
+  fallbackItems.forEach((item) => {
+    if (item?.key) deleteFallback('userCache', item.key);
+  });
+
+  await runIdbTransaction(['userCache'], 'readwrite', (tx) => {
+    tx.objectStore('userCache').clear();
+  });
+}
+
+export async function getQueueItem(operationId: string): Promise<StoredQueueItem | null> {
+  const db = await openDatabase();
+  if (!db) {
+    return readFallback<StoredQueueItem>('actionQueue', operationId);
+  }
+  const fromIdb = await runIdbRequest<StoredQueueItem>((database) =>
+    database.transaction(['actionQueue'], 'readonly').objectStore('actionQueue').get(operationId)
+  );
+  return fromIdb || readFallback<StoredQueueItem>('actionQueue', operationId);
+}
+
+export async function putQueueItem(item: StoredQueueItem): Promise<void> {
+  const db = await openDatabase();
+  if (!db) {
+    writeFallback('actionQueue', item.operationId, item);
+    return;
+  }
+  const ok = await runIdbTransaction(['actionQueue'], 'readwrite', (tx) => {
+    tx.objectStore('actionQueue').put(item);
+  });
+  if (!ok) {
+    writeFallback('actionQueue', item.operationId, item);
+  }
+}
+
+export async function deleteQueueItem(operationId: string): Promise<void> {
+  deleteFallback('actionQueue', operationId);
+  await runIdbTransaction(['actionQueue'], 'readwrite', (tx) => {
+    tx.objectStore('actionQueue').delete(operationId);
+  });
+}
+
+export async function listQueueItems(uid?: string): Promise<StoredQueueItem[]> {
+  const db = await openDatabase();
+  let all: StoredQueueItem[] | null = null;
+  if (db) {
+    all = await runIdbRequest<StoredQueueItem[]>((database) =>
+      database.transaction(['actionQueue'], 'readonly').objectStore('actionQueue').getAll()
+    );
+  }
+  const resolved = Array.isArray(all)
+    ? all
+    : listFallbackByStore<StoredQueueItem>('actionQueue');
+  const filtered = uid ? resolved.filter((item) => item?.uid === uid) : resolved;
+  return filtered.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+}
+
+export async function getEffectiveBudgetBytes(): Promise<number> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+      const est = await navigator.storage.estimate();
+      if (typeof est.quota === 'number' && est.quota > 0) {
+        // Stay comfortably within 25% of origin quota, capped at DEFAULT_CACHE_BUDGET_BYTES
+        return Math.max(
+          512 * 1024,
+          Math.min(DEFAULT_CACHE_BUDGET_BYTES, Math.floor(est.quota * 0.25))
+        );
+      }
+    }
+  } catch {
+    // ignore browser restriction
+  }
+  return DEFAULT_CACHE_BUDGET_BYTES;
+}
+
+export async function enforceStorageBudget(customBudgetBytes?: number): Promise<number> {
+  const budget = customBudgetBytes && customBudgetBytes > 0
+    ? customBudgetBytes
+    : await getEffectiveBudgetBytes();
+  const [pubRecords, userRecords] = await Promise.all([
+    listStoreRecords('publicCache'),
+    listStoreRecords('userCache'),
+  ]);
+  const allRecords = [...pubRecords, ...userRecords].filter(Boolean);
+  let totalBytes = allRecords.reduce((sum, rec) => sum + (Number(rec.bytesEstimate) || 0), 0);
+  const now = Date.now();
+
+  // First remove strictly expired cache entries
+  for (const rec of allRecords) {
+    if (rec.expiresAt > 0 && rec.expiresAt <= now) {
+      await deleteStoreRecord(rec.store, rec.key);
+      totalBytes -= Number(rec.bytesEstimate) || 0;
+    }
+  }
+
+  if (totalBytes > budget) {
+    const priorityRank: Record<CachePriority, number> = {
+      low: 0,
+      normal: 1,
+      critical: 2,
+    };
+    const candidates = allRecords
+      .filter((rec) => rec.expiresAt > now)
+      .sort((a, b) => {
+        const pDiff = (priorityRank[a.priority] ?? 1) - (priorityRank[b.priority] ?? 1);
+        if (pDiff !== 0) return pDiff;
+        return (a.lastAccessedAt || a.savedAt || 0) - (b.lastAccessedAt || b.savedAt || 0);
+      });
+
+    for (const candidate of candidates) {
+      if (totalBytes <= budget * 0.85) break;
+      // Always protect active profile display snapshot unless explicitly cleared
+      if (candidate.category === 'profileDisplay' && candidate.priority === 'critical') {
+        continue;
+      }
+      await deleteStoreRecord(candidate.store, candidate.key);
+      totalBytes -= Number(candidate.bytesEstimate) || 0;
+    }
+  }
+
+  const finalBytes = Math.max(0, totalBytes);
+  setStorageMetrics(finalBytes, budget);
+  return finalBytes;
+}
+
+export async function resetLocalFirstDatabaseForTests(): Promise<void> {
+  for (const key of Array.from(memoryFallback.keys())) {
+    if (key.startsWith(FALLBACK_PREFIX)) {
+      memoryFallback.delete(key);
+      removeSafeKey(key);
+    }
+  }
+  const db = await openDatabase();
+  if (!db) return;
+  await runIdbTransaction(['publicCache', 'userCache', 'actionQueue', 'meta'], 'readwrite', (tx) => {
+    tx.objectStore('publicCache').clear();
+    tx.objectStore('userCache').clear();
+    tx.objectStore('actionQueue').clear();
+    tx.objectStore('meta').clear();
+  });
+  setStorageMetrics(0);
+}

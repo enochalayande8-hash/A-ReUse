@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { User } from '../types';
 import { useAuth } from '../services/auth/AuthContext';
-import { getUserFromFirestore } from '../services/firebase/firestoreService';
+import { getCachedPublicUserFromFirestore } from '../services/firebase/firestoreService';
+import { isDeviceOnline } from '../services/localFirst';
 import { api } from '../services/api';
 import { getUserBadges, MovementBadge } from '../utils/badgeUtils';
 import {
@@ -65,16 +66,16 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
 
     const loadProfile = async () => {
       try {
-        // 1. Try Firestore direct read
+        // 1. Try local-first cached / Firestore public user profile
         let fetched: User | null = null;
         try {
-          fetched = await getUserFromFirestore(userId);
+          fetched = await getCachedPublicUserFromFirestore(userId);
         } catch (fsErr) {
           console.warn('[UserProfileModal] Firestore fetch note:', fsErr);
         }
 
-        // 2. Fallback to API if not found or Firestore offline
-        if (!fetched) {
+        // 2. Fallback to API only if online and not found in local cache/Firestore
+        if (!fetched && isDeviceOnline()) {
           try {
             const apiRes = await api.getUserProfile(userId);
             if (apiRes && apiRes.user) {

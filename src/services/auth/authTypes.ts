@@ -12,6 +12,7 @@ export interface AuthState {
   profileReadDegraded: boolean;
   agreementSkipped: boolean;
   isReturningMember: boolean;
+  isOptimisticSession?: boolean;
 }
 
 export interface ProfileUpdatePayload {

@@ -1,0 +1,711 @@
+import {
+  AppNotification,
+  Challenge,
+  CommunityPost,
+  ImpactSettings,
+  MasterChallengeRegistration,
+  OrganizationProfile,
+  PeerReviewQueueItem,
+  Prize,
+  ProofSubmission,
+  RankingsResponse,
+  User,
+} from '../../types';
+import { readSafeJson, removeSafeKey, writeSafeJson } from '../firebase/safeStorage';
+import {
+  clearAllUserSnapshots,
+  readPublicSnapshot,
+  readUserSnapshot,
+  removeUserSnapshot,
+  writePublicSnapshot,
+  writeUserSnapshot,
+} from '../../utils/offlineSnapshotCache';
+import {
+  CachePriority,
+  CacheStoreName,
+  clearAllUserCacheStore,
+  clearUserCacheByUid,
+  deleteStoreRecord,
+  estimateBytes,
+  getStoreRecord,
+  listStoreRecords,
+  putStoreRecord,
+  StoredCacheRecord,
+} from './indexedDbStore';
+import {
+  DataFreshness,
+  recordCacheExpiration,
+  recordCacheHit,
+  recordCacheMiss,
+  recordDeduplicatedRequest,
+  setCategoryFreshness,
+} from './observability';
+
+export type PublicCacheCategory =
+  | 'challenges'
+  | 'prizes'
+  | 'orgProfile'
+  | 'impactSettings'
+  | 'educationCatalog'
+  | 'rankings'
+  | 'connectPostsPage1'
+  | 'publicUserProfiles';
+
+export type UserCacheCategory =
+  | 'profileDisplay'
+  | 'userSubmissions'
+  | 'masterRegistrations'
+  | 'peerQueueItems'
+  | 'notifications'
+  | 'badgeStats';
+
+export type CacheCategory = PublicCacheCategory | UserCacheCategory;
+
+export interface CategoryPolicy {
+  store: CacheStoreName;
+  softTtlMs: number;
+  maxRetentionMs: number;
+  priority: CachePriority;
+  version: number;
+}
+
+const MINUTE = 60 * 1000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+export const CACHE_POLICIES: Record<CacheCategory, CategoryPolicy> = {
+  challenges: { store: 'publicCache', softTtlMs: 30 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'critical', version: 1 },
+  prizes: { store: 'publicCache', softTtlMs: 60 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'normal', version: 1 },
+  orgProfile: { store: 'publicCache', softTtlMs: 12 * HOUR, maxRetentionMs: 30 * DAY, priority: 'critical', version: 1 },
+  impactSettings: { store: 'publicCache', softTtlMs: 12 * HOUR, maxRetentionMs: 30 * DAY, priority: 'normal', version: 1 },
+  educationCatalog: { store: 'publicCache', softTtlMs: 30 * DAY, maxRetentionMs: 90 * DAY, priority: 'normal', version: 1 },
+  rankings: { store: 'publicCache', softTtlMs: 10 * MINUTE, maxRetentionMs: 24 * HOUR, priority: 'normal', version: 1 },
+  connectPostsPage1: { store: 'publicCache', softTtlMs: 3 * MINUTE, maxRetentionMs: 24 * HOUR, priority: 'normal', version: 1 },
+  publicUserProfiles: { store: 'publicCache', softTtlMs: 30 * MINUTE, maxRetentionMs: 24 * HOUR, priority: 'low', version: 1 },
+
+  profileDisplay: { store: 'userCache', softTtlMs: 5 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'critical', version: 1 },
+  userSubmissions: { store: 'userCache', softTtlMs: 5 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'critical', version: 1 },
+  masterRegistrations: { store: 'userCache', softTtlMs: 15 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'critical', version: 1 },
+  peerQueueItems: { store: 'userCache', softTtlMs: 90 * 1000, maxRetentionMs: 12 * HOUR, priority: 'normal', version: 1 },
+  notifications: { store: 'userCache', softTtlMs: 3 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'normal', version: 1 },
+  badgeStats: { store: 'userCache', softTtlMs: 15 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'normal', version: 1 },
+};
+
+export interface CachedReadResult<T> {
+  data: T;
+  freshness: 'fresh' | 'stale';
+  savedAt: number;
+  updatedAtIso: string;
+  source: 'memory' | 'indexeddb';
+}
+
+export interface PersistedDisplayProfileHint {
+  uid: string;
+  firstName: string;
+  fullName: string;
+  profileImageUrl?: string;
+  avatarUrl?: string;
+  membershipCategory?: User['membershipCategory'];
+  verifiedActionsCount: number;
+  verifiedPoints: number;
+  verifiedReusableBagUses: number;
+  verifiedBagsAvoided: number;
+  verifiedCo2eAvoidedGramsMin: number;
+  verifiedCo2eAvoidedGramsMax: number;
+  streakCount?: number;
+  termsAccepted?: boolean;
+  termsVersion?: string;
+  termsAcceptedAt?: string;
+  savedAt: string;
+}
+
+export interface CachedBadgeStatsPayload {
+  signature: string;
+  peerReviewCount?: number;
+  communityPostsCount?: number;
+  streakCount?: number;
+  updatedAt: string;
+}
+
+const DISPLAY_SESSION_HINT_KEY = 'areuse_active_display_session_v1';
+const DISPLAY_HINT_MAX_AGE_MS = 7 * DAY;
+const MAX_PUBLIC_PROFILE_CACHE_ENTRIES = 60;
+
+const l1MemoryStore = new Map<string, StoredCacheRecord<any>>();
+const inFlightRequests = new Map<string, Promise<any>>();
+
+function buildKey(store: CacheStoreName, category: string, uid?: string, subKey?: string): string {
+  if (store === 'userCache') {
+    const cleanUid = (uid || '').trim();
+    return subKey ? `${cleanUid}:${category}:${subKey}` : `${cleanUid}:${category}`;
+  }
+  return subKey ? `${category}:${subKey}` : category;
+}
+
+function sanitizeMediaUrl(url?: string): string | undefined {
+  if (typeof url !== 'string') return undefined;
+  const trimmed = url.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('blob:') || trimmed.startsWith('data:video/')) {
+    return undefined;
+  }
+  if (trimmed.startsWith('data:image/') && trimmed.length > 32 * 1024) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function sanitizeUserForPublicProfileCache(user: Partial<User>): Partial<User> {
+  return {
+    id: user.id,
+    fullName: user.fullName,
+    role: user.role,
+    membershipCategory: user.membershipCategory,
+    profileImageUrl: sanitizeMediaUrl(user.profileImageUrl),
+    avatarUrl: sanitizeMediaUrl(user.avatarUrl),
+    bio: user.bio,
+    nationality: user.nationality,
+    countryOfResidence: user.countryOfResidence,
+    stateRegion: user.stateRegion,
+    cityTown: user.cityTown,
+    gender: user.gender,
+    ageRange: user.ageRange,
+    institutionName: user.institutionName,
+    institutionCountry: user.institutionCountry,
+    environmentalInterests: user.environmentalInterests,
+    preferredLanguage: user.preferredLanguage,
+    socialLinks: user.socialLinks,
+    profilePrivacy: user.profilePrivacy,
+    verifiedActionsCount: user.verifiedActionsCount,
+    verifiedPoints: user.verifiedPoints,
+    verifiedReusableBagUses: user.verifiedReusableBagUses,
+    verifiedBagsAvoided: user.verifiedBagsAvoided,
+    verifiedCo2eAvoidedGramsMin: user.verifiedCo2eAvoidedGramsMin,
+    verifiedCo2eAvoidedGramsMax: user.verifiedCo2eAvoidedGramsMax,
+    streakCount: user.streakCount,
+  };
+}
+
+function sanitizeCategoryData<T>(category: CacheCategory, data: T): T {
+  if (data === null || data === undefined) return data;
+  if (category === 'publicUserProfiles' && typeof data === 'object') {
+    return sanitizeUserForPublicProfileCache(data as Partial<User>) as T;
+  }
+  if (category === 'notifications' && Array.isArray(data)) {
+    return (data as AppNotification[]).slice(0, 50).map((n) => ({
+      ...n,
+      actorPhotoUrl: sanitizeMediaUrl(n.actorPhotoUrl),
+    })) as T;
+  }
+  if (category === 'connectPostsPage1' && typeof data === 'object') {
+    const page = data as { posts?: CommunityPost[]; hasMore?: boolean };
+    const safePosts = Array.isArray(page.posts)
+      ? page.posts.slice(0, 40).map((p) => ({
+          ...p,
+          imageUrl: sanitizeMediaUrl(p.imageUrl),
+          videoUrl: sanitizeMediaUrl(p.videoUrl),
+          userProfileImageUrl: sanitizeMediaUrl(p.userProfileImageUrl),
+          userAvatarUrl: sanitizeMediaUrl(p.userAvatarUrl),
+        }))
+      : [];
+    return { ...page, posts: safePosts } as T;
+  }
+  if (category === 'userSubmissions' && Array.isArray(data)) {
+    return (data as ProofSubmission[]).slice(0, 60).map((s) => ({
+      ...s,
+      userEmail: '',
+      userProfileImageUrl: sanitizeMediaUrl(s.userProfileImageUrl),
+      evidenceUrl: sanitizeMediaUrl(s.evidenceUrl) || '',
+      proofImageUrl: sanitizeMediaUrl(s.proofImageUrl),
+      videoUrl: sanitizeMediaUrl(s.videoUrl),
+    })) as T;
+  }
+  return data;
+}
+
+function mirrorToSyncSnapshot(category: CacheCategory, data: any, uid?: string): void {
+  try {
+    if (category === 'challenges' && Array.isArray(data)) {
+      writePublicSnapshot({ challenges: data as Challenge[] });
+    } else if (category === 'prizes' && Array.isArray(data)) {
+      writePublicSnapshot({ prizes: data as Prize[] });
+    } else if (category === 'orgProfile' && data && typeof data === 'object') {
+      writePublicSnapshot({ orgProfile: data as OrganizationProfile });
+    } else if (category === 'rankings' && data && typeof data === 'object') {
+      const r = data as RankingsResponse;
+      writePublicSnapshot({
+        leaderboard: r.globalLeaderboard,
+        challengeLeaderboards: r.challengeLeaderboards,
+        masterChallengeLeaderboards: r.masterChallengeLeaderboards,
+        participantCounts: r.participantCounts,
+      });
+    } else if (category === 'connectPostsPage1' && data && typeof data === 'object') {
+      const page = data as { posts?: CommunityPost[] };
+      if (Array.isArray(page.posts)) {
+        writePublicSnapshot({ communityPosts: page.posts });
+      }
+    } else if (uid && category === 'userSubmissions' && Array.isArray(data)) {
+      writeUserSnapshot(uid, { userSubmissions: data as ProofSubmission[] });
+    } else if (uid && category === 'masterRegistrations' && Array.isArray(data)) {
+      writeUserSnapshot(uid, { masterRegistrations: data as MasterChallengeRegistration[] });
+    } else if (uid && category === 'peerQueueItems' && Array.isArray(data)) {
+      writeUserSnapshot(uid, { peerQueueItems: data as PeerReviewQueueItem[] });
+    }
+  } catch {
+    // non-fatal sync snapshot mirror
+  }
+}
+
+function hydrateFromLegacySnapshot<T>(category: CacheCategory, uid?: string): T | null {
+  try {
+    if (CACHE_POLICIES[category].store === 'publicCache') {
+      const pub = readPublicSnapshot();
+      if (!pub) return null;
+      if (category === 'challenges' && Array.isArray(pub.challenges)) return pub.challenges as T;
+      if (category === 'prizes' && Array.isArray(pub.prizes)) return pub.prizes as T;
+      if (category === 'orgProfile' && pub.orgProfile) return pub.orgProfile as T;
+      if (category === 'connectPostsPage1' && Array.isArray(pub.communityPosts)) {
+        return { posts: pub.communityPosts, hasMore: false } as T;
+      }
+      if (category === 'rankings' && Array.isArray(pub.leaderboard)) {
+        return {
+          globalLeaderboard: pub.leaderboard,
+          challengeLeaderboards: pub.challengeLeaderboards || {},
+          masterChallengeLeaderboards: pub.masterChallengeLeaderboards || {},
+          participantCounts: pub.participantCounts || {},
+          generatedAt: pub.savedAt || new Date().toISOString(),
+          stale: true,
+        } as T;
+      }
+    } else if (uid) {
+      const usr = readUserSnapshot(uid);
+      if (!usr) return null;
+      if (category === 'userSubmissions' && Array.isArray(usr.userSubmissions)) {
+        return usr.userSubmissions as T;
+      }
+      if (category === 'masterRegistrations' && Array.isArray(usr.masterRegistrations)) {
+        return usr.masterRegistrations as T;
+      }
+      if (category === 'peerQueueItems' && Array.isArray(usr.peerQueueItems)) {
+        return usr.peerQueueItems as T;
+      }
+    }
+  } catch {
+    // ignore snapshot read errors
+  }
+  return null;
+}
+
+export async function getCachedCategory<T>(
+  category: CacheCategory,
+  options?: { uid?: string; subKey?: string; allowExpired?: boolean }
+): Promise<CachedReadResult<T> | null> {
+  const policy = CACHE_POLICIES[category];
+  if (policy.store === 'userCache' && !options?.uid) {
+    return null;
+  }
+
+  const key = buildKey(policy.store, category, options?.uid, options?.subKey);
+  const now = Date.now();
+
+  const memRec = l1MemoryStore.get(key) as StoredCacheRecord<T> | undefined;
+  if (memRec && memRec.version === policy.version) {
+    if (memRec.expiresAt > now || options?.allowExpired) {
+      memRec.lastAccessedAt = now;
+      const isFresh = memRec.softRefreshAt > now;
+      recordCacheHit(category);
+      setCategoryFreshness(category, {
+        freshness: isFresh ? 'fresh' : 'stale',
+        updatedAt: new Date(memRec.savedAt).toISOString(),
+        source: 'memory',
+      });
+      return {
+        data: memRec.data,
+        freshness: isFresh ? 'fresh' : 'stale',
+        savedAt: memRec.savedAt,
+        updatedAtIso: new Date(memRec.savedAt).toISOString(),
+        source: 'memory',
+      };
+    }
+    l1MemoryStore.delete(key);
+    recordCacheExpiration(category);
+  }
+
+  const idbRec = await getStoreRecord<T>(policy.store, key);
+  if (idbRec && idbRec.version === policy.version) {
+    if (idbRec.expiresAt > now || options?.allowExpired) {
+      idbRec.lastAccessedAt = now;
+      l1MemoryStore.set(key, idbRec);
+      const isFresh = idbRec.softRefreshAt > now;
+      recordCacheHit(category);
+      setCategoryFreshness(category, {
+        freshness: isFresh ? 'fresh' : 'stale',
+        updatedAt: new Date(idbRec.savedAt).toISOString(),
+        source: 'indexeddb',
+      });
+      return {
+        data: idbRec.data,
+        freshness: isFresh ? 'fresh' : 'stale',
+        savedAt: idbRec.savedAt,
+        updatedAtIso: new Date(idbRec.savedAt).toISOString(),
+        source: 'indexeddb',
+      };
+    }
+    await deleteStoreRecord(policy.store, key);
+    recordCacheExpiration(category);
+  }
+
+  // Transparent migration from existing V2.1 snapshot storage if L2 is cold
+  const legacyData = hydrateFromLegacySnapshot<T>(category, options?.uid);
+  if (legacyData !== null) {
+    const savedAt = now - Math.min(policy.softTtlMs + 1000, policy.maxRetentionMs / 2);
+    const seeded: StoredCacheRecord<T> = {
+      key,
+      store: policy.store,
+      ...(policy.store === 'userCache' && options?.uid ? { uid: options.uid } : {}),
+      category,
+      data: legacyData,
+      savedAt,
+      lastAccessedAt: now,
+      softRefreshAt: savedAt + policy.softTtlMs,
+      expiresAt: savedAt + policy.maxRetentionMs,
+      version: policy.version,
+      bytesEstimate: estimateBytes(legacyData),
+      priority: policy.priority,
+    };
+    l1MemoryStore.set(key, seeded);
+    await putStoreRecord(seeded);
+    recordCacheHit(category);
+    setCategoryFreshness(category, {
+      freshness: 'stale',
+      updatedAt: new Date(savedAt).toISOString(),
+      source: 'indexeddb',
+    });
+    return {
+      data: legacyData,
+      freshness: 'stale',
+      savedAt,
+      updatedAtIso: new Date(savedAt).toISOString(),
+      source: 'indexeddb',
+    };
+  }
+
+  recordCacheMiss(category);
+  return null;
+}
+
+async function prunePublicProfilesLimit(): Promise<void> {
+  try {
+    const records = await listStoreRecords('publicCache');
+    const profileRecs = records
+      .filter((r) => r.category === 'publicUserProfiles')
+      .sort((a, b) => (a.lastAccessedAt || a.savedAt) - (b.lastAccessedAt || b.savedAt));
+    if (profileRecs.length <= MAX_PUBLIC_PROFILE_CACHE_ENTRIES) return;
+    const toRemove = profileRecs.slice(0, profileRecs.length - MAX_PUBLIC_PROFILE_CACHE_ENTRIES);
+    for (const rec of toRemove) {
+      l1MemoryStore.delete(rec.key);
+      await deleteStoreRecord('publicCache', rec.key);
+    }
+  } catch {
+    // ignore pruning error
+  }
+}
+
+export async function setCachedCategory<T>(
+  category: CacheCategory,
+  data: T,
+  options?: { uid?: string; subKey?: string; customSoftTtlMs?: number }
+): Promise<void> {
+  const policy = CACHE_POLICIES[category];
+  if (policy.store === 'userCache' && !options?.uid) {
+    return;
+  }
+
+  const cleanData = sanitizeCategoryData(category, data);
+  const now = Date.now();
+  const softTtl = options?.customSoftTtlMs ?? policy.softTtlMs;
+  const key = buildKey(policy.store, category, options?.uid, options?.subKey);
+
+  const record: StoredCacheRecord<T> = {
+    key,
+    store: policy.store,
+    ...(policy.store === 'userCache' && options?.uid ? { uid: options.uid } : {}),
+    category,
+    data: cleanData,
+    savedAt: now,
+    lastAccessedAt: now,
+    softRefreshAt: now + softTtl,
+    expiresAt: now + policy.maxRetentionMs,
+    version: policy.version,
+    bytesEstimate: estimateBytes(cleanData),
+    priority: policy.priority,
+  };
+
+  l1MemoryStore.set(key, record);
+  await putStoreRecord(record);
+  if (!options?.subKey) {
+    mirrorToSyncSnapshot(category, cleanData, options?.uid);
+  }
+  if (category === 'publicUserProfiles') {
+    await prunePublicProfilesLimit();
+  }
+  setCategoryFreshness(category, {
+    freshness: 'fresh',
+    updatedAt: new Date(now).toISOString(),
+    source: 'network',
+  });
+}
+
+export async function patchCachedCategory<T>(
+  category: CacheCategory,
+  updater: (current: T | null) => T | null,
+  options?: { uid?: string; subKey?: string; preserveFreshness?: boolean }
+): Promise<T | null> {
+  const existing = await getCachedCategory<T>(category, {
+    uid: options?.uid,
+    subKey: options?.subKey,
+    allowExpired: true,
+  });
+  const next = updater(existing ? existing.data : null);
+  if (next === null || next === undefined) return null;
+  await setCachedCategory(category, next, {
+    uid: options?.uid,
+    subKey: options?.subKey,
+  });
+  return next;
+}
+
+export async function invalidateCachedCategory(
+  category?: CacheCategory,
+  options?: { uid?: string; subKey?: string }
+): Promise<void> {
+  if (!category) {
+    l1MemoryStore.clear();
+    return;
+  }
+  const policy = CACHE_POLICIES[category];
+  if (options?.uid || options?.subKey || policy.store === 'publicCache') {
+    const prefix = buildKey(policy.store, category, options?.uid, options?.subKey);
+    for (const key of Array.from(l1MemoryStore.keys())) {
+      if (key === prefix || key.startsWith(`${prefix}:`)) {
+        l1MemoryStore.delete(key);
+        await deleteStoreRecord(policy.store, key);
+      }
+    }
+    return;
+  }
+  for (const [key, rec] of Array.from(l1MemoryStore.entries())) {
+    if (rec.category === category) {
+      l1MemoryStore.delete(key);
+      await deleteStoreRecord(policy.store, key);
+    }
+  }
+}
+
+export interface ReadOrFetchOptions<T> {
+  category: CacheCategory;
+  uid?: string;
+  subKey?: string;
+  force?: boolean;
+  emptyIsValid?: boolean;
+  isValidResult?: (value: T) => boolean;
+  fetcher: () => Promise<T>;
+}
+
+function defaultIsValidResult<T>(value: T, emptyIsValid: boolean): boolean {
+  if (value === null || value === undefined) return false;
+  if (!emptyIsValid && Array.isArray(value) && value.length === 0) return false;
+  return true;
+}
+
+export async function readOrFetchCategory<T>(
+  options: ReadOrFetchOptions<T>
+): Promise<{
+  data: T;
+  fromCache: boolean;
+  freshness: DataFreshness;
+  updatedAt?: string;
+}> {
+  const { category, uid, subKey, force = false, emptyIsValid = true, isValidResult, fetcher } = options;
+  const policy = CACHE_POLICIES[category];
+  const key = buildKey(policy.store, category, uid, subKey);
+
+  const cached = await getCachedCategory<T>(category, { uid, subKey });
+  if (cached && cached.freshness === 'fresh' && !force) {
+    return {
+      data: cached.data,
+      fromCache: true,
+      freshness: 'fresh',
+      updatedAt: cached.updatedAtIso,
+    };
+  }
+
+  const existingFlight = inFlightRequests.get(key);
+  if (existingFlight) {
+    recordDeduplicatedRequest();
+    const resData = (await existingFlight) as T;
+    return {
+      data: resData,
+      fromCache: false,
+      freshness: 'fresh',
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  const flight = (async () => {
+    try {
+      const fresh = await fetcher();
+      const valid = isValidResult
+        ? isValidResult(fresh)
+        : defaultIsValidResult(fresh, emptyIsValid);
+
+      if (valid) {
+        await setCachedCategory(category, fresh, { uid, subKey });
+        return fresh;
+      }
+
+      // Guard against clobbering good existing cache with empty/partial failed response
+      if (cached) {
+        setCategoryFreshness(category, {
+          freshness: 'stale',
+          updatedAt: cached.updatedAtIso,
+          source: cached.source,
+        });
+        return cached.data;
+      }
+
+      return fresh;
+    } catch (err) {
+      if (cached) {
+        setCategoryFreshness(category, {
+          freshness: 'stale',
+          updatedAt: cached.updatedAtIso,
+          source: cached.source,
+        });
+        return cached.data;
+      }
+      throw err;
+    } finally {
+      inFlightRequests.delete(key);
+    }
+  })();
+
+  inFlightRequests.set(key, flight);
+  const data = await flight;
+  return {
+    data,
+    fromCache: false,
+    freshness: cached && data === cached.data ? 'stale' : 'fresh',
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Instant Personalized Display Hint (Sanitized, Zero Tokens, Zero Admin Escalation)
+// ---------------------------------------------------------------------------
+
+export function persistActiveDisplayProfileHint(user: Partial<User> | null | undefined): void {
+  const uid = user?.id || user?.firebaseUid;
+  if (!uid) return;
+  const fullName = (user.fullName || '').trim();
+  const firstName = fullName.split(/\s+/)[0] || '';
+  if (!fullName || !firstName) return;
+
+  const hint: PersistedDisplayProfileHint = {
+    uid,
+    firstName,
+    fullName,
+    ...(sanitizeMediaUrl(user.profileImageUrl)
+      ? { profileImageUrl: sanitizeMediaUrl(user.profileImageUrl) }
+      : {}),
+    ...(sanitizeMediaUrl(user.avatarUrl) ? { avatarUrl: sanitizeMediaUrl(user.avatarUrl) } : {}),
+    ...(user.membershipCategory ? { membershipCategory: user.membershipCategory } : {}),
+    verifiedActionsCount: Number(user.verifiedActionsCount) || 0,
+    verifiedPoints: Number(user.verifiedPoints) || 0,
+    verifiedReusableBagUses: Number(user.verifiedReusableBagUses) || 0,
+    verifiedBagsAvoided: Number(user.verifiedBagsAvoided) || 0,
+    verifiedCo2eAvoidedGramsMin: Number(user.verifiedCo2eAvoidedGramsMin) || 0,
+    verifiedCo2eAvoidedGramsMax: Number(user.verifiedCo2eAvoidedGramsMax) || 0,
+    ...(typeof user.streakCount === 'number' ? { streakCount: user.streakCount } : {}),
+    ...(user.termsAccepted === true ? { termsAccepted: true } : {}),
+    ...(user.termsVersion ? { termsVersion: user.termsVersion } : {}),
+    ...(user.termsAcceptedAt ? { termsAcceptedAt: user.termsAcceptedAt } : {}),
+    savedAt: new Date().toISOString(),
+  };
+
+  writeSafeJson(DISPLAY_SESSION_HINT_KEY, hint);
+}
+
+export function readActiveDisplayProfileHint(): PersistedDisplayProfileHint | null {
+  const hint = readSafeJson<PersistedDisplayProfileHint>(DISPLAY_SESSION_HINT_KEY);
+  if (!hint || !hint.uid || !hint.fullName) return null;
+  const savedMs = Date.parse(hint.savedAt || '');
+  if (!Number.isFinite(savedMs) || Date.now() - savedMs > DISPLAY_HINT_MAX_AGE_MS) {
+    removeSafeKey(DISPLAY_SESSION_HINT_KEY);
+    return null;
+  }
+  return hint;
+}
+
+export function buildOptimisticDisplayUser(hint: PersistedDisplayProfileHint): User {
+  return {
+    id: hint.uid,
+    firebaseUid: hint.uid,
+    email: '',
+    fullName: hint.fullName,
+    // Always start display-only hydration as standard member; Firebase Auth verification grants elevated roles
+    role: 'REGISTERED_USER',
+    accountStatus: 'ACTIVE',
+    profileImageUrl: hint.profileImageUrl,
+    avatarUrl: hint.avatarUrl,
+    membershipCategory: hint.membershipCategory,
+    termsAccepted: hint.termsAccepted,
+    termsVersion: hint.termsVersion,
+    termsAcceptedAt: hint.termsAcceptedAt,
+    verifiedActionsCount: hint.verifiedActionsCount,
+    verifiedPoints: hint.verifiedPoints,
+    verifiedReusableBagUses: hint.verifiedReusableBagUses,
+    verifiedBagsAvoided: hint.verifiedBagsAvoided,
+    verifiedCo2eAvoidedGramsMin: hint.verifiedCo2eAvoidedGramsMin,
+    verifiedCo2eAvoidedGramsMax: hint.verifiedCo2eAvoidedGramsMax,
+    ...(typeof hint.streakCount === 'number' ? { streakCount: hint.streakCount } : {}),
+    createdAt: hint.savedAt,
+  };
+}
+
+export function clearActiveDisplayProfileHint(): void {
+  removeSafeKey(DISPLAY_SESSION_HINT_KEY);
+}
+
+// ---------------------------------------------------------------------------
+// Strict Session / Account Isolation Cleanup
+// ---------------------------------------------------------------------------
+
+export async function clearUserLocalData(uid?: string | null): Promise<void> {
+  clearActiveDisplayProfileHint();
+
+  for (const [key, rec] of Array.from(l1MemoryStore.entries())) {
+    if (rec.store === 'userCache' && (!uid || rec.uid === uid || key.startsWith(`${uid}:`))) {
+      l1MemoryStore.delete(key);
+    }
+  }
+
+  if (uid) {
+    removeUserSnapshot(uid);
+    await clearUserCacheByUid(uid);
+  } else {
+    clearAllUserSnapshots();
+    await clearAllUserCacheStore();
+  }
+}
+
+export async function clearAllUserLocalData(): Promise<void> {
+  clearActiveDisplayProfileHint();
+  for (const [key, rec] of Array.from(l1MemoryStore.entries())) {
+    if (rec.store === 'userCache') {
+      l1MemoryStore.delete(key);
+    }
+  }
+  clearAllUserSnapshots();
+  await clearAllUserCacheStore();
+}

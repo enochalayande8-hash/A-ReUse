@@ -13,7 +13,21 @@ import {
   fetchMyMasterChallengeRegistrationsFromFirestore,
 } from '../services/firebase/firestoreService';
 import { sanitizeMasterRegistrationsForCache } from '../utils/offlineSnapshotCache';
-import { compressImageFile } from '../utils/mediaCompression';
+import { compressImageFile, dataUrlToBlob } from '../utils/mediaCompression';
+import {
+  attachTransientVideoFile,
+  clearProofDraft,
+  getUserActionQueue,
+  isDeviceOnline,
+  processSingleQueuedAction,
+  readProofDraft,
+  removeQueuedAction,
+  saveProofDraft,
+  StoredQueueItem,
+  subscribeActionQueue,
+  subscribeSyncStatus,
+  updateQueuedActionStatus,
+} from '../services/localFirst';
 import { EmptyState } from '../components/EmptyState';
 import { ImageModal } from '../components/ImageModal';
 import { AchievementCardModal } from '../components/AchievementCardModal';
@@ -44,6 +58,9 @@ import {
   X,
   Leaf,
   Share2,
+  WifiOff,
+  RefreshCw,
+  Trash2,
 } from 'lucide-react';
 
 interface ProofPageProps {
@@ -124,7 +141,30 @@ export const ProofPage: React.FC<ProofPageProps> = ({
   const [inlineGroupCode, setInlineGroupCode] = useState('');
   const [joiningMasterGroup, setJoiningMasterGroup] = useState(false);
   const [masterJoinError, setMasterJoinError] = useState<string | null>(null);
+  const [isOnline, setIsOnline] = useState<boolean>(() => isDeviceOnline());
+  const [queuedProofItems, setQueuedProofItems] = useState<StoredQueueItem[]>([]);
+  const [retryingOpId, setRetryingOpId] = useState<string | null>(null);
+  const draftHydratedUidRef = useRef<string>('');
   const ecoFact = getDailyEnvironmentalFact(1);
+
+  const refreshQueueList = (uid?: string | null) => {
+    if (!uid) {
+      setQueuedProofItems([]);
+      return;
+    }
+    void getUserActionQueue(uid).then((items) => {
+      setQueuedProofItems(items.filter((i) => i.kind === 'proof_submit' && i.status !== 'SUBMITTED'));
+    });
+  };
+
+  useEffect(() => {
+    const unsubSync = subscribeSyncStatus((snap) => setIsOnline(snap.isOnline));
+    const unsubQueue = subscribeActionQueue(() => refreshQueueList(user?.id));
+    return () => {
+      unsubSync();
+      unsubQueue();
+    };
+  }, [user?.id]);
 
   useEffect(() => {
     if (Array.isArray(propMasterRegistrations)) {
@@ -141,7 +181,78 @@ export const ProofPage: React.FC<ProofPageProps> = ({
     setMasterJoinError(null);
     setAchievementSub(null);
     setPreviewModalSubmission(null);
-  }, [user?.id, isAuthenticated]);
+    refreshQueueList(isAuthenticated ? user?.id : null);
+
+    const uid = isAuthenticated ? user?.id || '' : '';
+    if (!uid) {
+      draftHydratedUidRef.current = '';
+      return;
+    }
+
+    if (draftHydratedUidRef.current !== uid) {
+      draftHydratedUidRef.current = uid;
+      const draft = readProofDraft(uid);
+      if (draft) {
+        if (!preselectedChallengeId) {
+          setSubmissionCategory(draft.submissionCategory || 'PERSONAL');
+          if (draft.selectedChallengeId) {
+            setSelectedChallengeId(draft.selectedChallengeId);
+          }
+        }
+        setActionType(draft.actionType || 'USED_REUSABLE_BAG');
+        setDescription(draft.description || '');
+        setEvidenceType(draft.evidenceType || 'image');
+        setEvidenceUrl(draft.evidenceUrl || '');
+        if (draft.imageDataUrl && draft.evidenceType === 'image') {
+          setFilePreview(draft.imageDataUrl);
+          if (draft.imageDataUrl.startsWith('data:image/')) {
+            try {
+              setImageBlob(dataUrlToBlob(draft.imageDataUrl));
+            } catch {
+              setImageBlob(null);
+            }
+          }
+        }
+      }
+    }
+  }, [user?.id, isAuthenticated, preselectedChallengeId]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !user?.id || draftHydratedUidRef.current !== user.id) return;
+    const hasContent = Boolean(
+      description.trim() ||
+        evidenceUrl.trim() ||
+        filePreview ||
+        (submissionCategory === 'CHALLENGE' && selectedChallengeId)
+    );
+    const timer = setTimeout(() => {
+      if (!hasContent) {
+        clearProofDraft(user.id);
+        return;
+      }
+      saveProofDraft({
+        uid: user.id,
+        submissionCategory,
+        selectedChallengeId,
+        actionType,
+        description,
+        evidenceType,
+        evidenceUrl,
+        imageDataUrl: evidenceType === 'image' ? filePreview : null,
+      });
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [
+    isAuthenticated,
+    user?.id,
+    submissionCategory,
+    selectedChallengeId,
+    actionType,
+    description,
+    evidenceType,
+    evidenceUrl,
+    filePreview,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -178,7 +289,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
       setMasterRegs([]);
       return;
     }
-    if (!isActive || Array.isArray(propMasterRegistrations)) {
+    if (!isActive || Array.isArray(propMasterRegistrations) || !isOnline) {
       return;
     }
     let cancelled = false;
@@ -195,7 +306,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isActive, isAuthenticated, user?.id, propMasterRegistrations]);
+  }, [isActive, isAuthenticated, user?.id, propMasterRegistrations, isOnline]);
 
   const selectedChallenge =
     submissionCategory === 'CHALLENGE'
@@ -385,12 +496,47 @@ export const ProofPage: React.FC<ProofPageProps> = ({
     setVideoFile(null);
     setVideoSizeMb(null);
     setIsLoading(false);
+    clearProofDraft(user.id);
     onClearPreselectedChallenge?.();
     setSuccessMsg(
-      attachedVideoFile
+      !isDeviceOnline()
+        ? 'Saved offline — your proof will upload and enter review automatically once connected. Points are never awarded offline.'
+        : attachedVideoFile
         ? 'Your proof video is compressing and submitting in the background — you can switch tabs freely.'
         : 'Submitting your proof in the background...'
     );
+  };
+
+  const handleRetryQueuedProof = async (item: StoredQueueItem) => {
+    if (!isDeviceOnline()) return;
+    setRetryingOpId(item.operationId);
+    try {
+      const ok = await processSingleQueuedAction(item);
+      if (ok) {
+        onSubmissionSuccess();
+        void refreshUser();
+      }
+    } finally {
+      setRetryingOpId(null);
+      refreshQueueList(user?.id);
+    }
+  };
+
+  const handleReattachQueuedVideo = async (
+    item: StoredQueueItem,
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    attachTransientVideoFile(item.operationId, file);
+    const updated = await updateQueuedActionStatus(
+      item.operationId,
+      isDeviceOnline() ? 'SAVED_LOCALLY' : 'WAITING_FOR_CONNECTION',
+      { lastError: '' }
+    );
+    if (updated && isDeviceOnline()) {
+      await handleRetryQueuedProof(updated);
+    }
   };
 
   const handleOpenEdit = (sub: ProofSubmission) => {
@@ -634,6 +780,15 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                       </div>
                     </div>
                   ))}
+                </div>
+              )}
+
+              {!isOnline && (
+                <div className="p-3 rounded-xl bg-[#fbf7ed] border border-[#e8ce82] text-[#5c463b] text-xs flex items-start gap-2">
+                  <WifiOff className="w-4 h-4 text-[#8b6508] flex-shrink-0 mt-0.5" />
+                  <span>
+                    Offline mode: you can fill in and save your proof locally. It will upload and enter verification automatically once connected.
+                  </span>
                 </div>
               )}
 
@@ -1083,8 +1238,95 @@ export const ProofPage: React.FC<ProofPageProps> = ({
           )}
         </div>
 
-        {/* User's Proof History */}
+        {/* User's Proof History & Pending Offline Queue */}
         <div className="lg:col-span-6 space-y-3">
+          {queuedProofItems.length > 0 && (
+            <div className="p-4 rounded-2xl bg-[#fbf7ed] border border-[#e8ce82] space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-[#694c03] flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5 text-[#8b6508]" />
+                  <span>Saved Offline &amp; Pending Sync ({queuedProofItems.length})</span>
+                </h3>
+                <span className="text-[10px] font-semibold text-[#78675e]">
+                  No points awarded until synced &amp; reviewed
+                </span>
+              </div>
+
+              <div className="space-y-2">
+                {queuedProofItems.map((item) => (
+                  <div
+                    key={item.operationId}
+                    className="p-3 rounded-xl bg-white border border-[#eadfce] space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-xs font-bold text-[#40281d] truncate">{item.title}</span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                          item.status === 'NEEDS_ATTENTION' || item.status === 'FAILED'
+                            ? 'bg-rose-50 text-rose-700 border-rose-200'
+                            : item.status === 'UPLOADING'
+                            ? 'bg-[#dce8d8] text-[#365646] border-[#c4d9bf]'
+                            : 'bg-[#f4df9e]/70 text-[#694c03] border-[#e8ce82]'
+                        }`}
+                      >
+                        {item.statusLabel}
+                      </span>
+                    </div>
+
+                    {item.payload?.description && (
+                      <p className="text-[11px] text-[#5c463b] line-clamp-2">
+                        {item.payload.description}
+                      </p>
+                    )}
+
+                    {item.lastError && (
+                      <p className="text-[11px] text-rose-700 font-medium">{item.lastError}</p>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      {item.status === 'NEEDS_ATTENTION' && (
+                        <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#e2a72e] text-[#40281d] text-[11px] font-bold cursor-pointer hover:bg-[#d49924]">
+                          <Video className="w-3.5 h-3.5" />
+                          <span>Re-attach Video Clip</span>
+                          <input
+                            type="file"
+                            accept="video/*"
+                            onChange={(e) => void handleReattachQueuedVideo(item, e)}
+                            className="hidden"
+                          />
+                        </label>
+                      )}
+
+                      <div className="flex items-center gap-2 ml-auto">
+                        {item.status !== 'NEEDS_ATTENTION' && (
+                          <button
+                            type="button"
+                            disabled={!isOnline || retryingOpId === item.operationId || item.status === 'UPLOADING'}
+                            onClick={() => void handleRetryQueuedProof(item)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#40281d] text-[#fffdf8] text-[11px] font-bold disabled:opacity-50 cursor-pointer"
+                          >
+                            <RefreshCw
+                              className={`w-3 h-3 ${retryingOpId === item.operationId ? 'animate-spin' : ''}`}
+                            />
+                            <span>{retryingOpId === item.operationId ? 'Syncing...' : 'Retry Now'}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void removeQueuedAction(item.operationId)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[#eadfce] text-[11px] font-semibold text-[#78675e] hover:text-rose-700 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Remove</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="flex items-center justify-between">
             <h2 className="font-serif-heading text-base sm:text-lg font-bold text-[#40281d]">
               Your Submission History

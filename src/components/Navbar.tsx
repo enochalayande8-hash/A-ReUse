@@ -19,7 +19,9 @@ import {
   CheckCircle,
   Bell,
   Scale,
+  WifiOff,
 } from 'lucide-react';
+import { isDeviceOnline, subscribeSyncStatus } from '../services/localFirst';
 
 import { OrganizationProfile } from '../types';
 
@@ -52,6 +54,11 @@ export const Navbar: React.FC<NavbarProps> = ({
     typeof pendingPeerReviewsCount === 'number' ? pendingPeerReviewsCount : pendingReviewsCount;
   const { user, isAuthenticated, isTopAdmin, isAdmin, logout } = useAuth();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [isOnline, setIsOnline] = useState<boolean>(() => isDeviceOnline());
+
+  React.useEffect(() => {
+    return subscribeSyncStatus((snap) => setIsOnline(snap.isOnline));
+  }, []);
 
   // The bootstrap code and Owner Setup section is strictly invisible to registered users and admins (only Top Admin / designated creator)
   const canViewOwnerSetup = isTopAdmin || isDesignatedTopAdmin(user?.email, user?.id || (user as any)?.firebaseUid);
@@ -182,6 +189,15 @@ export const Navbar: React.FC<NavbarProps> = ({
 
               {/* Right Action / Auth Controls */}
               <div className="hidden md:flex items-center gap-2.5">
+                {!isOnline && (
+                  <span
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#fbf7ed] border border-[#e8ce82] text-[10px] font-bold text-[#8b6508]"
+                    title="Showing saved data while offline"
+                  >
+                    <WifiOff className="w-3 h-3" />
+                    <span>Offline</span>
+                  </span>
+                )}
                 {canViewOwnerSetup && !isTopAdmin && (
                   <button
                     onClick={onOpenOwnerSetup}
@@ -262,6 +278,15 @@ export const Navbar: React.FC<NavbarProps> = ({
 
               {/* Mobile Header Controls: Peer Review, Notifications, Profile Picture, and Menu Toggle */}
               <div className="lg:hidden flex items-center gap-1.5 shrink-0">
+                {!isOnline && (
+                  <span
+                    className="p-1.5 rounded-xl bg-[#fbf7ed] border border-[#e8ce82] text-[#8b6508]"
+                    title="Offline — showing saved data"
+                    aria-label="Offline mode"
+                  >
+                    <WifiOff className="w-3.5 h-3.5" />
+                  </span>
+                )}
                 <button
                   onClick={() => {
                     setMobileMenuOpen(false);

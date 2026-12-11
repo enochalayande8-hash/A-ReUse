@@ -90,20 +90,23 @@ export const ImageModal: React.FC<ImageModalProps> = ({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#eadfce] bg-[#fffdf8]">
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="w-5 h-5 text-[#e2a72e]" />
-            <div>
-              <h3 className="text-sm font-bold text-[#40281d]">{title}</h3>
+        <div className="flex items-center justify-between gap-2 px-4 sm:px-5 py-3.5 border-b border-[#eadfce] bg-[#fffdf8]">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <ShieldCheck className="w-5 h-5 text-[#e2a72e] shrink-0" />
+            <div className="min-w-0 flex-1">
+              <h3 className="text-sm font-bold text-[#40281d] truncate">{title}</h3>
               {cloudinaryPublicId && (
-                <span className="text-[10px] text-[#78675e] font-mono">
+                <span
+                  className="block text-[10px] text-[#78675e] font-mono truncate"
+                  title={`Asset Ref: ${cloudinaryPublicId}`}
+                >
                   Asset Ref: {cloudinaryPublicId}
                 </span>
               )}
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 shrink-0">
             {/* Zoom Controls */}
             <div className="hidden sm:flex items-center gap-1 bg-[#fbf7ed] px-2 py-1 rounded-xl border border-[#eadfce]">
               <button
@@ -146,8 +149,9 @@ export const ImageModal: React.FC<ImageModalProps> = ({
                 target="_blank"
                 rel="noreferrer"
                 download="proof-evidence.jpg"
-                className="p-2 rounded-xl text-[#78675e] hover:text-[#40281d] hover:bg-[#40281d]/5 transition-colors"
+                className="p-2 rounded-xl text-[#78675e] hover:text-[#40281d] hover:bg-[#40281d]/5 transition-colors shrink-0"
                 title="Open in new window"
+                aria-label="Open media in new window"
               >
                 <ExternalLink className="w-4 h-4" />
               </a>
@@ -157,16 +161,18 @@ export const ImageModal: React.FC<ImageModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="p-2 rounded-xl text-[#78675e] hover:text-[#40281d] hover:bg-[#40281d]/10 transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#fbf7ed] border border-[#eadfce] text-[#40281d] hover:bg-[#40281d] hover:text-white transition-colors cursor-pointer shrink-0 text-xs font-semibold"
               title="Close (Esc)"
+              aria-label="Close modal"
             >
-              <X className="w-5 h-5" />
+              <X className="w-4 h-4" />
+              <span>Close</span>
             </button>
           </div>
         </div>
 
         {/* Media Viewer Body */}
-        <div className="relative flex-1 min-h-[300px] sm:min-h-[420px] max-h-[65vh] overflow-auto bg-stone-900/95 flex items-center justify-center p-4">
+        <div className="relative flex-1 min-h-[260px] sm:min-h-[420px] max-h-[62vh] overflow-auto bg-stone-900/95 flex items-center justify-center p-4">
           {imgError ? (
             <div className="text-center p-6 space-y-3 bg-white/10 rounded-2xl border border-white/20 text-white max-w-md">
               <p className="text-sm font-bold text-amber-300">Unable to display media</p>
@@ -186,13 +192,13 @@ export const ImageModal: React.FC<ImageModalProps> = ({
               )}
             </div>
           ) : isVideo ? (
-            <div className="flex items-center justify-center w-full max-h-[60vh]">
+            <div className="flex items-center justify-center w-full max-h-[58vh]">
               <video
                 src={effectiveMediaSrc}
                 controls
                 autoPlay
                 playsInline
-                className="max-h-[60vh] max-w-full rounded-lg shadow-xl bg-black"
+                className="max-h-[58vh] max-w-full rounded-lg shadow-xl bg-black"
                 onError={() => setImgError(true)}
               />
             </div>
@@ -205,54 +211,63 @@ export const ImageModal: React.FC<ImageModalProps> = ({
                 src={effectiveMediaSrc}
                 alt="Submitted Proof Evidence"
                 onError={() => setImgError(true)}
-                className="max-h-[60vh] max-w-full object-contain rounded-lg shadow-xl select-none"
+                className="max-h-[58vh] max-w-full object-contain rounded-lg shadow-xl select-none"
               />
             </div>
           )}
         </div>
 
         {/* Footer Metadata */}
-        <div className="px-5 py-3 border-t border-[#eadfce] bg-[#fffdf8] text-xs space-y-1.5">
+        <div className="px-4 sm:px-5 py-3 border-t border-[#eadfce] bg-[#fffdf8] text-xs space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-3 text-[#5c463b]">
+            <div className="flex flex-wrap items-center gap-3 text-[#5c463b] min-w-0">
               {submitterName && (
                 <span className="flex items-center gap-1 font-semibold text-[#40281d]">
-                  <UserIcon className="w-3.5 h-3.5 text-[#e2a72e]" />
+                  <UserIcon className="w-3.5 h-3.5 text-[#e2a72e] shrink-0" />
                   <span>{submitterName}</span>
                   {submitterEmail && (
-                    <span className="text-[#78675e] font-normal">({submitterEmail})</span>
+                    <span className="text-[#78675e] font-normal break-all">({submitterEmail})</span>
                   )}
                 </span>
               )}
 
               {actionType && (
                 <span className="flex items-center gap-1 text-[11px] bg-[#fbf7ed] px-2 py-0.5 rounded-md border border-[#eadfce]">
-                  <Tag className="w-3 h-3 text-[#e2a72e]" />
+                  <Tag className="w-3 h-3 text-[#e2a72e] shrink-0" />
                   <span>{actionType.replace(/_/g, ' ')}</span>
                 </span>
               )}
 
               {submittedAt && (
                 <span className="flex items-center gap-1 text-[11px] text-[#78675e]">
-                  <Calendar className="w-3 h-3" />
+                  <Calendar className="w-3 h-3 shrink-0" />
                   <span>{new Date(submittedAt).toLocaleString()}</span>
                 </span>
               )}
             </div>
 
-            {status && (
-              <span
-                className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${
-                  status === 'APPROVED'
-                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
-                    : status === 'REJECTED'
-                    ? 'bg-rose-100 text-rose-800 border border-rose-300'
-                    : 'bg-amber-100 text-amber-800 border border-amber-300'
-                }`}
+            <div className="flex items-center gap-2 shrink-0 ml-auto">
+              {status && (
+                <span
+                  className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${
+                    status === 'APPROVED'
+                      ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                      : status === 'REJECTED'
+                      ? 'bg-rose-100 text-rose-800 border border-rose-300'
+                      : 'bg-amber-100 text-amber-800 border border-amber-300'
+                  }`}
+                >
+                  {status}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                className="sm:hidden px-3 py-1 rounded-lg bg-[#40281d] text-white text-xs font-semibold hover:bg-[#5c3d2e] transition-colors cursor-pointer"
               >
-                {status}
-              </span>
-            )}
+                Cancel
+              </button>
+            </div>
           </div>
         </div>
       </div>

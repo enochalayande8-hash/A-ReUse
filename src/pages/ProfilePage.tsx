@@ -2,6 +2,12 @@ import React, { useState, useRef, useEffect } from 'react';
 import { useAuth } from '../services/auth/AuthContext';
 import { useBackgroundTasks } from '../services/background/BackgroundTasksContext';
 import { api } from '../services/api';
+import {
+  CachedBadgeStatsPayload,
+  getCachedCategory,
+  setCachedCategory,
+  shouldFetchCategory,
+} from '../services/localFirst';
 import { EmptyState } from '../components/EmptyState';
 import { AchievementCardModal } from '../components/AchievementCardModal';
 import { BadgeEvaluationStats, getUserBadges, MovementBadge } from '../utils/badgeUtils';
@@ -140,31 +146,68 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   const lastBadgeSyncSigRef = useRef<string>('');
 
   useEffect(() => {
-    if (!isActive || !isAuthenticated || !user?.id) return;
-    const syncSig = `${user.id}|${user.verifiedActionsCount || 0}|${user.verifiedBagsAvoided || 0}|${user.verifiedPoints || 0}`;
-    if (lastBadgeSyncSigRef.current === syncSig) return;
-    lastBadgeSyncSigRef.current = syncSig;
+    if (!isAuthenticated || !user?.id) return;
     let cancelled = false;
-    api
-      .syncBadges()
-      .then((res) => {
+    const syncSig = `${user.id}|${user.verifiedActionsCount || 0}|${user.verifiedBagsAvoided || 0}|${user.verifiedPoints || 0}`;
+
+    const runBadgeSync = async () => {
+      const cached = await getCachedCategory<CachedBadgeStatsPayload>('badgeStats', {
+        uid: user.id,
+        allowExpired: true,
+      }).catch(() => null);
+
+      if (!cancelled && cached?.data) {
+        setBadgeStats({
+          peerReviewCount: cached.data.peerReviewCount,
+          communityPostsCount: cached.data.communityPostsCount,
+          streakCount: cached.data.streakCount ?? user.streakCount ?? user.verifiedActionsCount ?? 0,
+        });
+      }
+
+      if (!isActive) return;
+
+      const sigUnchanged = cached?.data?.signature === syncSig;
+      if (sigUnchanged && !(await shouldFetchCategory('badgeStats', { uid: user.id }))) {
+        return;
+      }
+      if (lastBadgeSyncSigRef.current === syncSig && cached?.freshness === 'fresh') {
+        return;
+      }
+      if (!(await shouldFetchCategory('badgeStats', { uid: user.id, force: !sigUnchanged }))) {
+        return;
+      }
+
+      lastBadgeSyncSigRef.current = syncSig;
+      try {
+        const res = await api.syncBadges();
         if (cancelled || !res?.success) return;
+        const nextPayload: CachedBadgeStatsPayload = {
+          signature: syncSig,
+          peerReviewCount: res.peerReviewCount,
+          communityPostsCount: res.communityPostsCount,
+          streakCount: res.streakCount,
+          updatedAt: new Date().toISOString(),
+        };
         setBadgeStats({
           peerReviewCount: res.peerReviewCount,
           communityPostsCount: res.communityPostsCount,
           streakCount: res.streakCount,
         });
+        await setCachedCategory('badgeStats', nextPayload, { uid: user.id }).catch(() => {});
         if ((res.newlyUnlocked?.length || 0) > 0) {
           void refreshUser();
         }
-      })
-      .catch(() => {
+      } catch {
         // Keep current signature cached so transient/quota errors do not trigger immediate retry loops
-      });
+      }
+    };
+
+    void runBadgeSync();
+
     return () => {
       cancelled = true;
     };
-  }, [isActive, isAuthenticated, user?.id, user?.verifiedActionsCount, user?.verifiedBagsAvoided, user?.verifiedPoints, refreshUser]);
+  }, [isActive, isAuthenticated, user?.id, user?.verifiedActionsCount, user?.verifiedBagsAvoided, user?.verifiedPoints, user?.streakCount, refreshUser]);
 
   if (!isAuthenticated || !user) {
     return (

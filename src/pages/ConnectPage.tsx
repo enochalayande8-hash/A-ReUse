@@ -13,9 +13,21 @@ import {
   deletePostCommentInFirestore,
   createNotificationInFirestore,
 } from '../services/firebase/firestoreService';
-import { compressImageFile } from '../utils/mediaCompression';
+import { compressImageFile, dataUrlToBlob } from '../utils/mediaCompression';
 import { getUserBadges } from '../utils/badgeUtils';
 import { mergeCommunityPostsPage } from '../utils/connectUtils';
+import {
+  clearConnectDraft,
+  getUserActionQueue,
+  isDeviceOnline,
+  processSingleQueuedAction,
+  readConnectDraft,
+  removeQueuedAction,
+  saveConnectDraft,
+  StoredQueueItem,
+  subscribeActionQueue,
+  subscribeSyncStatus,
+} from '../services/localFirst';
 import { EmptyState } from '../components/EmptyState';
 import { ImageModal } from '../components/ImageModal';
 import { UserProfileModal } from '../components/UserProfileModal';
@@ -43,6 +55,8 @@ import {
   Search,
   Play,
   CornerDownRight,
+  WifiOff,
+  RefreshCw,
 } from 'lucide-react';
 
 interface ConnectPageProps {
@@ -111,6 +125,29 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [lastSubmittedTaskId, setLastSubmittedTaskId] = useState<string | null>(null);
+  const [isOnline, setIsOnline] = useState<boolean>(() => isDeviceOnline());
+  const [queuedConnectItems, setQueuedConnectItems] = useState<StoredQueueItem[]>([]);
+  const [retryingPostOpId, setRetryingPostOpId] = useState<string | null>(null);
+  const draftHydratedUidRef = useRef<string>('');
+
+  const refreshQueuedPosts = (uid?: string | null) => {
+    if (!uid) {
+      setQueuedConnectItems([]);
+      return;
+    }
+    void getUserActionQueue(uid).then((items) => {
+      setQueuedConnectItems(items.filter((i) => i.kind === 'connect_post' && i.status !== 'SUBMITTED'));
+    });
+  };
+
+  useEffect(() => {
+    const unsubSync = subscribeSyncStatus((snap) => setIsOnline(snap.isOnline));
+    const unsubQueue = subscribeActionQueue(() => refreshQueuedPosts(user?.id));
+    return () => {
+      unsubSync();
+      unsubQueue();
+    };
+  }, [user?.id]);
 
   // Comments & Replies State
   const [expandedCommentsByPost, setExpandedCommentsByPost] = useState<Record<string, boolean>>({});
@@ -141,7 +178,55 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
     setSelectedProfileUser(null);
     setError(null);
     setSuccessMsg(null);
+    refreshQueuedPosts(isAuthenticated ? user?.id : null);
+
+    const uid = isAuthenticated ? user?.id || '' : '';
+    if (!uid) {
+      draftHydratedUidRef.current = '';
+      return;
+    }
+
+    if (draftHydratedUidRef.current !== uid) {
+      draftHydratedUidRef.current = uid;
+      const draft = readConnectDraft(uid);
+      if (draft) {
+        setTitle(draft.title || '');
+        setContent(draft.content || '');
+        setCategory(draft.category || 'DISCUSSION');
+        setMediaAttachmentType(draft.mediaAttachmentType || 'none');
+        if (draft.imagePreview) {
+          setImagePreview(draft.imagePreview);
+          if (draft.imagePreview.startsWith('data:image/')) {
+            try {
+              setImageBlob(dataUrlToBlob(draft.imagePreview));
+            } catch {
+              setImageBlob(null);
+            }
+          }
+        }
+      }
+    }
   }, [user?.id, isAuthenticated]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !user?.id || draftHydratedUidRef.current !== user.id) return;
+    const hasDraft = Boolean(title.trim() || content.trim() || imagePreview);
+    const timer = setTimeout(() => {
+      if (!hasDraft) {
+        clearConnectDraft(user.id);
+        return;
+      }
+      saveConnectDraft({
+        uid: user.id,
+        title,
+        content,
+        category,
+        mediaAttachmentType,
+        imagePreview,
+      });
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [isAuthenticated, user?.id, title, content, category, mediaAttachmentType, imagePreview]);
 
   useEffect(() => {
     return () => {
@@ -336,12 +421,29 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
     setVideoSizeMb(null);
     setMediaAttachmentType('none');
     setShowCreateModal(false);
+    clearConnectDraft(user.id);
     setSuccessMsg(
-      attachedVideoFile
+      !isDeviceOnline()
+        ? 'Post saved offline — it will publish to Connect automatically once connected.'
+        : attachedVideoFile
         ? 'Your post and video are compressing and uploading in the background — feel free to browse other tabs!'
         : 'Publishing your post in the background...'
     );
     setTimeout(() => setSuccessMsg(null), 5000);
+  };
+
+  const handleRetryQueuedPost = async (item: StoredQueueItem) => {
+    if (!isDeviceOnline()) return;
+    setRetryingPostOpId(item.operationId);
+    try {
+      const ok = await processSingleQueuedAction(item);
+      if (ok) {
+        onPostCreated();
+      }
+    } finally {
+      setRetryingPostOpId(null);
+      refreshQueuedPosts(user?.id);
+    }
   };
 
   // Toggle reaction (Members, Admins, and Top Admin can react)
@@ -676,6 +778,65 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
         </div>
       </div>
 
+      {!isOnline && (
+        <div className="p-3 rounded-xl bg-[#fbf7ed] border border-[#e8ce82] text-xs text-[#5c463b] flex items-center gap-2">
+          <WifiOff className="w-4 h-4 text-[#8b6508] shrink-0" />
+          <span>Offline — showing saved discussions. New posts are saved locally and sync when connected.</span>
+        </div>
+      )}
+
+      {queuedConnectItems.length > 0 && (
+        <div className="p-4 rounded-2xl bg-[#fbf7ed] border border-[#e8ce82] space-y-2">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-[#694c03] flex items-center gap-1.5">
+            <Clock className="w-3.5 h-3.5 text-[#8b6508]" />
+            <span>Saved Offline Posts ({queuedConnectItems.length})</span>
+          </h3>
+          <div className="space-y-2">
+            {queuedConnectItems.map((item) => (
+              <div
+                key={item.operationId}
+                className="p-3 rounded-xl bg-white border border-[#eadfce] flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs font-bold text-[#40281d] truncate">{item.title}</span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#f4df9e]/70 text-[#694c03] border border-[#e8ce82]">
+                      {item.statusLabel}
+                    </span>
+                  </div>
+                  {item.lastError && (
+                    <p className="text-[11px] text-rose-700 mt-0.5">{item.lastError}</p>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {item.status !== 'NEEDS_ATTENTION' && (
+                    <button
+                      type="button"
+                      disabled={!isOnline || retryingPostOpId === item.operationId}
+                      onClick={() => void handleRetryQueuedPost(item)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#40281d] text-[#fffdf8] text-[11px] font-bold disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${retryingPostOpId === item.operationId ? 'animate-spin' : ''}`}
+                      />
+                      <span>Retry</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void removeQueuedAction(item.operationId)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[#eadfce] text-[11px] font-semibold text-[#78675e] hover:text-rose-700 cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Discard</span>
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Global alert feedback */}
       {activeConnectTasks.length > 0 && (
         <div className="space-y-2 animate-fadeIn">
@@ -723,16 +884,32 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
               <MessageSquare className="w-4 h-4 text-[#e2a72e]" />
               <span>Share a Post with the Movement</span>
             </h3>
-            <button
-              onClick={() => {
-                setShowCreateModal(false);
-                handleRemovePhoto();
-                handleRemoveVideo();
-              }}
-              className="text-xs text-[#78675e] hover:text-[#40281d] cursor-pointer"
-            >
-              Cancel
-            </button>
+            <div className="flex items-center gap-3">
+              {(title.trim() || content.trim() || imagePreview) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTitle('');
+                    setContent('');
+                    handleRemovePhoto();
+                    handleRemoveVideo();
+                    if (user?.id) clearConnectDraft(user.id);
+                  }}
+                  className="text-xs text-rose-700 hover:underline cursor-pointer"
+                >
+                  Discard Draft
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setShowCreateModal(false);
+                }}
+                className="text-xs text-[#78675e] hover:text-[#40281d] cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
           </div>
 
           <form onSubmit={handleCreatePost} className="space-y-4">

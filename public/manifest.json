@@ -1,8 +1,10 @@
 {
+  "id": "/",
   "name": "Awareness Global Movement (A-ReUse)",
   "short_name": "A-ReUse",
   "description": "Eliminate single-use plastic bags through reusable bag adoption, verified environmental actions, and community impact.",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
   "background_color": "#fbf7ed",
   "theme_color": "#40281d",
@@ -12,13 +14,25 @@
       "src": "/InShot_20260917_104142121.png",
       "sizes": "192x192",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
+    },
+    {
+      "src": "/InShot_20260917_104142121.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
     },
     {
       "src": "/InShot_20260917_104142121.png",
       "sizes": "512x512",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
+    },
+    {
+      "src": "/InShot_20260917_104142121.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
     }
   ]
 }

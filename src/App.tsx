@@ -37,7 +37,17 @@ import {
   writeUserSnapshot,
 } from './utils/offlineSnapshotCache';
 import { subscribeForegroundPushMessages } from './services/firebase/messagingService';
-import { api, ApiHttpError } from './services/api';
+import { api, ApiHttpError, getStoredToken } from './services/api';
+import { auth } from './services/firebase/firebaseAuth';
+import { ensureEducationCatalogCached } from './utils/environmentalEducation';
+import {
+  flushPendingActions,
+  getCachedCategory,
+  isDeviceOnline,
+  setCachedCategory,
+  shouldFetchCategory,
+  subscribeSyncStatus,
+} from './services/localFirst';
 import {
   fetchChallengesFromFirestore,
   fetchPrizesFromFirestore,
@@ -64,6 +74,7 @@ import {
   PeerReviewQueueItem,
   MasterChallengeRegistration,
   OrganizationProfile,
+  RankingsResponse,
   DEFAULT_ORGANIZATION_PROFILE,
 } from './types';
 
@@ -78,11 +89,14 @@ const MainContent: React.FC = () => {
     profileReadDegraded,
     agreementSkipped,
     isReturningMember,
+    isOptimisticSession,
     refreshUser,
     clearServiceError,
     skipAgreementPrompt,
     updateProfile,
   } = useAuth();
+
+  const [syncOnline, setSyncOnline] = useState<boolean>(() => isDeviceOnline());
 
   // Navigation State
   const [currentTab, setCurrentTab] = useState<string>('home');
@@ -198,12 +212,48 @@ const MainContent: React.FC = () => {
 
       const run = async () => {
         try {
+          if (!isDeviceOnline()) {
+            const [cachedCh, cachedPrz, cachedRank, cachedPosts, cachedOrg] = await Promise.all([
+              getCachedCategory<Challenge[]>('challenges', { allowExpired: true }),
+              getCachedCategory<Prize[]>('prizes', { allowExpired: true }),
+              getCachedCategory<RankingsResponse>('rankings', { allowExpired: true }),
+              getCachedCategory<{ posts: CommunityPost[]; hasMore?: boolean }>('connectPostsPage1', {
+                allowExpired: true,
+              }),
+              getCachedCategory<OrganizationProfile>('orgProfile', { allowExpired: true }),
+            ]);
+            if (cachedCh?.data?.length) setChallenges(cachedCh.data);
+            if (cachedPrz?.data?.length) setPrizes(cachedPrz.data);
+            if (cachedRank?.data) {
+              setLeaderboard(cachedRank.data.globalLeaderboard || []);
+              setChallengeLeaderboards(cachedRank.data.challengeLeaderboards || {});
+              setMasterChallengeLeaderboards(cachedRank.data.masterChallengeLeaderboards || {});
+              setParticipantCounts(cachedRank.data.participantCounts || {});
+              setRankingsStaleInfo({
+                isStale: true,
+                updatedAt: cachedRank.updatedAtIso,
+                reason: 'OFFLINE_CACHE',
+              });
+            }
+            if (cachedPosts?.data?.posts?.length) {
+              setCommunityPosts(cachedPosts.data.posts);
+              setHasMorePosts(Boolean(cachedPosts.data.hasMore));
+            }
+            if (cachedOrg?.data) setOrgProfile(cachedOrg.data);
+            return;
+          }
+
           let fsChallengesOk = false;
           let fsPrizesOk = false;
           let fsPostsOk = false;
           let fsRankOk = false;
           let fsOrgOk = false;
           let rankingsServiceLimited = false;
+
+          const [shouldFetchRankings, cachedRankings] = await Promise.all([
+            shouldFetchCategory('rankings', { force: force || freshRankings }),
+            getCachedCategory<RankingsResponse>('rankings', { allowExpired: true }),
+          ]);
 
           const [
             chRes,
@@ -220,19 +270,29 @@ const MainContent: React.FC = () => {
             api.getChallenges().catch(() => ({ challenges: [] })),
             api.getPrizes().catch(() => ({ prizes: [] })),
             api.getLeaderboard().catch(() => ({ leaderboard: [] })),
-            api.getRankings(freshRankings).catch((err) => {
-              if (
-                err instanceof ApiHttpError &&
-                (err.status === 503 || err.code === 'QUOTA_EXCEEDED' || err.code === 'UNAVAILABLE')
-              ) {
-                rankingsServiceLimited = true;
-                reportFirestoreError(err, 'fetchPublicData.rankings');
-              }
-              return null;
-            }),
+            shouldFetchRankings
+              ? api
+                  .getRankings(freshRankings)
+                  .then((res) => {
+                    if (res && !res.stale && (res.globalLeaderboard?.length || 0) > 0) {
+                      void setCachedCategory('rankings', res).catch(() => {});
+                    }
+                    return res;
+                  })
+                  .catch((err) => {
+                    if (
+                      err instanceof ApiHttpError &&
+                      (err.status === 503 || err.code === 'QUOTA_EXCEEDED' || err.code === 'UNAVAILABLE')
+                    ) {
+                      rankingsServiceLimited = true;
+                      reportFirestoreError(err, 'fetchPublicData.rankings');
+                    }
+                    return cachedRankings?.data || null;
+                  })
+              : Promise.resolve(cachedRankings?.data || null),
             api.getCommunityPosts().catch(() => ({ posts: [] })),
             api.getOrgProfile().catch(() => ({ profile: undefined })),
-            fetchChallengesFromFirestore(true)
+            fetchChallengesFromFirestore(true, force)
               .then((res) => {
                 fsChallengesOk = true;
                 return res;
@@ -243,7 +303,7 @@ const MainContent: React.FC = () => {
                 }
                 return [] as Challenge[];
               }),
-            fetchPrizesFromFirestore(true)
+            fetchPrizesFromFirestore(true, force)
               .then((res) => {
                 fsPrizesOk = true;
                 return res;
@@ -269,7 +329,7 @@ const MainContent: React.FC = () => {
                 }
                 return { posts: [] as CommunityPost[], lastCursor: null, hasMore: false };
               }),
-            fetchOrgProfileFromFirestore(true)
+            fetchOrgProfileFromFirestore(true, force)
               .then((res) => {
                 fsOrgOk = true;
                 return res;
@@ -282,7 +342,7 @@ const MainContent: React.FC = () => {
             rankingsRes?.globalLeaderboard && rankingsRes.globalLeaderboard.length > 0
           );
           const canRunClientRankFallback =
-            !rankingsServiceLimited && !getCurrentFirestoreServiceStatus()?.isQuota;
+            !rankingsServiceLimited && !getCurrentFirestoreServiceStatus()?.isQuota && isDeviceOnline();
 
           const fsRank =
             hasApiGlobalRank || !canRunClientRankFallback
@@ -514,36 +574,73 @@ const MainContent: React.FC = () => {
 
       const run = async () => {
         try {
+          if (!userSnap?.userSubmissions?.length || !userSnap?.masterRegistrations?.length || !userSnap?.peerQueueItems?.length) {
+            const [idbSubs, idbMasterRegs, idbPeer] = await Promise.all([
+              getCachedCategory<ProofSubmission[]>('userSubmissions', {
+                uid: requestUid,
+                allowExpired: true,
+              }),
+              getCachedCategory<MasterChallengeRegistration[]>('masterRegistrations', {
+                uid: requestUid,
+                allowExpired: true,
+              }),
+              getCachedCategory<PeerReviewQueueItem[]>('peerQueueItems', {
+                uid: requestUid,
+                allowExpired: true,
+              }),
+            ]);
+            if (activeUserIdRef.current !== requestUid) return;
+            if (idbSubs?.data?.length) {
+              setUserSubmissions((prev) => (prev.length > 0 ? prev : idbSubs.data));
+            }
+            if (idbMasterRegs?.data?.length) {
+              setMasterRegistrations((prev) => (prev.length > 0 ? prev : idbMasterRegs.data));
+            }
+            if (idbPeer?.data?.length) {
+              setPeerQueueItems((prev) => (prev.length > 0 ? prev : idbPeer.data));
+            }
+          }
+
+          if (!isDeviceOnline()) {
+            return;
+          }
+
           let fsSubsOk = false;
           let fsMasterRegsOk = false;
           let fsPeerOk = false;
+          const shouldFetchPeerQueue = await shouldFetchCategory('peerQueueItems', {
+            uid: requestUid,
+            force,
+          });
           const [subRes, fsSubs, apiMasterRegs, fsMasterRegs, apiPeer, fsPeer] = await Promise.all([
             api.getMySubmissions().catch(() => ({ submissions: [] })),
-            fetchUserSubmissionsFromFirestore(requestUid, true)
+            fetchUserSubmissionsFromFirestore(requestUid, true, force)
               .then((res) => {
                 fsSubsOk = true;
                 return res;
               })
               .catch(() => [] as ProofSubmission[]),
             api.getMyMasterChallengeRegistrations().catch(() => null),
-            fetchMyMasterChallengeRegistrationsFromFirestore(requestUid)
+            fetchMyMasterChallengeRegistrationsFromFirestore(requestUid, force)
               .then((res) => {
                 fsMasterRegsOk = true;
                 return res;
               })
               .catch(() => [] as MasterChallengeRegistration[]),
-            api.getPeerReviewQueue().catch(() => null),
-            fetchPeerReviewQueueFromFirestore(
-              requestUid,
-              undefined,
-              user?.email,
-              challengesRef.current
-            )
-              .then((res) => {
-                fsPeerOk = !res?.degraded;
-                return res;
-              })
-              .catch(() => null),
+            shouldFetchPeerQueue ? api.getPeerReviewQueue().catch(() => null) : Promise.resolve(null),
+            shouldFetchPeerQueue
+              ? fetchPeerReviewQueueFromFirestore(
+                  requestUid,
+                  undefined,
+                  user?.email,
+                  challengesRef.current
+                )
+                  .then((res) => {
+                    fsPeerOk = !res?.degraded;
+                    return res;
+                  })
+                  .catch(() => null)
+              : Promise.resolve(null),
           ]);
 
           if (activeUserIdRef.current !== requestUid) {
@@ -566,25 +663,27 @@ const MainContent: React.FC = () => {
             fsMasterRegsOk || apiMasterRegs !== null || nextMasterRegs.length > 0 ? nextMasterRegs : prev
           );
 
-          const peerMap = new Map<string, PeerReviewQueueItem>();
-          apiPeer?.assignments?.forEach((a) => {
-            if (a?.submission?.id) peerMap.set(a.submission.id, a);
-          });
-          fsPeer?.assignments?.forEach((a) => {
-            if (a?.submission?.id) peerMap.set(a.submission.id, a);
-          });
-          const nextPeerItems = Array.from(peerMap.values());
-          setPeerQueueItems((prev) =>
-            fsPeerOk || apiPeer !== null || nextPeerItems.length > 0 ? nextPeerItems : prev
-          );
+          if (shouldFetchPeerQueue) {
+            const peerMap = new Map<string, PeerReviewQueueItem>();
+            apiPeer?.assignments?.forEach((a) => {
+              if (a?.submission?.id) peerMap.set(a.submission.id, a);
+            });
+            fsPeer?.assignments?.forEach((a) => {
+              if (a?.submission?.id) peerMap.set(a.submission.id, a);
+            });
+            const nextPeerItems = Array.from(peerMap.values());
+            setPeerQueueItems((prev) =>
+              fsPeerOk || apiPeer !== null || nextPeerItems.length > 0 ? nextPeerItems : prev
+            );
+            if (fsPeerOk || apiPeer !== null || nextPeerItems.length > 0) {
+              writeUserSnapshot(requestUid, { peerQueueItems: nextPeerItems });
+            }
+          }
 
           const userSnapUpdates: Parameters<typeof writeUserSnapshot>[1] = {};
           if (fsSubsOk || subs.length > 0) userSnapUpdates.userSubmissions = subs;
           if (fsMasterRegsOk || apiMasterRegs !== null || nextMasterRegs.length > 0) {
             userSnapUpdates.masterRegistrations = nextMasterRegs;
-          }
-          if (fsPeerOk || apiPeer !== null || nextPeerItems.length > 0) {
-            userSnapUpdates.peerQueueItems = nextPeerItems;
           }
           if (Object.keys(userSnapUpdates).length > 0) {
             writeUserSnapshot(requestUid, userSnapUpdates);
@@ -628,7 +727,52 @@ const MainContent: React.FC = () => {
   );
 
   useEffect(() => {
+    void ensureEducationCatalogCached();
+
+    // Hydrate IndexedDB public cache slices on startup when localStorage snapshot had gaps
+    void (async () => {
+      const [cachedCh, cachedPrz, cachedRank, cachedPosts, cachedOrg] = await Promise.all([
+        getCachedCategory<Challenge[]>('challenges', { allowExpired: true }),
+        getCachedCategory<Prize[]>('prizes', { allowExpired: true }),
+        getCachedCategory<RankingsResponse>('rankings', { allowExpired: true }),
+        getCachedCategory<{ posts: CommunityPost[]; hasMore?: boolean }>('connectPostsPage1', {
+          allowExpired: true,
+        }),
+        getCachedCategory<OrganizationProfile>('orgProfile', { allowExpired: true }),
+      ]);
+      if (cachedCh?.data?.length) {
+        setChallenges((prev) => (prev.length > 0 ? prev : cachedCh.data));
+      }
+      if (cachedPrz?.data?.length) {
+        setPrizes((prev) => (prev.length > 0 ? prev : cachedPrz.data));
+      }
+      if (cachedRank?.data) {
+        setLeaderboard((prev) => (prev.length > 0 ? prev : cachedRank.data.globalLeaderboard || []));
+        setChallengeLeaderboards((prev) =>
+          Object.keys(prev).length > 0 ? prev : cachedRank.data.challengeLeaderboards || {}
+        );
+        setMasterChallengeLeaderboards((prev) =>
+          Object.keys(prev).length > 0 ? prev : cachedRank.data.masterChallengeLeaderboards || {}
+        );
+        setParticipantCounts((prev) =>
+          Object.keys(prev).length > 0 ? prev : cachedRank.data.participantCounts || {}
+        );
+      }
+      if (cachedPosts?.data?.posts?.length) {
+        setCommunityPosts((prev) => (prev.length > 0 ? prev : cachedPosts.data.posts));
+      }
+      if (cachedOrg?.data) {
+        setOrgProfile((prev) =>
+          prev === DEFAULT_ORGANIZATION_PROFILE ? cachedOrg.data : prev
+        );
+      }
+    })();
+
     fetchPublicData();
+
+    const unsubSync = subscribeSyncStatus((snap) => {
+      setSyncOnline(snap.isOnline);
+    });
 
     // Deep-link via URL ?tab= query parameter (e.g., opened from a push notification)
     if (typeof window !== 'undefined') {
@@ -650,11 +794,47 @@ const MainContent: React.FC = () => {
     }
 
     return () => {
+      unsubSync();
       if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
         navigator.serviceWorker.removeEventListener('message', handleSwMessage);
       }
     };
   }, [fetchPublicData]);
+
+  // Auto-flush locally queued actions once device is online and session is confirmed
+  useEffect(() => {
+    const canFlushSession =
+      !authLoading &&
+      !isOptimisticSession &&
+      isAuthenticated &&
+      Boolean(user?.id) &&
+      syncOnline &&
+      (Boolean(auth?.currentUser) || Boolean(getStoredToken()));
+    if (!canFlushSession || !user?.id) return;
+
+    let cancelled = false;
+    void flushPendingActions(user.id).then((completed) => {
+      if (!cancelled && completed > 0) {
+        invalidateFirestoreCache('userSubmissions_');
+        invalidateFirestoreCache('communityPosts');
+        fetchUserData(true);
+        fetchPublicData({ force: true });
+        refreshUser(true);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    authLoading,
+    isOptimisticSession,
+    isAuthenticated,
+    user?.id,
+    syncOnline,
+    fetchUserData,
+    fetchPublicData,
+    refreshUser,
+  ]);
 
   useEffect(() => {
     fetchUserData();
@@ -766,6 +946,7 @@ const MainContent: React.FC = () => {
   // Never show onboarding prompt while auth is loading, when a Firestore read error prevented loading the profile, or user deferred
   const needsClassificationOrTermsPrompt = Boolean(
     !authLoading &&
+      !isOptimisticSession &&
       !serviceError &&
       !profileReadDegraded &&
       !agreementSkipped &&

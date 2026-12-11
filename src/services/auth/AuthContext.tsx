@@ -56,6 +56,14 @@ import {
   reportFirestoreError,
   subscribeFirestoreServiceStatus,
 } from '../../utils/firestoreErrors';
+import {
+  buildOptimisticDisplayUser,
+  clearActiveDisplayProfileHint,
+  clearAllUserLocalData,
+  clearUserLocalData,
+  persistActiveDisplayProfileHint,
+  readActiveDisplayProfileHint,
+} from '../localFirst';
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
@@ -546,13 +554,21 @@ async function resolveUserSession(
 }
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [user, setUser] = useState<User | null>(null);
+  const [initialDisplayHint] = useState(() => readActiveDisplayProfileHint());
+  const [user, setUser] = useState<User | null>(() =>
+    initialDisplayHint ? buildOptimisticDisplayUser(initialDisplayHint) : null
+  );
+  const [isOptimisticSession, setIsOptimisticSession] = useState<boolean>(() =>
+    Boolean(initialDisplayHint)
+  );
   const [token, setToken] = useState<string | null>(getStoredToken());
-  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [isLoading, setIsLoading] = useState<boolean>(() => !initialDisplayHint);
   const [serviceError, setServiceError] = useState<FirestoreServiceErrorState | null>(null);
   const [profileReadDegraded, setProfileReadDegraded] = useState<boolean>(false);
   const [agreementSkipped, setAgreementSkipped] = useState<boolean>(false);
-  const [isReturningMember, setIsReturningMember] = useState<boolean>(false);
+  const [isReturningMember, setIsReturningMember] = useState<boolean>(() =>
+    Boolean(initialDisplayHint)
+  );
   const [firestoreEpoch, setFirestoreEpoch] = useState<number>(() => getFirestoreInstanceEpoch());
   const latestUserRef = useRef<User | null>(null);
   latestUserRef.current = user;
@@ -575,7 +591,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             clearAgreementSkippedInSession(prev);
             freshSignupUidSet.delete(prev);
             reconciledSessionUidSet.delete(prev);
+            void clearUserLocalData(prev).catch(() => {});
           }
+          clearActiveDisplayProfileHint();
           clearAllUserSnapshots();
         },
         invalidateCaches: () => {
@@ -583,6 +601,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           invalidateFirestoreCache();
         },
         resetUiState: () => {
+          setIsOptimisticSession(false);
           setAgreementSkipped(false);
           setIsReturningMember(false);
           setProfileReadDegraded(false);
@@ -594,6 +613,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           resetLocalPushSessionCache(prev);
         },
         clearPersistence: async () => {
+          await clearAllUserLocalData().catch(() => {});
           await clearClientFirestoreCacheOnSignOut().catch(() => {
             invalidateFirestoreCache();
           });
@@ -623,12 +643,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           .then((res) => {
             if (isMounted) {
               setActiveSessionUid(res.user?.id || null);
+              setIsOptimisticSession(false);
+              persistActiveDisplayProfileHint(res.user);
               setUser(res.user);
             }
           })
           .catch(() => {
             if (isMounted) {
               setActiveSessionUid(null);
+              setIsOptimisticSession(false);
+              clearActiveDisplayProfileHint();
               setStoredToken(null);
               setToken(null);
               setUser(null);
@@ -638,7 +662,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             if (isMounted) setIsLoading(false);
           });
       } else {
-        if (isMounted) setIsLoading(false);
+        if (isMounted) {
+          setIsOptimisticSession(false);
+          clearActiveDisplayProfileHint();
+          setUser(null);
+          setIsLoading(false);
+        }
       }
       return () => {
         isMounted = false;
@@ -657,6 +686,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               prevUid && prevUid === result.user.uid ? latestUserRef.current : null;
             const session = await resolveUserSession(result.user, undefined, undefined, fallbackUser);
             if (!isMounted || !isSessionCurrent(epoch, result.user.uid)) return;
+            setIsOptimisticSession(false);
+            persistActiveDisplayProfileHint(session.user);
             setStoredToken(session.token);
             setToken(session.token);
             setUser(session.user);
@@ -691,6 +722,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             prevUid && prevUid === fbUser.uid ? latestUserRef.current : null;
           const session = await resolveUserSession(fbUser, undefined, undefined, fallbackUser);
           if (isMounted && isSessionCurrent(epoch, fbUser.uid)) {
+            setIsOptimisticSession(false);
+            persistActiveDisplayProfileHint(session.user);
             setStoredToken(session.token);
             setToken(session.token);
             setUser(session.user);
@@ -722,11 +755,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               } else {
                 setActiveSessionUid(apiUid || null);
               }
+              setIsOptimisticSession(false);
+              persistActiveDisplayProfileHint(res.user);
               setUser(res.user);
               setIsReturningMember(true);
             }
           } catch {
             if (isMounted) {
+              setIsOptimisticSession(false);
+              clearActiveDisplayProfileHint();
               if (prevUid) {
                 await transitionAccountSession(prevUid, null);
               } else {
@@ -739,6 +776,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             }
           }
         } else if (isMounted) {
+          setIsOptimisticSession(false);
+          clearActiveDisplayProfileHint();
           if (prevUid) {
             await transitionAccountSession(prevUid, null);
           } else {
@@ -885,6 +924,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                   ),
                 };
                 persistVerifiedOnboardingSnapshot(updatedSnapshot);
+                persistActiveDisplayProfileHint(updatedSnapshot);
                 return updatedSnapshot;
               }
               return prev;
@@ -929,6 +969,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           const session = await resolveUserSession(fbUser, undefined, undefined, fallbackUser);
           if (!isSessionCurrent(epoch, fbUser.uid)) return;
 
+          setIsOptimisticSession(false);
+          persistActiveDisplayProfileHint(session.user);
           setStoredToken(session.token);
           setToken(session.token);
           setUser(session.user);
@@ -950,6 +992,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           const nextUid = localRes.user.id || localRes.user.firebaseUid || '';
           const epoch = await transitionAccountSession(prevUid, nextUid);
           if (nextUid && !isSessionCurrent(epoch, nextUid)) return;
+          setIsOptimisticSession(false);
+          persistActiveDisplayProfileHint(localRes.user);
           setStoredToken(localRes.token);
           setToken(localRes.token);
           setUser(localRes.user);
@@ -1039,6 +1083,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           if (!isSessionCurrent(epoch, fbUser.uid)) return;
 
           clearAgreementSkippedInSession(fbUser?.uid);
+          setIsOptimisticSession(false);
+          persistActiveDisplayProfileHint(session.user);
           setAgreementSkipped(false);
           setIsReturningMember(false);
           setProfileReadDegraded(session.profileReadFailed);
@@ -1072,6 +1118,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           const nextUid = res.user.id || res.user.firebaseUid || '';
           const epoch = await transitionAccountSession(prevUid, nextUid);
           if (nextUid && !isSessionCurrent(epoch, nextUid)) return;
+          setIsOptimisticSession(false);
+          persistActiveDisplayProfileHint(res.user);
           setStoredToken(res.token);
           setToken(res.token);
           setUser(res.user);
@@ -1141,6 +1189,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           prevUid && prevUid === resultUser.uid ? latestUserRef.current : null;
         const session = await resolveUserSession(resultUser, undefined, undefined, fallbackUser);
         if (!isSessionCurrent(epoch, resultUser.uid)) return;
+        setIsOptimisticSession(false);
+        persistActiveDisplayProfileHint(session.user);
         setStoredToken(session.token);
         setToken(session.token);
         setUser(session.user);
@@ -1196,7 +1246,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           isTop || resolvedUser.role === 'ADMIN'
         );
         if (!isSessionCurrent(epoch, data.uid)) return;
+        setIsOptimisticSession(false);
         persistVerifiedOnboardingSnapshot(resolvedUser);
+        persistActiveDisplayProfileHint(resolvedUser);
         setStoredToken(data.token);
         setToken(data.token);
         setUser(resolvedUser);
@@ -1229,7 +1281,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       newUser = await reconcileUserStatsFromFirestore(newUser, initialRole === 'TOP_ADMIN');
       if (!isSessionCurrent(epoch, data.uid)) return;
       await saveUserToFirestore(newUser).catch(() => {});
+      setIsOptimisticSession(false);
       persistVerifiedOnboardingSnapshot(newUser);
+      persistActiveDisplayProfileHint(newUser);
       setStoredToken(data.token);
       setToken(data.token);
       setUser(newUser);
@@ -1345,6 +1399,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           latestUserRef.current,
           bypassCache
         );
+        setIsOptimisticSession(false);
+        persistActiveDisplayProfileHint(session.user);
         setUser(session.user);
         setServiceError(session.serviceError);
         setProfileReadDegraded(session.profileReadFailed);
@@ -1360,6 +1416,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!getStoredToken()) return;
     try {
       const res = await api.getMe();
+      setIsOptimisticSession(false);
+      persistActiveDisplayProfileHint(res.user);
       setUser(res.user);
     } catch {
       // ignore
@@ -1460,6 +1518,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         ...(payload.termsAcceptedAt !== undefined ? { termsAcceptedAt: payload.termsAcceptedAt } : {}),
       };
       persistVerifiedOnboardingSnapshot(mergedLocal);
+      persistActiveDisplayProfileHint(mergedLocal);
       setUser(mergedLocal);
       if (isOnboardingUpdate && mergedLocal.termsAccepted === true && mergedLocal.termsVersion === CURRENT_TERMS_VERSION) {
         clearAgreementSkippedInSession(targetId);
@@ -1475,13 +1534,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const isTopAdmin =
-    user?.role === 'TOP_ADMIN' ||
-    isDesignatedTopAdmin(user?.email, user?.id || (user as any)?.firebaseUid);
+    !isOptimisticSession &&
+    (user?.role === 'TOP_ADMIN' ||
+      isDesignatedTopAdmin(user?.email, user?.id || (user as any)?.firebaseUid));
   const isAdmin =
-    isTopAdmin ||
-    (user?.role === 'ADMIN' &&
-      (user as any)?.adminStatus !== 'INACTIVE' &&
-      user?.accountStatus !== 'INACTIVE');
+    !isOptimisticSession &&
+    (isTopAdmin ||
+      (user?.role === 'ADMIN' &&
+        (user as any)?.adminStatus !== 'INACTIVE' &&
+        user?.accountStatus !== 'INACTIVE'));
   const isAuthenticated = !!user;
 
   return (
@@ -1497,6 +1558,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         profileReadDegraded,
         agreementSkipped,
         isReturningMember,
+        isOptimisticSession,
         login,
         signup,
         loginWithGoogle,

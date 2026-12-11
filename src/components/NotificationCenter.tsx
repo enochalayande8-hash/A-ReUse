@@ -10,6 +10,12 @@ import {
 import { mergeAndSortNotifications } from '../utils/notificationUtils';
 import { useAuth } from '../services/auth/AuthContext';
 import {
+  getCachedCategory,
+  isDeviceOnline,
+  setCachedCategory,
+  shouldFetchCategory,
+} from '../services/localFirst';
+import {
   requestAndRegisterPushNotifications,
   subscribeForegroundPushMessages,
   getPushPermissionStatus,
@@ -137,6 +143,11 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
         onUnreadCountChange(unreadCount);
       }
 
+      const persistUid = activeUidRef.current;
+      if (persistUid && combined.length > 0) {
+        void setCachedCategory('notifications', combined, { uid: persistUid }).catch(() => {});
+      }
+
       if (!initialSyncDoneRef.current) {
         // Seed existing IDs so opening the app doesn't spam historical alerts
         combined.forEach((n) => {
@@ -254,18 +265,43 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
     apiListRef.current = [];
     lastBackgroundSyncAtRef.current = 0;
     setPhoneTestMessage(null);
-    setNotifications([]);
-    onUnreadCountChange?.(0);
 
     const requestUid = isAuthenticated ? user?.id || user?.firebaseUid || '' : '';
     if (!requestUid) {
+      setNotifications([]);
+      onUnreadCountChange?.(0);
       return;
     }
 
-    lastBackgroundSyncAtRef.current = Date.now();
-    loadNotifications();
+    let cancelled = false;
+    void (async () => {
+      const cachedNotifs = await getCachedCategory<AppNotification[]>('notifications', {
+        uid: requestUid,
+        allowExpired: true,
+      }).catch(() => null);
 
-    if (user?.id) {
+      if (cancelled || activeUidRef.current !== requestUid) return;
+
+      if (cachedNotifs?.data && cachedNotifs.data.length > 0) {
+        fsListRef.current = cachedNotifs.data;
+        setNotifications(cachedNotifs.data);
+        onUnreadCountChange?.(cachedNotifs.data.filter((n) => !n.read).length);
+        cachedNotifs.data.forEach((n) => {
+          if (n.id) markOsNotifShown(n.id);
+        });
+        initialSyncDoneRef.current = true;
+      } else {
+        setNotifications([]);
+        onUnreadCountChange?.(0);
+      }
+
+      if (await shouldFetchCategory('notifications', { uid: requestUid })) {
+        lastBackgroundSyncAtRef.current = Date.now();
+        void loadNotifications();
+      }
+    })();
+
+    if (user?.id && isDeviceOnline()) {
       syncExistingPushRegistration(user.id)
         .then(async (token) => {
           if (token) {
@@ -300,7 +336,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
 
     const handleForegroundFocus = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      if (isOpenRef.current) return;
+      if (isOpenRef.current || !isDeviceOnline()) return;
       const now = Date.now();
       if (now - lastBackgroundSyncAtRef.current >= 180_000) {
         lastBackgroundSyncAtRef.current = now;
@@ -315,6 +351,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
     }
 
     return () => {
+      cancelled = true;
       unsubscribePush();
       if (typeof window !== 'undefined') {
         window.removeEventListener('areuse:notifications-changed', handleLocalNotificationMutation);
@@ -409,6 +446,9 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
     const targetNotif = notifications.find((n) => n.id === id);
     const updatedList = notifications.map((n) => (n.id === id ? { ...n, read: true } : n));
     setNotifications(updatedList);
+    if (activeUidRef.current) {
+      void setCachedCategory('notifications', updatedList, { uid: activeUidRef.current }).catch(() => {});
+    }
 
     try {
       const readerId = user?.id || user?.firebaseUid;
@@ -429,8 +469,12 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
 
   // Mark all as read
   const handleMarkAllAsRead = async () => {
-    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+    const updatedList = notifications.map((n) => ({ ...n, read: true }));
+    setNotifications(updatedList);
     if (onUnreadCountChange) onUnreadCountChange(0);
+    if (activeUidRef.current) {
+      void setCachedCategory('notifications', updatedList, { uid: activeUidRef.current }).catch(() => {});
+    }
 
     try {
       if (user?.id) {

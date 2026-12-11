@@ -22,12 +22,48 @@ import {
   isChallengeActive,
   isMasterChallenge,
 } from '../../utils/challengeUtils';
+import { useAuth } from '../auth/AuthContext';
+import {
+  attachTransientVideoFile,
+  clearConnectDraft,
+  clearProofDraft,
+  createOperationId,
+  enqueueOfflineAction,
+  getTransientVideoFile,
+  isDeviceOnline,
+  registerQueueProcessor,
+  StoredQueueItem,
+} from '../localFirst';
 import {
   compressImageFile,
   compressVideoIfNeeded,
   dataUrlToBlob,
 } from '../../utils/mediaCompression';
 import { CheckCircle2, AlertCircle, Loader2, X, ArrowUpRight } from 'lucide-react';
+
+export function isOfflineOrNetworkFailure(err: any): boolean {
+  if (!isDeviceOnline()) return true;
+  const code = String(err?.code || '').toLowerCase();
+  const message = String(err?.message || '');
+  if (
+    /eligible|expired|secret group id|please upload|provide a valid https|not currently active|cloudinary did not return|forbidden|unauthorized/i.test(
+      message
+    )
+  ) {
+    return false;
+  }
+  if (
+    code === 'network_error' ||
+    code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
+    code === 'aborted'
+  ) {
+    return true;
+  }
+  return /failed to fetch|networkerror|network request failed|network error|load failed|offline|unavailable|timed out|timeout|err_internet_disconnected|connection/i.test(
+    message
+  );
+}
 
 export type BackgroundTaskStage =
   | 'compressing'
@@ -49,6 +85,7 @@ export interface BackgroundTask {
 }
 
 export interface ConnectPostTaskInput {
+  operationId?: string;
   title: string;
   content: string;
   category: 'CAMPAIGN' | 'DISCUSSION' | 'ACHIEVEMENT' | 'INITIATIVE';
@@ -56,11 +93,13 @@ export interface ConnectPostTaskInput {
   imageDataUrl?: string | null;
   videoFile?: File | null;
   user: User;
+  skipQueueOnError?: boolean;
   onPostCreatedOptimistic?: (post: CommunityPost) => void;
   onCompletedRefresh?: () => void;
 }
 
 export interface ProofSubmissionTaskInput {
+  operationId?: string;
   actionType: string;
   description: string;
   submissionCategory: SubmissionCategory;
@@ -71,6 +110,7 @@ export interface ProofSubmissionTaskInput {
   imageDataUrl?: string | null;
   videoFile?: File | null;
   user: User;
+  skipQueueOnError?: boolean;
   onCompletedRefresh?: () => void;
 }
 
@@ -105,6 +145,11 @@ const isSafeRemoteMediaUrl = (url?: string | null): boolean => {
 };
 
 export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { user: activeAuthUser, refreshUser } = useAuth();
+  const activeAuthUserRef = useRef<User | null>(activeAuthUser);
+  activeAuthUserRef.current = activeAuthUser;
+  const refreshUserRef = useRef(refreshUser);
+  refreshUserRef.current = refreshUser;
   const [tasks, setTasks] = useState<BackgroundTask[]>([]);
   const timersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
 
@@ -189,9 +234,155 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
     [updateTask]
   );
 
+  const executeConnectPostPublish = useCallback(
+    async (
+      taskId: string,
+      input: ConnectPostTaskInput
+    ): Promise<{ ok: boolean; needsAttention?: boolean; error?: string }> => {
+      const { title, content, category, imageBlob, imageDataUrl, videoFile, user } = input;
+      const operationId = input.operationId || createOperationId('post');
+      const activeUserId = auth?.currentUser?.uid || user.id;
+      const userAvatar = user.profileImageUrl || user.avatarUrl;
+
+      let attachedVideoUrl: string | undefined;
+      let attachedImageUrl: string | undefined = isSafeRemoteMediaUrl(imageDataUrl)
+        ? imageDataUrl!.trim()
+        : undefined;
+      let uploadedCloudinaryPublicId: string | undefined;
+
+      if (videoFile) {
+        const vidRes = await uploadVideoWithCompression(taskId, videoFile, 'community');
+        if (!isSafeRemoteMediaUrl(vidRes.url)) {
+          throw new Error('Cloudinary did not return a valid video URL.');
+        }
+        attachedVideoUrl = vidRes.url;
+        uploadedCloudinaryPublicId = vidRes.cloudinaryPublicId;
+      } else if (imageBlob || (imageDataUrl && imageDataUrl.startsWith('data:image/'))) {
+        updateTask(taskId, {
+          stage: 'uploading',
+          progress: 10,
+          detail: 'Uploading photo...',
+        });
+        const blobToUpload = imageBlob || dataUrlToBlob(imageDataUrl!);
+        const imgRes = await api.uploadMediaFast(blobToUpload, {
+          resourceType: 'image',
+          folderType: 'community',
+          onProgress: (pct) => {
+            updateTask(taskId, {
+              stage: 'uploading',
+              progress: pct,
+              detail: `Uploading photo to Cloudinary (${pct}%)...`,
+            });
+          },
+        });
+        if (!isSafeRemoteMediaUrl(imgRes.url)) {
+          throw new Error('Cloudinary did not return a valid image URL.');
+        }
+        attachedImageUrl = imgRes.url;
+        uploadedCloudinaryPublicId = imgRes.cloudinaryPublicId;
+      }
+
+      updateTask(taskId, {
+        stage: 'publishing',
+        progress: 96,
+        detail: 'Publishing to Connect...',
+      });
+
+      const mediaType: 'image' | 'video' | undefined = attachedVideoUrl
+        ? 'video'
+        : attachedImageUrl
+        ? 'image'
+        : undefined;
+
+      let createdPost: CommunityPost | null = null;
+      try {
+        const res = await api.createCommunityPost({
+          title: title.trim(),
+          content: content.trim(),
+          category,
+          imageUrl: attachedImageUrl,
+          videoUrl: attachedVideoUrl,
+          mediaType,
+          ...(userAvatar ? { userProfileImageUrl: userAvatar } : {}),
+          userMembershipCategory: user.membershipCategory,
+        });
+        if (res && res.post) {
+          const resolvedPostAvatar =
+            res.post.userProfileImageUrl || res.post.userAvatarUrl || userAvatar;
+          createdPost = {
+            ...res.post,
+            userId: activeUserId,
+            ...(resolvedPostAvatar
+              ? { userProfileImageUrl: resolvedPostAvatar, userAvatarUrl: resolvedPostAvatar }
+              : {}),
+            ...(uploadedCloudinaryPublicId ? { cloudinaryPublicId: uploadedCloudinaryPublicId } : {}),
+          } as CommunityPost;
+          await addCommunityPostToFirestore(createdPost, true).catch(() => {});
+        }
+      } catch (apiErr) {
+        console.warn('[Background] API post publish fallback to Firestore:', apiErr);
+      }
+
+      if (!createdPost) {
+        const newPostId = operationId.startsWith('post_') ? operationId : `post_${operationId}`;
+        const newPost: CommunityPost = {
+          id: newPostId,
+          userId: activeUserId,
+          userName: user.fullName || user.email?.split('@')[0] || 'Member',
+          userRole: user.role,
+          userMembershipCategory: user.membershipCategory,
+          userProfileImageUrl: userAvatar,
+          title: title.trim(),
+          content: content.trim(),
+          category,
+          createdAt: new Date().toISOString(),
+          likesCount: 0,
+          isPinned: false,
+          reactions: {},
+          ...(attachedImageUrl ? { imageUrl: attachedImageUrl } : {}),
+          ...(attachedVideoUrl ? { videoUrl: attachedVideoUrl } : {}),
+          ...(mediaType ? { mediaType } : {}),
+          ...(uploadedCloudinaryPublicId ? { cloudinaryPublicId: uploadedCloudinaryPublicId } : {}),
+        };
+        await addCommunityPostToFirestore(newPost, true);
+        createdPost = newPost;
+      }
+
+      if (createdPost) {
+        api
+          .emitNotification({
+            event: 'COMMUNITY_POST',
+            postId: createdPost.id,
+          })
+          .catch(async () => {
+            await createNotificationInFirestore({
+              id: `notif_ALL_post_${createdPost!.id}`,
+              userId: 'ALL',
+              actorUid: activeUserId,
+              title: `${createdPost!.userName} shared a community update 💬`,
+              message: `"${createdPost!.title}"`,
+              type: 'COMMUNITY_POST',
+              read: false,
+              readBy: [activeUserId],
+              createdAt: new Date().toISOString(),
+              linkTab: 'connect',
+              actionLabel: 'View Discussion',
+              eventKey: `post_${createdPost!.id}`,
+              metadata: { postId: createdPost!.id },
+            });
+          });
+        input.onPostCreatedOptimistic?.(createdPost);
+      }
+      input.onCompletedRefresh?.();
+      return { ok: true };
+    },
+    [updateTask, uploadVideoWithCompression]
+  );
+
   const startConnectPostPublish = useCallback(
     (input: ConnectPostTaskInput): string => {
-      const taskId = `bg_post_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const operationId = input.operationId || createOperationId('post');
+      const taskId = `bg_${operationId}`;
       const initialTask: BackgroundTask = {
         id: taskId,
         kind: 'connect_post',
@@ -199,7 +390,9 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
         title: input.title.trim() || 'Community Post',
         stage: input.videoFile ? 'compressing' : input.imageBlob || input.imageDataUrl ? 'uploading' : 'publishing',
         progress: 5,
-        detail: input.videoFile
+        detail: !isDeviceOnline()
+          ? 'Saving offline...'
+          : input.videoFile
           ? 'Compressing video...'
           : input.imageBlob || input.imageDataUrl
           ? 'Uploading photo...'
@@ -208,144 +401,48 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
       };
 
       setTasks((prev) => [initialTask, ...prev.slice(0, 4)]);
+      clearConnectDraft(input.user.id);
+
+      const enqueuePostLocally = async () => {
+        await enqueueOfflineAction({
+          operationId,
+          uid: input.user.id,
+          kind: 'connect_post',
+          title: input.title.trim() || 'Community Post',
+          status: isDeviceOnline() ? 'SAVED_LOCALLY' : 'WAITING_FOR_CONNECTION',
+          videoFile: input.videoFile,
+          payload: {
+            title: input.title.trim(),
+            content: input.content.trim(),
+            category: input.category,
+            imageDataUrl: input.imageDataUrl || undefined,
+            userSnapshot: {
+              id: input.user.id,
+              email: input.user.email,
+              fullName: input.user.fullName,
+              role: input.user.role,
+              membershipCategory: input.user.membershipCategory,
+              profileImageUrl: input.user.profileImageUrl,
+              avatarUrl: input.user.avatarUrl,
+            },
+          },
+        });
+        updateTask(taskId, {
+          stage: 'completed',
+          progress: 100,
+          detail: 'Saved offline — will publish when connected',
+        });
+        scheduleAutoDismiss(taskId, 6000);
+      };
 
       void (async () => {
         try {
-          const { title, content, category, imageBlob, imageDataUrl, videoFile, user } = input;
-          const activeUserId = auth?.currentUser?.uid || user.id;
-          const userAvatar = user.profileImageUrl || user.avatarUrl;
-
-          let attachedVideoUrl: string | undefined;
-          let attachedImageUrl: string | undefined = isSafeRemoteMediaUrl(imageDataUrl)
-            ? imageDataUrl!.trim()
-            : undefined;
-          let uploadedCloudinaryPublicId: string | undefined;
-
-          if (videoFile) {
-            const vidRes = await uploadVideoWithCompression(taskId, videoFile, 'community');
-            if (!isSafeRemoteMediaUrl(vidRes.url)) {
-              throw new Error('Cloudinary did not return a valid video URL.');
-            }
-            attachedVideoUrl = vidRes.url;
-            uploadedCloudinaryPublicId = vidRes.cloudinaryPublicId;
-          } else if (imageBlob || (imageDataUrl && imageDataUrl.startsWith('data:image/'))) {
-            updateTask(taskId, {
-              stage: 'uploading',
-              progress: 10,
-              detail: 'Uploading photo...',
-            });
-            const blobToUpload = imageBlob || dataUrlToBlob(imageDataUrl!);
-            const imgRes = await api.uploadMediaFast(blobToUpload, {
-              resourceType: 'image',
-              folderType: 'community',
-              onProgress: (pct) => {
-                updateTask(taskId, {
-                  stage: 'uploading',
-                  progress: pct,
-                  detail: `Uploading photo to Cloudinary (${pct}%)...`,
-                });
-              },
-            });
-            if (!isSafeRemoteMediaUrl(imgRes.url)) {
-              throw new Error('Cloudinary did not return a valid image URL.');
-            }
-            attachedImageUrl = imgRes.url;
-            uploadedCloudinaryPublicId = imgRes.cloudinaryPublicId;
+          if (!isDeviceOnline() && !input.skipQueueOnError) {
+            await enqueuePostLocally();
+            return;
           }
 
-          updateTask(taskId, {
-            stage: 'publishing',
-            progress: 96,
-            detail: 'Publishing to Connect...',
-          });
-
-          const mediaType: 'image' | 'video' | undefined = attachedVideoUrl
-            ? 'video'
-            : attachedImageUrl
-            ? 'image'
-            : undefined;
-
-          let createdPost: CommunityPost | null = null;
-          try {
-            const res = await api.createCommunityPost({
-              title: title.trim(),
-              content: content.trim(),
-              category,
-              imageUrl: attachedImageUrl,
-              videoUrl: attachedVideoUrl,
-              mediaType,
-              ...(userAvatar ? { userProfileImageUrl: userAvatar } : {}),
-              userMembershipCategory: user.membershipCategory,
-            });
-            if (res && res.post) {
-              const resolvedPostAvatar =
-                res.post.userProfileImageUrl || res.post.userAvatarUrl || userAvatar;
-              createdPost = {
-                ...res.post,
-                userId: activeUserId,
-                ...(resolvedPostAvatar
-                  ? { userProfileImageUrl: resolvedPostAvatar, userAvatarUrl: resolvedPostAvatar }
-                  : {}),
-                ...(uploadedCloudinaryPublicId ? { cloudinaryPublicId: uploadedCloudinaryPublicId } : {}),
-              } as CommunityPost;
-              await addCommunityPostToFirestore(createdPost).catch(() => {});
-            }
-          } catch (apiErr) {
-            console.warn('[Background] API post publish fallback to Firestore:', apiErr);
-          }
-
-          if (!createdPost) {
-            const newPostId = 'post_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-            const newPost: CommunityPost = {
-              id: newPostId,
-              userId: activeUserId,
-              userName: user.fullName || user.email.split('@')[0],
-              userRole: user.role,
-              userMembershipCategory: user.membershipCategory,
-              userProfileImageUrl: userAvatar,
-              title: title.trim(),
-              content: content.trim(),
-              category,
-              createdAt: new Date().toISOString(),
-              likesCount: 0,
-              isPinned: false,
-              reactions: {},
-              ...(attachedImageUrl ? { imageUrl: attachedImageUrl } : {}),
-              ...(attachedVideoUrl ? { videoUrl: attachedVideoUrl } : {}),
-              ...(mediaType ? { mediaType } : {}),
-              ...(uploadedCloudinaryPublicId ? { cloudinaryPublicId: uploadedCloudinaryPublicId } : {}),
-            };
-            await addCommunityPostToFirestore(newPost);
-            createdPost = newPost;
-          }
-
-          if (createdPost) {
-            api
-              .emitNotification({
-                event: 'COMMUNITY_POST',
-                postId: createdPost.id,
-              })
-              .catch(async () => {
-                await createNotificationInFirestore({
-                  id: `notif_ALL_post_${createdPost!.id}`,
-                  userId: 'ALL',
-                  actorUid: activeUserId,
-                  title: `${createdPost!.userName} shared a community update 💬`,
-                  message: `"${createdPost!.title}"`,
-                  type: 'COMMUNITY_POST',
-                  read: false,
-                  readBy: [activeUserId],
-                  createdAt: new Date().toISOString(),
-                  linkTab: 'connect',
-                  actionLabel: 'View Discussion',
-                  eventKey: `post_${createdPost!.id}`,
-                  metadata: { postId: createdPost!.id },
-                });
-              });
-            input.onPostCreatedOptimistic?.(createdPost);
-          }
-          input.onCompletedRefresh?.();
-
+          await executeConnectPostPublish(taskId, { ...input, operationId });
           updateTask(taskId, {
             stage: 'completed',
             progress: 100,
@@ -353,6 +450,10 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
           });
           scheduleAutoDismiss(taskId, 6000);
         } catch (err: any) {
+          if (!input.skipQueueOnError && isOfflineOrNetworkFailure(err)) {
+            await enqueuePostLocally();
+            return;
+          }
           updateTask(taskId, {
             stage: 'failed',
             progress: 0,
@@ -364,12 +465,305 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
 
       return taskId;
     },
-    [scheduleAutoDismiss, updateTask, uploadVideoWithCompression]
+    [executeConnectPostPublish, scheduleAutoDismiss, updateTask]
+  );
+
+  const executeProofSubmission = useCallback(
+    async (
+      taskId: string,
+      input: ProofSubmissionTaskInput
+    ): Promise<{ ok: boolean; detail: string; needsAttention?: boolean; error?: string }> => {
+      const {
+        actionType,
+        description,
+        challenge,
+        evidenceType,
+        evidenceUrl,
+        imageBlob,
+        imageDataUrl,
+        videoFile,
+        user,
+      } = input;
+      const operationId = input.operationId || createOperationId('sub');
+      const isChallengeSubmission = input.submissionCategory === 'CHALLENGE' && Boolean(challenge);
+      const activeUserId = auth?.currentUser?.uid || user.id;
+
+      let finalEvidenceUrl = evidenceUrl.trim();
+      let finalVideoUrl: string | undefined;
+      let uploadedProofImageUrl: string | undefined;
+      let uploadedCloudinaryPublicId: string | undefined;
+
+      if (evidenceType === 'video') {
+        if (videoFile) {
+          const vidRes = await uploadVideoWithCompression(taskId, videoFile, 'proof');
+          if (!isSafeRemoteMediaUrl(vidRes.url)) {
+            throw new Error('Cloudinary did not return a valid video URL.');
+          }
+          finalVideoUrl = vidRes.url;
+          finalEvidenceUrl = vidRes.url;
+          uploadedCloudinaryPublicId = vidRes.cloudinaryPublicId;
+        } else {
+          if (!isSafeRemoteMediaUrl(finalEvidenceUrl)) {
+            throw new Error('Please upload a video clip or provide a valid HTTPS video URL.');
+          }
+          finalVideoUrl = finalEvidenceUrl;
+        }
+      } else if (imageBlob || (imageDataUrl && imageDataUrl.startsWith('data:image/'))) {
+        updateTask(taskId, {
+          stage: 'uploading',
+          progress: 10,
+          detail: 'Uploading proof photo...',
+        });
+        const blobToUpload = imageBlob || dataUrlToBlob(imageDataUrl!);
+        const imgRes = await api.uploadMediaFast(blobToUpload, {
+          resourceType: 'image',
+          folderType: 'proof',
+          onProgress: (pct) => {
+            updateTask(taskId, {
+              stage: 'uploading',
+              progress: pct,
+              detail: `Uploading proof photo to Cloudinary (${pct}%)...`,
+            });
+          },
+        });
+        if (!isSafeRemoteMediaUrl(imgRes.url)) {
+          throw new Error('Cloudinary did not return a valid image URL.');
+        }
+        finalEvidenceUrl = imgRes.url;
+        uploadedProofImageUrl = imgRes.url;
+        uploadedCloudinaryPublicId = imgRes.cloudinaryPublicId;
+      } else if (!isSafeRemoteMediaUrl(finalEvidenceUrl)) {
+        throw new Error('Please upload a photo or provide a valid HTTPS image URL.');
+      }
+
+      if (!isSafeRemoteMediaUrl(finalEvidenceUrl)) {
+        throw new Error('Media must be uploaded to Cloudinary before saving.');
+      }
+
+      let masterReg: MasterChallengeRegistration | null = null;
+      if (isChallengeSubmission && challenge) {
+        if (!isChallengeActive(challenge)) {
+          throw new Error(
+            isMasterChallenge(challenge)
+              ? 'This Master Challenge has expired or is not currently active.'
+              : 'This challenge is not currently active.'
+          );
+        }
+        if (isMasterChallenge(challenge)) {
+          try {
+            const regRes = await api.getMyMasterChallengeRegistrations(challenge.id);
+            masterReg =
+              regRes.registration ||
+              regRes.registrations?.find((r) => r.challengeId === challenge.id) ||
+              null;
+          } catch {
+            const regs = await fetchMyMasterChallengeRegistrationsFromFirestore(activeUserId);
+            masterReg = regs.find((r) => r.challengeId === challenge.id) || null;
+          }
+          if (!masterReg) {
+            throw new Error(
+              'You must register for this Master Challenge with a valid Secret Group ID before submitting.'
+            );
+          }
+        }
+      }
+
+      updateTask(taskId, {
+        stage: 'publishing',
+        progress: 96,
+        detail: 'Submitting for verification...',
+      });
+
+      let submissionRecord: ProofSubmission | null = null;
+      let successDetail =
+        isChallengeSubmission && challenge?.peerReviewEnabled === true
+          ? 'Submitted! Entered Peer Review.'
+          : 'Proof submitted for review!';
+
+      try {
+        const res = await api.submitProof({
+          actionType,
+          description: description.trim(),
+          evidenceUrl: finalEvidenceUrl,
+          proofImageUrl: uploadedProofImageUrl,
+          videoUrl: finalVideoUrl,
+          mediaType: evidenceType,
+          cloudinaryPublicId: uploadedCloudinaryPublicId,
+          submissionCategory: isChallengeSubmission ? 'CHALLENGE' : 'PERSONAL',
+          ...(isChallengeSubmission && challenge
+            ? { challengeId: challenge.id, challengeTitle: challenge.title }
+            : {}),
+        });
+        if (res && res.submission) {
+          submissionRecord = {
+            ...res.submission,
+            userId: activeUserId,
+            ...(masterReg
+              ? {
+                  isMasterChallenge: true,
+                  masterGroupId: masterReg.groupRecordId,
+                  masterGroupName: masterReg.groupName,
+                }
+              : {}),
+          };
+          if (res.message) successDetail = res.message;
+          await createSubmissionInFirestore(submissionRecord).catch(() => {});
+        }
+      } catch (apiErr: any) {
+        const msg = String(apiErr?.message || '');
+        if (
+          msg === INELIGIBLE_CHALLENGE_MESSAGE ||
+          msg.includes('eligible') ||
+          msg.includes('expired') ||
+          msg.includes('Secret Group ID')
+        ) {
+          throw apiErr;
+        }
+        console.warn('[Background] Proof API fallback to Firestore:', apiErr);
+      }
+
+      if (!submissionRecord) {
+        const newSubId = operationId.startsWith('sub_') ? operationId : `sub_${operationId}`;
+        const newSubmission: ProofSubmission = {
+          id: newSubId,
+          userId: activeUserId,
+          userName: user.fullName || user.email?.split('@')[0] || 'Member',
+          userEmail: user.email,
+          ...(user.profileImageUrl || user.avatarUrl
+            ? { userProfileImageUrl: user.profileImageUrl || user.avatarUrl }
+            : {}),
+          actionType: actionType as any,
+          submissionCategory: isChallengeSubmission ? 'CHALLENGE' : 'PERSONAL',
+          ...(isChallengeSubmission && challenge
+            ? {
+                challengeId: challenge.id,
+                challengeTitle: challenge.title,
+                originalChallengePoints: challenge.pointsReward,
+                ...(masterReg
+                  ? {
+                      isMasterChallenge: true,
+                      masterGroupId: masterReg.groupRecordId,
+                      masterGroupName: masterReg.groupName,
+                    }
+                  : {}),
+                peerReviewEnabled: challenge.peerReviewEnabled === true,
+                peerReviewStatus: challenge.peerReviewEnabled === true
+                  ? 'PENDING_REVIEWS'
+                  : 'NOT_APPLICABLE',
+                peerReviewVotes: [],
+                peerReviewCompletedCount: 0,
+                peerReviewApprovalCount: 0,
+                peerReviewRejectionCount: 0,
+              }
+            : {
+                peerReviewEnabled: true,
+                peerReviewStatus: 'PENDING_REVIEWS',
+                peerReviewVotes: [],
+                peerReviewCompletedCount: 0,
+                peerReviewApprovalCount: 0,
+                peerReviewRejectionCount: 0,
+              }),
+          description: description.trim(),
+          evidenceUrl: finalEvidenceUrl,
+          proofImageUrl: uploadedProofImageUrl,
+          videoUrl: finalVideoUrl,
+          mediaType: evidenceType,
+          cloudinaryPublicId: uploadedCloudinaryPublicId,
+          submittedAt: new Date().toISOString(),
+          status: 'PENDING',
+          pointsAwarded: 0,
+          bagsAvoided: 0,
+          co2eGramsMin: 0,
+          co2eGramsMax: 0,
+          pointsEntitlementStatus: 'NONE',
+          creditedPoints: 0,
+          deductedPoints: 0,
+          currentPointsEntitlement: 0,
+        };
+
+        const isPeerReviewChallenge =
+          isChallengeSubmission && newSubmission.peerReviewEnabled === true;
+
+        await createSubmissionInFirestore(newSubmission, true);
+        await createNotificationInFirestore({
+          id: `notif_${newSubmission.userId}_sub_${newSubmission.id}`,
+          userId: newSubmission.userId,
+          title: isPeerReviewChallenge
+            ? 'Challenge Proof Entered Peer Review ⚖️'
+            : 'Proof Submitted for Review 📸',
+          message: isPeerReviewChallenge
+            ? `Your submission for "${newSubmission.challengeTitle || 'challenge'}" is live! Remember to review at least 5 peers' submissions to unlock your points.`
+            : newSubmission.submissionCategory === 'PERSONAL'
+            ? `Your ${newSubmission.actionType.replace(/_/g, ' ').toLowerCase()} evidence is queued for peer or administrator review.`
+            : `Your ${newSubmission.actionType.replace(/_/g, ' ').toLowerCase()} evidence is queued for administrator review.`,
+          type: isPeerReviewChallenge ? 'PEER_REVIEW_OBLIGATION' : 'ACTION_SUBMITTED',
+          read: false,
+          createdAt: new Date().toISOString(),
+          linkTab: isPeerReviewChallenge ? 'challenges' : 'proof',
+          actionLabel: isPeerReviewChallenge ? 'Review Peers' : 'View Submissions',
+          eventKey: `sub_self_${newSubmission.id}`,
+          metadata: { submissionId: newSubmission.id },
+        });
+
+        if (!isPeerReviewChallenge) {
+          const activeAdmins = await fetchAdminsFromFirestore().catch(() => []);
+          const notifiedIds = new Set<string>();
+          for (const adm of activeAdmins) {
+            if (
+              adm.status === 'ACTIVE' &&
+              adm.userId &&
+              adm.userId !== newSubmission.userId &&
+              !notifiedIds.has(adm.userId)
+            ) {
+              notifiedIds.add(adm.userId);
+              await createNotificationInFirestore({
+                id: `notif_${adm.userId}_sub_${newSubmission.id}`,
+                userId: adm.userId,
+                title: 'New Proof Submission to Review 📋',
+                message: `${newSubmission.userName} submitted ${newSubmission.actionType.replace(/_/g, ' ').toLowerCase()} proof.`,
+                type: 'ACTION_SUBMITTED',
+                read: false,
+                createdAt: new Date().toISOString(),
+                linkTab: 'admin-reviews',
+                actionLabel: 'Review Proof',
+                eventKey: `sub_admin_${adm.userId}_${newSubmission.id}`,
+                metadata: { submissionId: newSubmission.id },
+              });
+            }
+          }
+        }
+        submissionRecord = newSubmission;
+      }
+
+      if (submissionRecord) {
+        void api
+          .recordFingerprint({
+            submissionId: submissionRecord.id,
+            mediaUrl: finalEvidenceUrl,
+            mediaType: evidenceType,
+            submissionCategory: submissionRecord.submissionCategory,
+            challengeId: submissionRecord.challengeId,
+            challengeTitle: submissionRecord.challengeTitle,
+            cloudinaryPublicId: uploadedCloudinaryPublicId,
+          })
+          .then((fpRes) => {
+            if (fpRes?.integrityFlag?.matchFound) {
+              input.onCompletedRefresh?.();
+            }
+          })
+          .catch(() => {});
+      }
+
+      input.onCompletedRefresh?.();
+      return { ok: true, detail: successDetail };
+    },
+    [updateTask, uploadVideoWithCompression]
   );
 
   const startProofSubmission = useCallback(
     (input: ProofSubmissionTaskInput): string => {
-      const taskId = `bg_proof_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const operationId = input.operationId || createOperationId('sub');
+      const taskId = `bg_${operationId}`;
       const isChallengeSubmission = input.submissionCategory === 'CHALLENGE' && Boolean(input.challenge);
       const taskTitle = isChallengeSubmission && input.challenge
         ? input.challenge.title
@@ -382,7 +776,9 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
         title: taskTitle,
         stage: input.videoFile ? 'compressing' : input.imageBlob || input.imageDataUrl ? 'uploading' : 'publishing',
         progress: 5,
-        detail: input.videoFile
+        detail: !isDeviceOnline()
+          ? 'Saving proof offline...'
+          : input.videoFile
           ? 'Compressing video proof...'
           : input.imageBlob || input.imageDataUrl
           ? 'Uploading photo proof...'
@@ -391,296 +787,76 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
       };
 
       setTasks((prev) => [initialTask, ...prev.slice(0, 4)]);
+      clearProofDraft(input.user.id);
+
+      const enqueueProofLocally = async () => {
+        await enqueueOfflineAction({
+          operationId,
+          uid: input.user.id,
+          kind: 'proof_submit',
+          title: taskTitle,
+          status: isDeviceOnline() ? 'SAVED_LOCALLY' : 'WAITING_FOR_CONNECTION',
+          videoFile: input.videoFile,
+          payload: {
+            actionType: input.actionType,
+            description: input.description.trim(),
+            submissionCategory: input.submissionCategory,
+            challenge: input.challenge
+              ? {
+                  id: input.challenge.id,
+                  title: input.challenge.title,
+                  pointsReward: input.challenge.pointsReward,
+                  peerReviewEnabled: input.challenge.peerReviewEnabled,
+                  eligibleCategories: input.challenge.eligibleCategories,
+                  startDate: input.challenge.startDate,
+                  endDate: input.challenge.endDate,
+                  durationDays: input.challenge.durationDays,
+                  status: input.challenge.status,
+                  challengeKind: input.challenge.challengeKind,
+                  masterChallenge: input.challenge.masterChallenge,
+                }
+              : null,
+            evidenceType: input.evidenceType,
+            evidenceUrl: input.evidenceUrl.trim(),
+            imageDataUrl: input.evidenceType === 'image' ? input.imageDataUrl || undefined : undefined,
+            userSnapshot: {
+              id: input.user.id,
+              email: input.user.email,
+              fullName: input.user.fullName,
+              role: input.user.role,
+              membershipCategory: input.user.membershipCategory,
+              profileImageUrl: input.user.profileImageUrl,
+              avatarUrl: input.user.avatarUrl,
+            },
+          },
+        });
+        updateTask(taskId, {
+          stage: 'completed',
+          progress: 100,
+          detail: 'Saved offline — will upload & submit when connected',
+        });
+        scheduleAutoDismiss(taskId, 6000);
+      };
 
       void (async () => {
         try {
-          const {
-            actionType,
-            description,
-            challenge,
-            evidenceType,
-            evidenceUrl,
-            imageBlob,
-            imageDataUrl,
-            videoFile,
-            user,
-          } = input;
-          const activeUserId = auth?.currentUser?.uid || user.id;
-
-          let finalEvidenceUrl = evidenceUrl.trim();
-          let finalVideoUrl: string | undefined;
-          let uploadedProofImageUrl: string | undefined;
-          let uploadedCloudinaryPublicId: string | undefined;
-
-          if (evidenceType === 'video') {
-            if (videoFile) {
-              const vidRes = await uploadVideoWithCompression(taskId, videoFile, 'proof');
-              if (!isSafeRemoteMediaUrl(vidRes.url)) {
-                throw new Error('Cloudinary did not return a valid video URL.');
-              }
-              finalVideoUrl = vidRes.url;
-              finalEvidenceUrl = vidRes.url;
-              uploadedCloudinaryPublicId = vidRes.cloudinaryPublicId;
-            } else {
-              if (!isSafeRemoteMediaUrl(finalEvidenceUrl)) {
-                throw new Error('Please upload a video clip or provide a valid HTTPS video URL.');
-              }
-              finalVideoUrl = finalEvidenceUrl;
-            }
-          } else if (imageBlob || (imageDataUrl && imageDataUrl.startsWith('data:image/'))) {
-            updateTask(taskId, {
-              stage: 'uploading',
-              progress: 10,
-              detail: 'Uploading proof photo...',
-            });
-            const blobToUpload = imageBlob || dataUrlToBlob(imageDataUrl!);
-            const imgRes = await api.uploadMediaFast(blobToUpload, {
-              resourceType: 'image',
-              folderType: 'proof',
-              onProgress: (pct) => {
-                updateTask(taskId, {
-                  stage: 'uploading',
-                  progress: pct,
-                  detail: `Uploading proof photo to Cloudinary (${pct}%)...`,
-                });
-              },
-            });
-            if (!isSafeRemoteMediaUrl(imgRes.url)) {
-              throw new Error('Cloudinary did not return a valid image URL.');
-            }
-            finalEvidenceUrl = imgRes.url;
-            uploadedProofImageUrl = imgRes.url;
-            uploadedCloudinaryPublicId = imgRes.cloudinaryPublicId;
-          } else if (!isSafeRemoteMediaUrl(finalEvidenceUrl)) {
-            throw new Error('Please upload a photo or provide a valid HTTPS image URL.');
+          if (!isDeviceOnline() && !input.skipQueueOnError) {
+            await enqueueProofLocally();
+            return;
           }
 
-          if (!isSafeRemoteMediaUrl(finalEvidenceUrl)) {
-            throw new Error('Media must be uploaded to Cloudinary before saving.');
-          }
-
-          let masterReg: MasterChallengeRegistration | null = null;
-          if (isChallengeSubmission && challenge) {
-            if (!isChallengeActive(challenge)) {
-              throw new Error(
-                isMasterChallenge(challenge)
-                  ? 'This Master Challenge has expired or is not currently active.'
-                  : 'This challenge is not currently active.'
-              );
-            }
-            if (isMasterChallenge(challenge)) {
-              try {
-                const regRes = await api.getMyMasterChallengeRegistrations(challenge.id);
-                masterReg =
-                  regRes.registration ||
-                  regRes.registrations?.find((r) => r.challengeId === challenge.id) ||
-                  null;
-              } catch {
-                const regs = await fetchMyMasterChallengeRegistrationsFromFirestore(activeUserId);
-                masterReg = regs.find((r) => r.challengeId === challenge.id) || null;
-              }
-              if (!masterReg) {
-                throw new Error(
-                  'You must register for this Master Challenge with a valid Secret Group ID before submitting.'
-                );
-              }
-            }
-          }
-
-          updateTask(taskId, {
-            stage: 'publishing',
-            progress: 96,
-            detail: 'Submitting for verification...',
-          });
-
-          let submissionRecord: ProofSubmission | null = null;
-          let successDetail =
-            isChallengeSubmission && challenge?.peerReviewEnabled === true
-              ? 'Submitted! Entered Peer Review.'
-              : 'Proof submitted for review!';
-
-          try {
-            const res = await api.submitProof({
-              actionType,
-              description: description.trim(),
-              evidenceUrl: finalEvidenceUrl,
-              proofImageUrl: uploadedProofImageUrl,
-              videoUrl: finalVideoUrl,
-              mediaType: evidenceType,
-              cloudinaryPublicId: uploadedCloudinaryPublicId,
-              submissionCategory: isChallengeSubmission ? 'CHALLENGE' : 'PERSONAL',
-              ...(isChallengeSubmission && challenge
-                ? { challengeId: challenge.id, challengeTitle: challenge.title }
-                : {}),
-            });
-            if (res && res.submission) {
-              submissionRecord = {
-                ...res.submission,
-                userId: activeUserId,
-                ...(masterReg
-                  ? {
-                      isMasterChallenge: true,
-                      masterGroupId: masterReg.groupRecordId,
-                      masterGroupName: masterReg.groupName,
-                    }
-                  : {}),
-              };
-              if (res.message) successDetail = res.message;
-              await createSubmissionInFirestore(submissionRecord).catch(() => {});
-            }
-          } catch (apiErr: any) {
-            const msg = String(apiErr?.message || '');
-            if (
-              msg === INELIGIBLE_CHALLENGE_MESSAGE ||
-              msg.includes('eligible') ||
-              msg.includes('expired') ||
-              msg.includes('Secret Group ID')
-            ) {
-              throw apiErr;
-            }
-            console.warn('[Background] Proof API fallback to Firestore:', apiErr);
-          }
-
-          if (!submissionRecord) {
-            const newSubId = 'sub_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-            const newSubmission: ProofSubmission = {
-              id: newSubId,
-              userId: activeUserId,
-              userName: user.fullName || user.email.split('@')[0],
-              userEmail: user.email,
-              ...(user.profileImageUrl || user.avatarUrl
-                ? { userProfileImageUrl: user.profileImageUrl || user.avatarUrl }
-                : {}),
-              actionType: actionType as any,
-              submissionCategory: isChallengeSubmission ? 'CHALLENGE' : 'PERSONAL',
-              ...(isChallengeSubmission && challenge
-                ? {
-                    challengeId: challenge.id,
-                    challengeTitle: challenge.title,
-                    originalChallengePoints: challenge.pointsReward,
-                    ...(masterReg
-                      ? {
-                          isMasterChallenge: true,
-                          masterGroupId: masterReg.groupRecordId,
-                          masterGroupName: masterReg.groupName,
-                        }
-                      : {}),
-                    peerReviewEnabled: challenge.peerReviewEnabled === true,
-                    peerReviewStatus: challenge.peerReviewEnabled === true
-                      ? 'PENDING_REVIEWS'
-                      : 'NOT_APPLICABLE',
-                    peerReviewVotes: [],
-                    peerReviewCompletedCount: 0,
-                    peerReviewApprovalCount: 0,
-                    peerReviewRejectionCount: 0,
-                  }
-                : {
-                    peerReviewEnabled: true,
-                    peerReviewStatus: 'PENDING_REVIEWS',
-                    peerReviewVotes: [],
-                    peerReviewCompletedCount: 0,
-                    peerReviewApprovalCount: 0,
-                    peerReviewRejectionCount: 0,
-                  }),
-              description: description.trim(),
-              evidenceUrl: finalEvidenceUrl,
-              proofImageUrl: uploadedProofImageUrl,
-              videoUrl: finalVideoUrl,
-              mediaType: evidenceType,
-              cloudinaryPublicId: uploadedCloudinaryPublicId,
-              submittedAt: new Date().toISOString(),
-              status: 'PENDING',
-              pointsAwarded: 0,
-              bagsAvoided: 0,
-              co2eGramsMin: 0,
-              co2eGramsMax: 0,
-              pointsEntitlementStatus: 'NONE',
-              creditedPoints: 0,
-              deductedPoints: 0,
-              currentPointsEntitlement: 0,
-            };
-
-            const isPeerReviewChallenge =
-              isChallengeSubmission && newSubmission.peerReviewEnabled === true;
-
-            await createSubmissionInFirestore(newSubmission, true);
-            await createNotificationInFirestore({
-              id: `notif_${newSubmission.userId}_sub_${newSubmission.id}`,
-              userId: newSubmission.userId,
-              title: isPeerReviewChallenge
-                ? 'Challenge Proof Entered Peer Review ⚖️'
-                : 'Proof Submitted for Review 📸',
-              message: isPeerReviewChallenge
-                ? `Your submission for "${newSubmission.challengeTitle || 'challenge'}" is live! Remember to review at least 5 peers' submissions to unlock your points.`
-                : newSubmission.submissionCategory === 'PERSONAL'
-                ? `Your ${newSubmission.actionType.replace(/_/g, ' ').toLowerCase()} evidence is queued for peer or administrator review.`
-                : `Your ${newSubmission.actionType.replace(/_/g, ' ').toLowerCase()} evidence is queued for administrator review.`,
-              type: isPeerReviewChallenge ? 'PEER_REVIEW_OBLIGATION' : 'ACTION_SUBMITTED',
-              read: false,
-              createdAt: new Date().toISOString(),
-              linkTab: isPeerReviewChallenge ? 'challenges' : 'proof',
-              actionLabel: isPeerReviewChallenge ? 'Review Peers' : 'View Submissions',
-              eventKey: `sub_self_${newSubmission.id}`,
-              metadata: { submissionId: newSubmission.id },
-            });
-
-            if (!isPeerReviewChallenge) {
-              const activeAdmins = await fetchAdminsFromFirestore().catch(() => []);
-              const notifiedIds = new Set<string>();
-              for (const adm of activeAdmins) {
-                if (
-                  adm.status === 'ACTIVE' &&
-                  adm.userId &&
-                  adm.userId !== newSubmission.userId &&
-                  !notifiedIds.has(adm.userId)
-                ) {
-                  notifiedIds.add(adm.userId);
-                  await createNotificationInFirestore({
-                    id: `notif_${adm.userId}_sub_${newSubmission.id}`,
-                    userId: adm.userId,
-                    title: 'New Proof Submission to Review 📋',
-                    message: `${newSubmission.userName} submitted ${newSubmission.actionType.replace(/_/g, ' ').toLowerCase()} proof.`,
-                    type: 'ACTION_SUBMITTED',
-                    read: false,
-                    createdAt: new Date().toISOString(),
-                    linkTab: 'admin-reviews',
-                    actionLabel: 'Review Proof',
-                    eventKey: `sub_admin_${adm.userId}_${newSubmission.id}`,
-                    metadata: { submissionId: newSubmission.id },
-                  });
-                }
-              }
-            }
-            submissionRecord = newSubmission;
-          }
-
-          if (submissionRecord) {
-            void api
-              .recordFingerprint({
-                submissionId: submissionRecord.id,
-                mediaUrl: finalEvidenceUrl,
-                mediaType: evidenceType,
-                submissionCategory: submissionRecord.submissionCategory,
-                challengeId: submissionRecord.challengeId,
-                challengeTitle: submissionRecord.challengeTitle,
-                cloudinaryPublicId: uploadedCloudinaryPublicId,
-              })
-              .then((fpRes) => {
-                if (fpRes?.integrityFlag?.matchFound) {
-                  input.onCompletedRefresh?.();
-                }
-              })
-              .catch(() => {});
-          }
-
-          input.onCompletedRefresh?.();
+          const res = await executeProofSubmission(taskId, { ...input, operationId });
           updateTask(taskId, {
             stage: 'completed',
             progress: 100,
-            detail: successDetail,
+            detail: res.detail,
           });
           scheduleAutoDismiss(taskId, 6000);
         } catch (err: any) {
+          if (!input.skipQueueOnError && isOfflineOrNetworkFailure(err)) {
+            await enqueueProofLocally();
+            return;
+          }
           updateTask(taskId, {
             stage: 'failed',
             progress: 0,
@@ -692,8 +868,193 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
 
       return taskId;
     },
-    [scheduleAutoDismiss, updateTask, uploadVideoWithCompression]
+    [executeProofSubmission, scheduleAutoDismiss, updateTask]
   );
+
+  // Register background processors so reconnect & manual Retry submit queued offline items idempotently
+  useEffect(() => {
+    registerQueueProcessor('proof_submit', async (item: StoredQueueItem) => {
+      const payload = item.payload || {};
+      const queuedUser: User =
+        activeAuthUserRef.current && activeAuthUserRef.current.id === item.uid
+          ? activeAuthUserRef.current
+          : {
+              id: item.uid,
+              email: payload.userSnapshot?.email || '',
+              fullName: payload.userSnapshot?.fullName || 'Movement Member',
+              role: payload.userSnapshot?.role || 'REGISTERED_USER',
+              membershipCategory: payload.userSnapshot?.membershipCategory,
+              profileImageUrl: payload.userSnapshot?.profileImageUrl,
+              avatarUrl: payload.userSnapshot?.avatarUrl,
+              verifiedActionsCount: 0,
+              verifiedPoints: 0,
+              verifiedReusableBagUses: 0,
+              verifiedBagsAvoided: 0,
+              verifiedCo2eAvoidedGramsMin: 0,
+              verifiedCo2eAvoidedGramsMax: 0,
+              createdAt: new Date(item.createdAt).toISOString(),
+            };
+
+      const attachedVideo = getTransientVideoFile(item.operationId) || null;
+      if (
+        payload.hasDetachedVideo &&
+        !attachedVideo &&
+        !isSafeRemoteMediaUrl(payload.videoUrl || payload.evidenceUrl)
+      ) {
+        return {
+          ok: false,
+          needsAttention: true,
+          error:
+            'Video clip needs to be re-attached before uploading. Your description and details are saved.',
+        };
+      }
+
+      const taskId = `bg_${item.operationId}`;
+      setTasks((prev) => [
+        {
+          id: taskId,
+          kind: 'proof_submit',
+          originTab: 'proof',
+          title: item.title,
+          stage: attachedVideo ? 'compressing' : 'uploading',
+          progress: 10,
+          detail: 'Syncing saved proof...',
+          createdAt: Date.now(),
+        },
+        ...prev.filter((t) => t.id !== taskId).slice(0, 4),
+      ]);
+
+      try {
+        const res = await executeProofSubmission(taskId, {
+          operationId: item.operationId,
+          actionType: payload.actionType || 'USED_REUSABLE_BAG',
+          description: payload.description || '',
+          submissionCategory: payload.submissionCategory || 'PERSONAL',
+          challenge: payload.challenge || null,
+          evidenceType: payload.evidenceType || 'image',
+          evidenceUrl: payload.evidenceUrl || '',
+          imageDataUrl: payload.imageDataUrl || null,
+          videoFile: attachedVideo,
+          user: queuedUser,
+          skipQueueOnError: true,
+          onCompletedRefresh: () => {
+            invalidateFirestoreCache('userSubmissions_');
+            void refreshUserRef.current(true);
+          },
+        });
+        updateTask(taskId, {
+          stage: 'completed',
+          progress: 100,
+          detail: res.detail,
+        });
+        scheduleAutoDismiss(taskId, 6000);
+        return { ok: true };
+      } catch (err: any) {
+        const msg = err?.message || 'Unable to sync proof submission.';
+        const offlineFailure = isOfflineOrNetworkFailure(err);
+        updateTask(taskId, {
+          stage: 'failed',
+          progress: 0,
+          detail: offlineFailure ? 'Waiting for connection' : 'Needs attention',
+          error: msg,
+        });
+        return {
+          ok: false,
+          needsAttention: !offlineFailure,
+          error: msg,
+        };
+      }
+    });
+
+    registerQueueProcessor('connect_post', async (item: StoredQueueItem) => {
+      const payload = item.payload || {};
+      const queuedUser: User =
+        activeAuthUserRef.current && activeAuthUserRef.current.id === item.uid
+          ? activeAuthUserRef.current
+          : {
+              id: item.uid,
+              email: payload.userSnapshot?.email || '',
+              fullName: payload.userSnapshot?.fullName || 'Movement Member',
+              role: payload.userSnapshot?.role || 'REGISTERED_USER',
+              membershipCategory: payload.userSnapshot?.membershipCategory,
+              profileImageUrl: payload.userSnapshot?.profileImageUrl,
+              avatarUrl: payload.userSnapshot?.avatarUrl,
+              verifiedActionsCount: 0,
+              verifiedPoints: 0,
+              verifiedReusableBagUses: 0,
+              verifiedBagsAvoided: 0,
+              verifiedCo2eAvoidedGramsMin: 0,
+              verifiedCo2eAvoidedGramsMax: 0,
+              createdAt: new Date(item.createdAt).toISOString(),
+            };
+
+      const attachedVideo = getTransientVideoFile(item.operationId) || null;
+      if (
+        payload.hasDetachedVideo &&
+        !attachedVideo &&
+        !isSafeRemoteMediaUrl(payload.videoUrl)
+      ) {
+        return {
+          ok: false,
+          needsAttention: true,
+          error:
+            'Video clip needs to be re-attached before publishing. Your title and message are saved.',
+        };
+      }
+
+      const taskId = `bg_${item.operationId}`;
+      setTasks((prev) => [
+        {
+          id: taskId,
+          kind: 'connect_post',
+          originTab: 'connect',
+          title: item.title,
+          stage: 'publishing',
+          progress: 15,
+          detail: 'Publishing saved post...',
+          createdAt: Date.now(),
+        },
+        ...prev.filter((t) => t.id !== taskId).slice(0, 4),
+      ]);
+
+      try {
+        await executeConnectPostPublish(taskId, {
+          operationId: item.operationId,
+          title: payload.title || item.title,
+          content: payload.content || '',
+          category: payload.category || 'DISCUSSION',
+          imageDataUrl: payload.imageDataUrl || null,
+          videoFile: attachedVideo,
+          user: queuedUser,
+          skipQueueOnError: true,
+          onCompletedRefresh: () => {
+            invalidateFirestoreCache('communityPosts');
+          },
+        });
+        updateTask(taskId, {
+          stage: 'completed',
+          progress: 100,
+          detail: 'Published to Connect!',
+        });
+        scheduleAutoDismiss(taskId, 6000);
+        return { ok: true };
+      } catch (err: any) {
+        const msg = err?.message || 'Unable to publish saved post.';
+        const offlineFailure = isOfflineOrNetworkFailure(err);
+        updateTask(taskId, {
+          stage: 'failed',
+          progress: 0,
+          detail: offlineFailure ? 'Waiting for connection' : 'Needs attention',
+          error: msg,
+        });
+        return {
+          ok: false,
+          needsAttention: !offlineFailure,
+          error: msg,
+        };
+      }
+    });
+  }, [executeConnectPostPublish, executeProofSubmission, scheduleAutoDismiss, updateTask]);
 
   const startProfilePhotoUpload = useCallback(
     (input: ProfilePhotoTaskInput): string => {

@@ -32,7 +32,9 @@ import {
   Flame,
   RefreshCw,
   Users,
+  WifiOff,
 } from 'lucide-react';
+import { isDeviceOnline, subscribeSyncStatus } from '../services/localFirst';
 
 interface HomeDashboardProps {
   challenges?: Challenge[];
@@ -65,6 +67,8 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   const [eligibilityErrorByChallenge, setEligibilityErrorByChallenge] = useState<Record<string, string>>({});
   const [pendingNoticeChallenge, setPendingNoticeChallenge] = useState<Challenge | null>(null);
   const [factOffset, setFactOffset] = useState(0);
+  const [isOnline, setIsOnline] = useState<boolean>(() => isDeviceOnline());
+  React.useEffect(() => subscribeSyncStatus((snap) => setIsOnline(snap.isOnline)), []);
   const masterRegs = Array.isArray(masterRegistrations) ? masterRegistrations : [];
   const safeChallenges = Array.isArray(challenges) ? challenges : [];
   const dailyFact = getDailyEnvironmentalFact(factOffset);
@@ -234,6 +238,12 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            {!isOnline && (
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-[#fbf7ed] text-[#8b6508] border border-[#e8ce82]">
+                <WifiOff className="w-3 h-3" />
+                <span>Offline — saved data</span>
+              </span>
+            )}
             {activeChallenges.length > 0 && (
               <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-[#dce8d8] text-[#365646] border border-[#c4d9bf]">
                 <span>

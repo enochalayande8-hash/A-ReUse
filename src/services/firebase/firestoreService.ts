@@ -75,6 +75,23 @@ import {
   CONNECT_FEED_PAGE_SIZE,
   mergeCommunityPostsPage,
 } from '../../utils/connectUtils';
+import {
+  clearUserLocalData,
+  getCachedCategory,
+  invalidateCachedCategory,
+  patchChallengeInLocalCache,
+  patchCommunityPostReactionsInLocalCache,
+  patchNotificationReadInLocalCache,
+  patchUserSubmissionInLocalCache,
+  prependCommunityPostInLocalCache,
+  readOrFetchCategory,
+  recordFirestoreRequest,
+  removeChallengeFromLocalCache,
+  removeCommunityPostFromLocalCache,
+  resetQuotaCircuit,
+  setCachedCategory,
+  tripQuotaCircuit,
+} from '../localFirst';
 
 export { CONNECT_FEED_PAGE_SIZE, mergeCommunityPostsPage };
 
@@ -121,13 +138,18 @@ async function cachedFirestoreRead<T>(
   if (existingFlight) {
     return existingFlight as Promise<T>;
   }
+  recordFirestoreRequest(key);
   const promise = fetcher()
     .then((res) => {
+      resetQuotaCircuit();
       fsValueCache.set(key, { value: res, expiresAt: Date.now() + ttlMs });
       fsInFlightCache.delete(key);
       return res;
     })
     .catch((err) => {
+      if (isTransientOrQuotaFirestoreError(err)) {
+        tripQuotaCircuit();
+      }
       fsInFlightCache.delete(key);
       throw err;
     });
@@ -138,6 +160,18 @@ async function cachedFirestoreRead<T>(
 export function invalidateFirestoreCache(keyPrefix?: string): void {
   if (!keyPrefix) {
     fsValueCache.clear();
+    void Promise.all([
+      invalidateCachedCategory('challenges'),
+      invalidateCachedCategory('prizes'),
+      invalidateCachedCategory('rankings'),
+      invalidateCachedCategory('connectPostsPage1'),
+      invalidateCachedCategory('orgProfile'),
+      invalidateCachedCategory('impactSettings'),
+      invalidateCachedCategory('userSubmissions'),
+      invalidateCachedCategory('masterRegistrations'),
+      invalidateCachedCategory('peerQueueItems'),
+      invalidateCachedCategory('notifications'),
+    ]).catch(() => {});
     return;
   }
   for (const key of Array.from(fsValueCache.keys())) {
@@ -145,11 +179,25 @@ export function invalidateFirestoreCache(keyPrefix?: string): void {
       fsValueCache.delete(key);
     }
   }
+  if (keyPrefix.startsWith('challenges')) void invalidateCachedCategory('challenges');
+  if (keyPrefix.startsWith('prizes')) void invalidateCachedCategory('prizes');
+  if (keyPrefix.startsWith('leaderboard')) void invalidateCachedCategory('rankings');
+  if (keyPrefix.startsWith('communityPosts')) void invalidateCachedCategory('connectPostsPage1');
+  if (keyPrefix.startsWith('orgProfile')) void invalidateCachedCategory('orgProfile');
+  if (keyPrefix.startsWith('impactSettings')) void invalidateCachedCategory('impactSettings');
+  if (keyPrefix.startsWith('userSubmissions_')) void invalidateCachedCategory('userSubmissions');
+  if (keyPrefix.startsWith('myMasterRegs_')) void invalidateCachedCategory('masterRegistrations');
+  if (keyPrefix.startsWith('peerReviewQueue_')) void invalidateCachedCategory('peerQueueItems');
+  if (keyPrefix.startsWith('userDoc_')) {
+    const subKey = keyPrefix.slice('userDoc_'.length);
+    if (subKey) void invalidateCachedCategory('publicUserProfiles', { subKey });
+  }
 }
 
 export async function clearClientFirestoreCacheOnSignOut(): Promise<void> {
   fsValueCache.clear();
   fsInFlightCache.clear();
+  await clearUserLocalData().catch(() => {});
   await clearClientFirestorePersistenceOnSignOut();
 }
 
@@ -242,7 +290,7 @@ export function isGenericDisplayName(name?: string | null, email?: string | null
   return false;
 }
 
-export async function fetchImpactSettingsFromFirestore(): Promise<ImpactSettings> {
+export async function fetchImpactSettingsFromFirestore(bypassCache = false): Promise<ImpactSettings> {
   const defaults: ImpactSettings = {
     bagsInOneReusable: 10,
     co2eMinGramsPerBag: 15,
@@ -253,23 +301,37 @@ export async function fetchImpactSettingsFromFirestore(): Promise<ImpactSettings
   };
   if (!db) return defaults;
   try {
-    return await cachedFirestoreRead('impactSettings', async () => {
-      const [primarySnap, legacySnap] = await Promise.all([
-        getDoc(doc(db!, 'settings', 'impactSettings')),
-        getDoc(doc(db!, 'settings', 'impact')).catch(() => null),
-      ]);
-      const primaryData = primarySnap?.exists() ? (primarySnap.data() as Partial<ImpactSettings>) : {};
-      const legacyData = legacySnap?.exists() ? (legacySnap.data() as Partial<ImpactSettings>) : {};
-      const merged = { ...legacyData, ...primaryData };
-      return {
-        bagsInOneReusable: Number(merged.bagsInOneReusable) || defaults.bagsInOneReusable,
-        co2eMinGramsPerBag: Number(merged.co2eMinGramsPerBag) || defaults.co2eMinGramsPerBag,
-        co2eMaxGramsPerBag: Number(merged.co2eMaxGramsPerBag) || defaults.co2eMaxGramsPerBag,
-        pointsPerApprovedAction: Number(merged.pointsPerApprovedAction) || defaults.pointsPerApprovedAction,
-        updatedAt: merged.updatedAt || defaults.updatedAt,
-        updatedBy: merged.updatedBy || defaults.updatedBy,
-      };
-    }, FS_SETTINGS_TTL_MS);
+    const res = await readOrFetchCategory<ImpactSettings>({
+      category: 'impactSettings',
+      force: bypassCache,
+      fetcher: async () => {
+        recordFirestoreRequest('impactSettings');
+        try {
+          const [primarySnap, legacySnap] = await Promise.all([
+            getDoc(doc(db!, 'settings', 'impactSettings')),
+            getDoc(doc(db!, 'settings', 'impact')).catch(() => null),
+          ]);
+          resetQuotaCircuit();
+          const primaryData = primarySnap?.exists() ? (primarySnap.data() as Partial<ImpactSettings>) : {};
+          const legacyData = legacySnap?.exists() ? (legacySnap.data() as Partial<ImpactSettings>) : {};
+          const merged = { ...legacyData, ...primaryData };
+          return {
+            bagsInOneReusable: Number(merged.bagsInOneReusable) || defaults.bagsInOneReusable,
+            co2eMinGramsPerBag: Number(merged.co2eMinGramsPerBag) || defaults.co2eMinGramsPerBag,
+            co2eMaxGramsPerBag: Number(merged.co2eMaxGramsPerBag) || defaults.co2eMaxGramsPerBag,
+            pointsPerApprovedAction: Number(merged.pointsPerApprovedAction) || defaults.pointsPerApprovedAction,
+            updatedAt: merged.updatedAt || defaults.updatedAt,
+            updatedBy: merged.updatedBy || defaults.updatedBy,
+          };
+        } catch (err) {
+          if (isTransientOrQuotaFirestoreError(err)) {
+            tripQuotaCircuit();
+          }
+          throw err;
+        }
+      },
+    });
+    return res.data;
   } catch (err) {
     warnFirestore('fetchImpactSettings error', err);
     return defaults;
@@ -1294,6 +1356,22 @@ export async function getUserFromFirestore(userId: string, bypassCache = false):
   }
 }
 
+export async function getCachedPublicUserFromFirestore(
+  userId: string,
+  bypassCache = false
+): Promise<User | null> {
+  if (!userId) return null;
+  const res = await readOrFetchCategory<User | null>({
+    category: 'publicUserProfiles',
+    subKey: userId,
+    force: bypassCache,
+    emptyIsValid: true,
+    isValidResult: (u) => u !== null,
+    fetcher: () => getUserFromFirestore(userId, bypassCache),
+  });
+  return res.data;
+}
+
 export function subscribeToUserDoc(userId: string, callback: (user: Partial<User> | null) => void) {
   if (!db || !userId) return () => {};
   let isActive = true;
@@ -1401,6 +1479,7 @@ export async function createSubmissionInFirestore(
     }
 
     await setDoc(subRef, stripOversizedDataUrls(cleanPayload));
+    await patchUserSubmissionInLocalCache(submission.userId, submission).catch(() => {});
     invalidateFirestoreCache('userSubmissions_');
     invalidateFirestoreCache('peerReviewQueue_');
   } catch (err: any) {
@@ -1422,25 +1501,38 @@ export async function createSubmissionInFirestore(
 
 export async function fetchUserSubmissionsFromFirestore(
   userId: string,
-  throwOnError = false
+  throwOnError = false,
+  bypassCache = false
 ): Promise<ProofSubmission[]> {
   if (!db || !userId) return [];
   try {
-    return await cachedFirestoreRead(
-      `userSubmissions_${userId}`,
-      async () => {
-        const snap = await getDocs(
-          query(collection(db!, 'submissions'), where('userId', '==', userId), limit(100))
-        );
-        const results = snap.docs
-          .map((d) => ({ id: d.id, ...d.data() } as ProofSubmission))
-          .filter((s) => s.userId === userId);
-        return results.sort(
-          (a, b) => new Date(b.submittedAt || 0).getTime() - new Date(a.submittedAt || 0).getTime()
-        );
+    const res = await readOrFetchCategory<ProofSubmission[]>({
+      category: 'userSubmissions',
+      uid: userId,
+      force: bypassCache,
+      emptyIsValid: true,
+      fetcher: async () => {
+        recordFirestoreRequest(`userSubmissions_${userId}`);
+        try {
+          const snap = await getDocs(
+            query(collection(db!, 'submissions'), where('userId', '==', userId), limit(100))
+          );
+          resetQuotaCircuit();
+          const results = snap.docs
+            .map((d) => ({ id: d.id, ...d.data() } as ProofSubmission))
+            .filter((s) => s.userId === userId);
+          return results.sort(
+            (a, b) => new Date(b.submittedAt || 0).getTime() - new Date(a.submittedAt || 0).getTime()
+          );
+        } catch (err) {
+          if (isTransientOrQuotaFirestoreError(err)) {
+            tripQuotaCircuit();
+          }
+          throw err;
+        }
       },
-      FS_USER_DATA_TTL_MS
-    );
+    });
+    return res.data;
   } catch (err) {
     if (isTransientOrQuotaFirestoreError(err)) {
       reportFirestoreError(err, 'fetchUserSubmissionsFromFirestore');
@@ -1467,17 +1559,35 @@ function markChallengeCycleSwept(key: string): void {
   writeSafeJson(SWEPT_CHALLENGE_KEYS_STORAGE, recent);
 }
 
-export async function fetchChallengesFromFirestore(throwOnError = false): Promise<Challenge[]> {
+export async function fetchChallengesFromFirestore(
+  throwOnError = false,
+  bypassCache = false
+): Promise<Challenge[]> {
   if (!db) return [];
   try {
-    return await cachedFirestoreRead('challenges', async () => {
-      const snap = await getDocs(query(collection(db!, 'challenges'), limit(200)));
-      const docs = snap.docs.map((d) => ({ id: d.id, ...d.data() } as Challenge));
-      const swept = await sweepChallengeExpirationsInFirestore(docs);
-      return swept.sort(
-        (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-      );
+    const res = await readOrFetchCategory<Challenge[]>({
+      category: 'challenges',
+      force: bypassCache,
+      emptyIsValid: true,
+      fetcher: async () => {
+        recordFirestoreRequest('challenges');
+        try {
+          const snap = await getDocs(query(collection(db!, 'challenges'), limit(200)));
+          resetQuotaCircuit();
+          const docs = snap.docs.map((d) => ({ id: d.id, ...d.data() } as Challenge));
+          const swept = await sweepChallengeExpirationsInFirestore(docs);
+          return swept.sort(
+            (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+          );
+        } catch (err) {
+          if (isTransientOrQuotaFirestoreError(err)) {
+            tripQuotaCircuit();
+          }
+          throw err;
+        }
+      },
     });
+    return res.data;
   } catch (err) {
     if (isTransientOrQuotaFirestoreError(err)) {
       reportFirestoreError(err, 'fetchChallengesFromFirestore');
@@ -1610,7 +1720,7 @@ export async function saveChallengeToFirestore(challenge: Challenge): Promise<vo
       peerReviewEnabled: challenge.peerReviewEnabled === true,
     });
     await setDoc(cRef, sanitized, { merge: true });
-    invalidateFirestoreCache('challenges');
+    await patchChallengeInLocalCache({ ...challenge, ...sanitized } as Challenge).catch(() => {});
   } catch (err) {
     console.warn('[Firestore] saveChallenge error:', err);
     throw err;
@@ -1705,7 +1815,8 @@ export async function updateChallengeDetailsInFirestore(
   });
 
   await updateDoc(cRef, updatePayload);
-  invalidateFirestoreCache('challenges');
+  const updatedChallenge = { ...existing, ...updatePayload } as Challenge;
+  await patchChallengeInLocalCache(updatedChallenge).catch(() => {});
 
   // Best-effort immutable audit log entry for challenge edits (existing approved points remain preserved)
   const auditId = `aud_chal_edit_${challengeId}_${Date.now()}`;
@@ -1720,10 +1831,7 @@ export async function updateChallengeDetailsInFirestore(
     timestamp: new Date().toISOString(),
   }).catch(() => {});
 
-  return {
-    ...existing,
-    ...updatePayload,
-  } as Challenge;
+  return updatedChallenge;
 }
 
 export async function syncChallengePeerReviewModeInFirestore(
@@ -1810,7 +1918,7 @@ export async function renewChallengeInFirestore(
       metadata: { challengeId, renewalCount: nextRenewalCount },
     });
 
-    invalidateFirestoreCache('challenges');
+    await patchChallengeInLocalCache(updated).catch(() => {});
     return updated;
   } catch (err) {
     console.warn('[Firestore] renewChallenge error:', err);
@@ -1822,15 +1930,33 @@ export async function renewChallengeInFirestore(
 // PRIZES COLLECTION
 // ----------------------------------------------------
 
-export async function fetchPrizesFromFirestore(throwOnError = false): Promise<Prize[]> {
+export async function fetchPrizesFromFirestore(
+  throwOnError = false,
+  bypassCache = false
+): Promise<Prize[]> {
   if (!db) return [];
   try {
-    return await cachedFirestoreRead('prizes', async () => {
-      const snap = await getDocs(query(collection(db!, 'prizes'), limit(200)));
-      return snap.docs
-        .map((d) => ({ id: d.id, ...d.data() } as Prize))
-        .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+    const res = await readOrFetchCategory<Prize[]>({
+      category: 'prizes',
+      force: bypassCache,
+      emptyIsValid: true,
+      fetcher: async () => {
+        recordFirestoreRequest('prizes');
+        try {
+          const snap = await getDocs(query(collection(db!, 'prizes'), limit(200)));
+          resetQuotaCircuit();
+          return snap.docs
+            .map((d) => ({ id: d.id, ...d.data() } as Prize))
+            .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+        } catch (err) {
+          if (isTransientOrQuotaFirestoreError(err)) {
+            tripQuotaCircuit();
+          }
+          throw err;
+        }
+      },
     });
+    return res.data;
   } catch (err) {
     if (isTransientOrQuotaFirestoreError(err)) {
       reportFirestoreError(err, 'fetchPrizesFromFirestore');
@@ -1973,12 +2099,50 @@ export async function fetchCommunityPostsPageFromFirestore(options?: {
   try {
     if (!cursor) {
       const cacheKey = `communityPosts_page1_${pageSize}`;
-      if (bypassCache) {
-        invalidateFirestoreCache('communityPosts');
+      if (!bypassCache) {
+        const l2Cached = await getCachedCategory<{ posts: CommunityPost[]; hasMore?: boolean }>(
+          'connectPostsPage1'
+        );
+        if (l2Cached && l2Cached.freshness === 'fresh') {
+          const l1Cursor = fsValueCache.get('connectPostsPage1_cursor')?.value || null;
+          return {
+            posts: l2Cached.data.posts || [],
+            lastCursor: l1Cursor,
+            hasMore: Boolean(l2Cached.data.hasMore),
+          };
+        }
+      } else {
+        fsValueCache.delete(cacheKey);
+        fsValueCache.delete('connectPostsPage1_cursor');
       }
-      return await cachedFirestoreRead(cacheKey, runPage1);
+      try {
+        const pageResult = await cachedFirestoreRead(cacheKey, runPage1);
+        fsValueCache.set('connectPostsPage1_cursor', {
+          value: pageResult.lastCursor || null,
+          expiresAt: Date.now() + FS_CACHE_TTL_MS,
+        });
+        await setCachedCategory('connectPostsPage1', {
+          posts: (pageResult.posts || []).slice(0, 40),
+          hasMore: pageResult.hasMore,
+        }).catch(() => {});
+        return pageResult;
+      } catch (fetchErr) {
+        const staleL2 = await getCachedCategory<{ posts: CommunityPost[]; hasMore?: boolean }>(
+          'connectPostsPage1',
+          { allowExpired: true }
+        );
+        if (staleL2 && Array.isArray(staleL2.data?.posts) && staleL2.data.posts.length > 0) {
+          return {
+            posts: staleL2.data.posts,
+            lastCursor: null,
+            hasMore: Boolean(staleL2.data.hasMore),
+          };
+        }
+        throw fetchErr;
+      }
     }
 
+    recordFirestoreRequest('communityPosts_nextPage');
     const nextSnap = await getDocs(
       query(
         collection(db, 'communityPosts'),
@@ -1987,6 +2151,7 @@ export async function fetchCommunityPostsPageFromFirestore(options?: {
         limit(pageSize + 1)
       )
     );
+    resetQuotaCircuit();
     const docs = nextSnap.docs || [];
     const hasMore = docs.length > pageSize;
     const pageDocs = hasMore ? docs.slice(0, pageSize) : docs;
@@ -2000,6 +2165,7 @@ export async function fetchCommunityPostsPageFromFirestore(options?: {
     };
   } catch (err) {
     if (isTransientOrQuotaFirestoreError(err)) {
+      tripQuotaCircuit();
       reportFirestoreError(err, 'fetchCommunityPostsFromFirestore');
     }
     warnFirestore('fetchCommunityPosts error', err);
@@ -2019,15 +2185,20 @@ export async function fetchCommunityPostsFromFirestore(
   return res.posts;
 }
 
-export async function addCommunityPostToFirestore(post: CommunityPost): Promise<void> {
+export async function addCommunityPostToFirestore(
+  post: CommunityPost,
+  throwOnError = false
+): Promise<void> {
   if (!db || !post?.id) return;
   try {
     const postRef = doc(db, 'communityPosts', post.id);
     const cleaned = stripOversizedDataUrls(stripUndefinedFields(post as Record<string, any>));
     await setDoc(postRef, cleaned);
-    invalidateFirestoreCache('communityPosts');
+    await prependCommunityPostInLocalCache(post).catch(() => {});
+    fsValueCache.delete('communityPosts_page1_' + CONNECT_FEED_PAGE_SIZE);
   } catch (err) {
     warnFirestore('addCommunityPost error', err);
+    if (throwOnError) throw err;
   }
 }
 
@@ -2060,7 +2231,8 @@ export async function toggleReactionInFirestore(
       reactions,
       likesCount: totalLikes,
     });
-    invalidateFirestoreCache('communityPosts');
+    await patchCommunityPostReactionsInLocalCache(postId, reactions).catch(() => {});
+    fsValueCache.delete('communityPosts_page1_' + CONNECT_FEED_PAGE_SIZE);
 
     return reactions;
   } catch (err) {
@@ -2102,7 +2274,8 @@ export async function deleteCommunityPostFromFirestore(postId: string): Promise<
   try {
     const postRef = doc(db, 'communityPosts', postId);
     await deleteDoc(postRef);
-    invalidateFirestoreCache('communityPosts');
+    await removeCommunityPostFromLocalCache(postId).catch(() => {});
+    fsValueCache.delete('communityPosts_page1_' + CONNECT_FEED_PAGE_SIZE);
     return true;
   } catch (err) {
     console.warn('[Firestore] deleteCommunityPostFromFirestore error:', err);
@@ -2172,6 +2345,8 @@ export async function saveSettingToFirestore(key: string, data: any): Promise<vo
     const sRef = doc(db, 'settings', key);
     await setDoc(sRef, stripOversizedDataUrls(data || {}), { merge: true });
     invalidateFirestoreCache(key);
+    if (key === 'orgProfile') await invalidateCachedCategory('orgProfile');
+    if (key === 'impactSettings' || key === 'impact') await invalidateCachedCategory('impactSettings');
   } catch (err) {
     warnFirestore('saveSetting error', err);
   }
@@ -2205,27 +2380,45 @@ export async function saveOrgProfileToFirestore(profile: OrganizationProfile): P
   });
 }
 
-export async function fetchOrgProfileFromFirestore(throwOnError = false): Promise<OrganizationProfile> {
+export async function fetchOrgProfileFromFirestore(
+  throwOnError = false,
+  bypassCache = false
+): Promise<OrganizationProfile> {
   if (!db) return DEFAULT_ORGANIZATION_PROFILE;
   try {
-    return await cachedFirestoreRead('orgProfile', async () => {
-      const snap = await getDoc(doc(db!, 'settings', 'orgProfile'));
-      const profile = snap.exists() ? (snap.data() as Partial<OrganizationProfile>) : null;
-      if (profile && profile.orgName) {
-        const cleanLogo =
-          typeof profile.logoUrl === 'string' &&
-          profile.logoUrl.trim() &&
-          !profile.logoUrl.trim().startsWith('blob:')
-            ? profile.logoUrl.trim()
-            : DEFAULT_ORGANIZATION_PROFILE.logoUrl;
-        return {
-          ...DEFAULT_ORGANIZATION_PROFILE,
-          ...profile,
-          logoUrl: cleanLogo,
-        };
-      }
-      return DEFAULT_ORGANIZATION_PROFILE;
-    }, FS_SETTINGS_TTL_MS);
+    const res = await readOrFetchCategory<OrganizationProfile>({
+      category: 'orgProfile',
+      force: bypassCache,
+      isValidResult: (p) => Boolean(p && p.orgName),
+      fetcher: async () => {
+        recordFirestoreRequest('orgProfile');
+        try {
+          const snap = await getDoc(doc(db!, 'settings', 'orgProfile'));
+          resetQuotaCircuit();
+          const profile = snap.exists() ? (snap.data() as Partial<OrganizationProfile>) : null;
+          if (profile && profile.orgName) {
+            const cleanLogo =
+              typeof profile.logoUrl === 'string' &&
+              profile.logoUrl.trim() &&
+              !profile.logoUrl.trim().startsWith('blob:')
+                ? profile.logoUrl.trim()
+                : DEFAULT_ORGANIZATION_PROFILE.logoUrl;
+            return {
+              ...DEFAULT_ORGANIZATION_PROFILE,
+              ...profile,
+              logoUrl: cleanLogo,
+            };
+          }
+          return DEFAULT_ORGANIZATION_PROFILE;
+        } catch (err) {
+          if (isTransientOrQuotaFirestoreError(err)) {
+            tripQuotaCircuit();
+          }
+          throw err;
+        }
+      },
+    });
+    return res.data;
   } catch (err) {
     if (isTransientOrQuotaFirestoreError(err)) {
       reportFirestoreError(err, 'fetchOrgProfileFromFirestore');
@@ -2788,7 +2981,8 @@ function stripUndefinedFields<T extends Record<string, any>>(obj: T): Record<str
 }
 
 export async function fetchMyMasterChallengeRegistrationsFromFirestore(
-  userId?: string
+  userId?: string,
+  bypassCache = false
 ): Promise<MasterChallengeRegistration[]> {
   const activeUid = auth?.currentUser?.uid || userId || '';
   const storageKey = activeUid ? `areuse_master_regs_${activeUid}` : '';
@@ -2804,43 +2998,55 @@ export async function fetchMyMasterChallengeRegistrationsFromFirestore(
   };
   if (!db || !activeUid) return readCached();
   try {
-    return await cachedFirestoreRead(
-      `myMasterRegs_${activeUid}`,
-      async () => {
-        const candidateUids = Array.from(
-          new Set([activeUid, userId].filter((v): v is string => Boolean(v && v.trim())))
-        );
-        const snaps = await Promise.all(
-          candidateUids.map((uid) =>
-            getDocs(
-              query(collection(db!, 'masterChallengeRegistrations'), where('userId', '==', uid), limit(100))
+    const res = await readOrFetchCategory<MasterChallengeRegistration[]>({
+      category: 'masterRegistrations',
+      uid: activeUid,
+      force: bypassCache,
+      emptyIsValid: true,
+      fetcher: async () => {
+        recordFirestoreRequest(`myMasterRegs_${activeUid}`);
+        try {
+          const candidateUids = Array.from(
+            new Set([activeUid, userId].filter((v): v is string => Boolean(v && v.trim())))
+          );
+          const snaps = await Promise.all(
+            candidateUids.map((uid) =>
+              getDocs(
+                query(collection(db!, 'masterChallengeRegistrations'), where('userId', '==', uid), limit(100))
+              )
             )
-          )
-        );
-        const regMap = new Map<string, MasterChallengeRegistration>();
-        snaps.forEach((snap) => {
-          snap.docs.forEach((d) => {
-            const reg = { id: d.id, ...d.data() } as MasterChallengeRegistration;
-            if (reg.challengeId) {
-              regMap.set(reg.challengeId, reg);
-            }
+          );
+          resetQuotaCircuit();
+          const regMap = new Map<string, MasterChallengeRegistration>();
+          snaps.forEach((snap) => {
+            snap.docs.forEach((d) => {
+              const reg = { id: d.id, ...d.data() } as MasterChallengeRegistration;
+              if (reg.challengeId) {
+                regMap.set(reg.challengeId, reg);
+              }
+            });
           });
-        });
-        const list = Array.from(regMap.values());
-        if (storageKey && typeof window !== 'undefined') {
-          try {
-            window.localStorage.setItem(
-              storageKey,
-              JSON.stringify(sanitizeMasterRegistrationsForCache(list))
-            );
-          } catch {
-            // ignore storage quota errors
+          const list = Array.from(regMap.values());
+          if (storageKey && typeof window !== 'undefined') {
+            try {
+              window.localStorage.setItem(
+                storageKey,
+                JSON.stringify(sanitizeMasterRegistrationsForCache(list))
+              );
+            } catch {
+              // ignore storage quota errors
+            }
           }
+          return list;
+        } catch (err) {
+          if (isTransientOrQuotaFirestoreError(err)) {
+            tripQuotaCircuit();
+          }
+          throw err;
         }
-        return list;
       },
-      FS_USER_DATA_TTL_MS
-    );
+    });
+    return res.data;
   } catch (err) {
     if (isTransientOrQuotaFirestoreError(err)) {
       reportFirestoreError(err, 'fetchMyMasterChallengeRegistrationsFromFirestore');
@@ -3128,11 +3334,13 @@ export async function fetchPeerReviewQueueFromFirestore(
 
   try {
     if (!challengeId) {
-      return await cachedFirestoreRead(
+      const res = await cachedFirestoreRead(
         `peerReviewQueue_${activeUid}`,
         runFetch,
         FS_USER_DATA_TTL_MS
       );
+      await setCachedCategory('peerQueueItems', res.assignments, { uid: activeUid }).catch(() => {});
+      return res;
     }
     return await runFetch();
   } catch (err) {
@@ -3140,6 +3348,15 @@ export async function fetchPeerReviewQueueFromFirestore(
       reportFirestoreError(err, 'fetchPeerReviewQueueFromFirestore');
     }
     console.warn('[Firestore] fetchPeerReviewQueue error:', err);
+    if (!challengeId) {
+      const staleCached = await getCachedCategory<PeerReviewQueueItem[]>('peerQueueItems', {
+        uid: activeUid,
+        allowExpired: true,
+      }).catch(() => null);
+      if (staleCached && Array.isArray(staleCached.data)) {
+        return { assignments: staleCached.data, obligations: {}, degraded: true };
+      }
+    }
     return { assignments: [], obligations: {}, degraded: true };
   }
 }
@@ -3963,6 +4180,7 @@ export async function deleteChallengeFromFirestore(id: string): Promise<void> {
     if (groupsSnap && !groupsSnap.empty) {
       await Promise.all(groupsSnap.docs.map((d) => deleteDoc(d.ref).catch(() => {})));
     }
+    await removeChallengeFromLocalCache(id).catch(() => {});
     invalidateFirestoreCache('challenges');
   } catch (err) {
     console.warn('[Firestore] deleteChallenge error:', err);
@@ -4555,7 +4773,8 @@ export async function createNotificationInFirestore(notification: AppNotificatio
 
 export async function fetchUserNotificationsFromFirestore(
   userId?: string,
-  firebaseUid?: string
+  firebaseUid?: string,
+  bypassCache = false
 ): Promise<AppNotification[]> {
   if (!db) return [];
   const candidateIds = Array.from(
@@ -4564,26 +4783,44 @@ export async function fetchUserNotificationsFromFirestore(
   if (candidateIds.length === 0) return [];
 
   try {
-    const notifCol = collection(db, 'notifications');
-    const queries = [
-      getDocs(query(notifCol, where('userId', '==', 'ALL'), limit(25))).catch(() => ({ docs: [] })),
-      ...candidateIds.map((uid) =>
-        getDocs(query(notifCol, where('userId', '==', uid), limit(25))).catch(() => ({ docs: [] }))
-      ),
-    ];
+    const res = await readOrFetchCategory<AppNotification[]>({
+      category: 'notifications',
+      uid: candidateIds[0],
+      force: bypassCache,
+      emptyIsValid: true,
+      fetcher: async () => {
+        recordFirestoreRequest(`notifications_${candidateIds[0]}`);
+        try {
+          const notifCol = collection(db!, 'notifications');
+          const queries = [
+            getDocs(query(notifCol, where('userId', '==', 'ALL'), limit(25))).catch(() => ({ docs: [] })),
+            ...candidateIds.map((uid) =>
+              getDocs(query(notifCol, where('userId', '==', uid), limit(25))).catch(() => ({ docs: [] }))
+            ),
+          ];
 
-    const snaps = await Promise.all(queries);
-    const map = new Map<string, AppNotification>();
-    for (const snap of snaps) {
-      for (const d of snap.docs || []) {
-        const raw = { id: d.id, ...d.data() } as AppNotification;
-        map.set(d.id, normalizeNotificationReadState(raw, candidateIds));
-      }
-    }
+          const snaps = await Promise.all(queries);
+          resetQuotaCircuit();
+          const map = new Map<string, AppNotification>();
+          for (const snap of snaps) {
+            for (const d of snap.docs || []) {
+              const raw = { id: d.id, ...d.data() } as AppNotification;
+              map.set(d.id, normalizeNotificationReadState(raw, candidateIds));
+            }
+          }
 
-    return Array.from(map.values()).sort(
-      (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-    );
+          return Array.from(map.values()).sort(
+            (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+          );
+        } catch (err) {
+          if (isTransientOrQuotaFirestoreError(err)) {
+            tripQuotaCircuit();
+          }
+          throw err;
+        }
+      },
+    });
+    return res.data;
   } catch (err) {
     warnFirestore('fetchUserNotifications error', err);
     return [];
@@ -4673,6 +4910,9 @@ export async function markNotificationReadInFirestore(
         ...(readerId ? { readBy: arrayUnion(readerId) } : {}),
       });
     }
+    if (readerId) {
+      await patchNotificationReadInLocalCache(readerId, notificationId).catch(() => {});
+    }
     emitNotificationsChangedEvent();
   } catch (err) {
     console.warn('[Firestore] markNotificationRead error:', err);
@@ -4699,6 +4939,7 @@ export async function markAllNotificationsReadInFirestore(
         return updateDoc(ref, { read: true, readBy: arrayUnion(...candidateIds) }).catch(() => {});
       })
     );
+    await patchNotificationReadInLocalCache(candidateIds[0] || userId).catch(() => {});
     emitNotificationsChangedEvent();
   } catch (err) {
     console.warn('[Firestore] markAllNotificationsRead error:', err);

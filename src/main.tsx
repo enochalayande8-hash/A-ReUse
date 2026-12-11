@@ -4,16 +4,10 @@ import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { testFirestoreConnection } from './services/firebase/firestoreService';
+import { ensureConnectivityListeners } from './services/localFirst';
 
-// Validate Firestore connection on boot safely without blocking render
-try {
-  testFirestoreConnection().catch((err) => {
-    console.warn('[Firestore Initial Check]:', err);
-  });
-} catch (err) {
-  console.warn('[Firestore Boot Initializer]:', err);
-}
+// Initialize offline/online connectivity monitoring without spending an extra Firestore read on boot
+ensureConnectivityListeners();
 
 const container = document.getElementById('root');
 if (container) {

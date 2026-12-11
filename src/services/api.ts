@@ -23,8 +23,19 @@ import {
   MasterChallengeRegistration,
 } from '../types';
 import { auth } from './firebase/firebaseConfig';
+import { readSafeJson, removeSafeKey, writeSafeJson } from './firebase/safeStorage';
+import { recordApiRequest } from './localFirst/observability';
 
 const TOKEN_KEY = 'agm_auth_token';
+const LEGACY_EXPRESS_UNAVAIL_TTL_MS = 6 * 60 * 60 * 1000;
+
+function getLegacyUnavailableKey(): string {
+  const host =
+    typeof window !== 'undefined' && window.location?.host
+      ? window.location.host.replace(/[^a-zA-Z0-9._-]/g, '_')
+      : 'default';
+  return `areuse_legacy_express_unavail_v1_${host}`;
+}
 
 export const getStoredToken = (): string | null => {
   try {
@@ -70,7 +81,22 @@ export class ApiHttpError extends Error {
   }
 }
 
-let legacyExpressRoutesUnavailable = false;
+function readLegacyRoutesUnavailable(): boolean {
+  const saved = readSafeJson<{ unavailable: boolean; savedAt: number }>(getLegacyUnavailableKey());
+  if (!saved || !saved.unavailable || typeof saved.savedAt !== 'number') return false;
+  if (Date.now() - saved.savedAt > LEGACY_EXPRESS_UNAVAIL_TTL_MS) {
+    removeSafeKey(getLegacyUnavailableKey());
+    return false;
+  }
+  return true;
+}
+
+let legacyExpressRoutesUnavailable = readLegacyRoutesUnavailable();
+
+export function resetLegacyExpressRoutesProbe(): void {
+  legacyExpressRoutesUnavailable = false;
+  removeSafeKey(getLegacyUnavailableKey());
+}
 
 function isExpressOnlyLegacyEndpoint(endpoint: string): boolean {
   const path = endpoint.split('?')[0];
@@ -102,6 +128,8 @@ async function request<T>(endpoint: string, options: RequestInit = {}, retried =
   if (isLegacyExpress && legacyExpressRoutesUnavailable) {
     throw new ApiHttpError('Service endpoint not found.', 404, 'LEGACY_ROUTE_UNAVAILABLE');
   }
+
+  recordApiRequest(endpoint.split('?')[0]);
 
   const incomingHeaders = (options.headers as Record<string, string>) || {};
   const hasExplicitAuth = Boolean(incomingHeaders['Authorization'] || incomingHeaders['authorization']);
@@ -160,6 +188,7 @@ async function request<T>(endpoint: string, options: RequestInit = {}, retried =
   if (!response.ok || !isJson) {
     if (isLegacyExpress && (response.status === 404 || (!isJson && response.status === 200))) {
       legacyExpressRoutesUnavailable = true;
+      writeSafeJson(getLegacyUnavailableKey(), { unavailable: true, savedAt: Date.now() });
     }
     if (!isJson && response.status === 200) {
       throw new ApiHttpError('API route is not configured on this static host.', 404, 'NON_JSON_RESPONSE');

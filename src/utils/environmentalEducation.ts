@@ -74,6 +74,8 @@ export const ENVIRONMENTAL_EDUCATION_FACTS: EnvironmentalFact[] = [
   },
 ];
 
+import { getCachedCategory, setCachedCategory } from '../services/localFirst/cacheManager';
+
 export function getEnvironmentalFactByIndex(index: number): EnvironmentalFact {
   const safeIdx =
     ((Math.floor(index) % ENVIRONMENTAL_EDUCATION_FACTS.length) +
@@ -85,4 +87,13 @@ export function getEnvironmentalFactByIndex(index: number): EnvironmentalFact {
 export function getDailyEnvironmentalFact(offset = 0): EnvironmentalFact {
   const daySeed = Math.floor(Date.now() / (24 * 60 * 60 * 1000));
   return getEnvironmentalFactByIndex(daySeed + offset);
+}
+
+export async function ensureEducationCatalogCached(): Promise<EnvironmentalFact[]> {
+  const cached = await getCachedCategory<EnvironmentalFact[]>('educationCatalog');
+  if (cached && cached.freshness === 'fresh' && Array.isArray(cached.data) && cached.data.length > 0) {
+    return cached.data;
+  }
+  await setCachedCategory('educationCatalog', ENVIRONMENTAL_EDUCATION_FACTS);
+  return ENVIRONMENTAL_EDUCATION_FACTS;
 }

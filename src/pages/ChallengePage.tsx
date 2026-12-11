@@ -57,7 +57,9 @@ import {
   Share2,
   KeyRound,
   ShieldCheck,
+  WifiOff,
 } from 'lucide-react';
+import { getCachedCategory, isDeviceOnline, subscribeSyncStatus } from '../services/localFirst';
 
 interface ChallengePageProps {
   challenges?: Challenge[];
@@ -147,7 +149,10 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
   const [isJoiningGroup, setIsJoiningGroup] = useState(false);
   const [groupJoinError, setGroupJoinError] = useState<string | null>(null);
   const [groupJoinSuccess, setGroupJoinSuccess] = useState<string | null>(null);
+  const [isOnline, setIsOnline] = useState<boolean>(() => isDeviceOnline());
   const groupCodeInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => subscribeSyncStatus((snap) => setIsOnline(snap.isOnline)), []);
 
   const propMasterRegsRef = useRef(propMasterRegistrations);
   propMasterRegsRef.current = propMasterRegistrations;
@@ -230,6 +235,20 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
         if (lastQueueLoadAtRef.current > 0 && now - lastQueueLoadAtRef.current < 10_000) {
           return;
         }
+      }
+
+      if (!isDeviceOnline()) {
+        const cachedPeer = await getCachedCategory<{ assignments?: PeerReviewQueueItem[]; obligations?: Record<string, { completed: number; required: number; challengeTitle: string }> }>('peerQueueItems', {
+          uid: user.id,
+          allowExpired: true,
+        }).catch(() => null);
+        if (cachedPeer?.data && Array.isArray((cachedPeer.data as any).assignments)) {
+          setQueueItems((cachedPeer.data as any).assignments);
+          setObligations((cachedPeer.data as any).obligations || {});
+        } else if (Array.isArray(cachedPeer?.data)) {
+          setQueueItems(cachedPeer.data as any);
+        }
+        return;
       }
 
       const requestUid = user.id;
@@ -374,12 +393,12 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
   );
 
   useEffect(() => {
-    if (!isActive) return;
+    if (!isActive || !isOnline) return;
     loadPeerReviewQueue();
     if (!Array.isArray(propMasterRegistrations)) {
       loadMasterRegistrations();
     }
-  }, [isActive, isAuthenticated, user?.id, loadPeerReviewQueue, loadMasterRegistrations, propMasterRegistrations]);
+  }, [isActive, isOnline, isAuthenticated, user?.id, loadPeerReviewQueue, loadMasterRegistrations, propMasterRegistrations]);
 
   useEffect(() => {
     if (focusedChallengeId && activeChallenges.some((c) => c.id === focusedChallengeId)) {
@@ -617,6 +636,12 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
             )}
           </div>
         </div>
+        {!isOnline && (
+          <div className="mt-3 p-2.5 rounded-xl bg-[#fbf7ed] border border-[#e8ce82] text-xs text-[#5c463b] flex items-center gap-2">
+            <WifiOff className="w-4 h-4 text-[#8b6508] shrink-0" />
+            <span>Offline — showing saved challenges and submissions.</span>
+          </div>
+        )}
       </div>
 
       {activeChallenges.length === 0 ? (
