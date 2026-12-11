@@ -61,6 +61,8 @@ import {
   clearActiveDisplayProfileHint,
   clearAllUserLocalData,
   clearUserLocalData,
+  enqueueOfflineAction,
+  isDeviceOnline,
   persistActiveDisplayProfileHint,
   readActiveDisplayProfileHint,
 } from '../localFirst';
@@ -1469,24 +1471,47 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       payload.termsVersion !== undefined;
 
     const targetId = auth?.currentUser?.uid || user?.id;
+    let queuedProfileOffline = false;
     if (targetId) {
-      try {
-        // Persist directly to Firestore with allowlisted profile keys (never wipes verifiedPoints)
-        await updateUserProfileFieldsInFirestore(targetId, payload, user || undefined);
-      } catch (fsErr: any) {
-        const errCat = classifyFirestoreError(fsErr);
-        if (!isOnboardingUpdate && errCat === 'QUOTA_EXCEEDED') {
-          reportFirestoreError(fsErr, 'updateProfile');
-          console.warn('[AuthContext] Firestore profile update skipped due to quota:', fsErr);
-        } else if (
-          errCat === 'QUOTA_EXCEEDED' ||
-          errCat === 'PERMISSION_DENIED' ||
-          errCat === 'UNAVAILABLE' ||
-          errCat === 'AUTH'
-        ) {
-          throw new Error(formatFirestoreErrorMessage(fsErr));
-        } else {
-          throw fsErr;
+      if (!isOnboardingUpdate && !isDeviceOnline()) {
+        await enqueueOfflineAction({
+          operationId: `profile_${targetId}`,
+          uid: targetId,
+          kind: 'profile_update',
+          title: 'Profile Update',
+          status: 'WAITING_FOR_CONNECTION',
+          payload: { updates: payload },
+        });
+        queuedProfileOffline = true;
+      } else {
+        try {
+          // Persist directly to Firestore with allowlisted profile keys (never wipes verifiedPoints)
+          await updateUserProfileFieldsInFirestore(targetId, payload, user || undefined);
+        } catch (fsErr: any) {
+          const errCat = classifyFirestoreError(fsErr);
+          if (!isOnboardingUpdate && (errCat === 'UNAVAILABLE' || !isDeviceOnline())) {
+            await enqueueOfflineAction({
+              operationId: `profile_${targetId}`,
+              uid: targetId,
+              kind: 'profile_update',
+              title: 'Profile Update',
+              status: isDeviceOnline() ? 'FAILED' : 'WAITING_FOR_CONNECTION',
+              payload: { updates: payload },
+            });
+            queuedProfileOffline = true;
+          } else if (!isOnboardingUpdate && errCat === 'QUOTA_EXCEEDED') {
+            reportFirestoreError(fsErr, 'updateProfile');
+            console.warn('[AuthContext] Firestore profile update skipped due to quota:', fsErr);
+          } else if (
+            errCat === 'QUOTA_EXCEEDED' ||
+            errCat === 'PERMISSION_DENIED' ||
+            errCat === 'UNAVAILABLE' ||
+            errCat === 'AUTH'
+          ) {
+            throw new Error(formatFirestoreErrorMessage(fsErr));
+          } else {
+            throw fsErr;
+          }
         }
       }
     }
@@ -1526,8 +1551,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     }
 
-    // Best-effort sync to backend API without letting stale db.json overwrite Firestore metrics
-    await api.updateProfile(payload).catch(() => null);
+    if (!queuedProfileOffline && isDeviceOnline()) {
+      // Best-effort sync to backend API without letting stale db.json overwrite Firestore metrics
+      await api.updateProfile(payload).catch(() => null);
+    }
     invalidateFirestoreCache('registeredUsers');
     invalidateFirestoreCache('leaderboard');
     invalidateFirestoreCache('communityPosts');

@@ -681,8 +681,29 @@ export function clearActiveDisplayProfileHint(): void {
 // Strict Session / Account Isolation Cleanup
 // ---------------------------------------------------------------------------
 
+function removeUserDraftKeys(uid?: string | null): void {
+  const prefixes = ['areuse_draft_proof_v1_', 'areuse_draft_connect_v1_', 'areuse_draft_profile_v1_'];
+  if (uid) {
+    prefixes.forEach((prefix) => removeSafeKey(`${prefix}${uid}`));
+    return;
+  }
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      for (let i = window.localStorage.length - 1; i >= 0; i--) {
+        const key = window.localStorage.key(i);
+        if (key && prefixes.some((prefix) => key.startsWith(prefix))) {
+          removeSafeKey(key);
+        }
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export async function clearUserLocalData(uid?: string | null): Promise<void> {
   clearActiveDisplayProfileHint();
+  removeUserDraftKeys(uid);
 
   for (const [key, rec] of Array.from(l1MemoryStore.entries())) {
     if (rec.store === 'userCache' && (!uid || rec.uid === uid || key.startsWith(`${uid}:`))) {
@@ -701,6 +722,7 @@ export async function clearUserLocalData(uid?: string | null): Promise<void> {
 
 export async function clearAllUserLocalData(): Promise<void> {
   clearActiveDisplayProfileHint();
+  removeUserDraftKeys();
   for (const [key, rec] of Array.from(l1MemoryStore.entries())) {
     if (rec.store === 'userCache') {
       l1MemoryStore.delete(key);

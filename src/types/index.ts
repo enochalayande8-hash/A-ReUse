@@ -251,6 +251,7 @@ export interface ProofSubmission {
   isMasterChallenge?: boolean;
   masterGroupId?: string;
   masterGroupName?: string;
+  operationId?: string;
 }
 
 export type ChallengeStatus = 'ACTIVE' | 'UPCOMING' | 'COMPLETED' | 'INACTIVE';
@@ -454,6 +455,7 @@ export interface CommunityPost {
   pinnedBy?: string;
   achievementKey?: string;
   reactions?: Record<string, string[]>;
+  operationId?: string;
 }
 
 export interface ConnectComment {
@@ -502,6 +504,7 @@ export interface AppNotification {
   id: string;
   userId: string; // Specific user UID, 'ADMINS', or 'ALL' for community broadcasts
   actorUid?: string;
+  actorPhotoUrl?: string;
   title: string;
   message: string;
   type: NotificationType;

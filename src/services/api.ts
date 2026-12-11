@@ -544,6 +544,7 @@ export const api = {
     submissionCategory?: SubmissionCategory;
     challengeId?: string;
     challengeTitle?: string;
+    operationId?: string;
   }) =>
     request<{ submission: ProofSubmission; message: string }>('/api/proof/submit', {
       method: 'POST',
@@ -798,6 +799,7 @@ export const api = {
     userProfileImageUrl?: string;
     userMembershipCategory?: MembershipCategory;
     achievementKey?: string;
+    operationId?: string;
   }) =>
     request<{ post: CommunityPost; message: string }>('/api/community/posts', {
       method: 'POST',

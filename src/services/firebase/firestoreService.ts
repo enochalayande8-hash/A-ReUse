@@ -4896,7 +4896,8 @@ export function subscribeToUserNotificationsInFirestore(
 export async function markNotificationReadInFirestore(
   notificationId: string,
   userId?: string,
-  isBroadcast?: boolean
+  isBroadcast?: boolean,
+  throwOnError = false
 ): Promise<void> {
   if (!db || !notificationId) return;
   try {
@@ -4916,12 +4917,14 @@ export async function markNotificationReadInFirestore(
     emitNotificationsChangedEvent();
   } catch (err) {
     console.warn('[Firestore] markNotificationRead error:', err);
+    if (throwOnError) throw err;
   }
 }
 
 export async function markAllNotificationsReadInFirestore(
   userId: string,
-  firebaseUid?: string
+  firebaseUid?: string,
+  throwOnError = false
 ): Promise<void> {
   if (!db || !userId) return;
   const candidateIds = Array.from(
@@ -4931,18 +4934,19 @@ export async function markAllNotificationsReadInFirestore(
     const list = await fetchUserNotificationsFromFirestore(userId, firebaseUid);
     const unread = list.filter((n) => !n.read);
     await Promise.all(
-      unread.map((n) => {
+      unread.map(async (n) => {
         const ref = doc(db, 'notifications', n.id);
         if (n.userId === 'ALL') {
-          return updateDoc(ref, { readBy: arrayUnion(...candidateIds) }).catch(() => {});
+          return updateDoc(ref, { readBy: arrayUnion(...candidateIds) });
         }
-        return updateDoc(ref, { read: true, readBy: arrayUnion(...candidateIds) }).catch(() => {});
+        return updateDoc(ref, { read: true, readBy: arrayUnion(...candidateIds) });
       })
     );
     await patchNotificationReadInLocalCache(candidateIds[0] || userId).catch(() => {});
     emitNotificationsChangedEvent();
   } catch (err) {
     console.warn('[Firestore] markAllNotificationsRead error:', err);
+    if (throwOnError) throw err;
   }
 }
 

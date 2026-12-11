@@ -5,9 +5,11 @@ import App from './App.tsx';
 import './index.css';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ensureConnectivityListeners } from './services/localFirst';
+import { registerAppShellServiceWorker } from './services/firebase/messagingService';
 
-// Initialize offline/online connectivity monitoring without spending an extra Firestore read on boot
+// Initialize offline/online connectivity monitoring and app-shell service worker without extra Firestore reads or permission prompts
 ensureConnectivityListeners();
+void registerAppShellServiceWorker();
 
 const container = document.getElementById('root');
 if (container) {

@@ -2,11 +2,12 @@
 importScripts('https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js');
 importScripts('https://www.gstatic.com/firebasejs/10.14.1/firebase-messaging-compat.js');
 
-const APP_SHELL_CACHE = 'areuse-app-shell-v22';
+const APP_SHELL_CACHE = 'areuse-app-shell-v23';
 const PRECACHE_URLS = [
   '/',
   '/index.html',
   '/manifest.json',
+  '/favicon.svg',
   '/InShot_20260917_104142121.png',
 ];
 

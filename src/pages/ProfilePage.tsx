@@ -4,7 +4,11 @@ import { useBackgroundTasks } from '../services/background/BackgroundTasksContex
 import { api } from '../services/api';
 import {
   CachedBadgeStatsPayload,
+  clearProfileDraft,
   getCachedCategory,
+  isDeviceOnline,
+  readProfileDraft,
+  saveProfileDraft,
   setCachedCategory,
   shouldFetchCategory,
 } from '../services/localFirst';
@@ -137,11 +141,93 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     setProfilePrivacy(normalizeProfilePrivacy(currentUser.profilePrivacy));
   };
 
+  const profileDraftCheckedUidRef = useRef<string>('');
+
   useEffect(() => {
-    if (user && !isEditing) {
+    const uid = isAuthenticated ? user?.id || '' : '';
+    if (!uid || !user) {
+      profileDraftCheckedUidRef.current = '';
+      setIsEditing(false);
+      return;
+    }
+
+    if (profileDraftCheckedUidRef.current !== uid) {
+      profileDraftCheckedUidRef.current = uid;
+      const draft = readProfileDraft(uid);
+      if (draft) {
+        setFullName(draft.fullName || user.fullName || '');
+        setBio(draft.bio ?? '');
+        setNationality(draft.nationality ?? '');
+        setCountryOfResidence(draft.countryOfResidence ?? '');
+        setStateRegion(draft.stateRegion ?? '');
+        setCityTown(draft.cityTown ?? '');
+        setGender(draft.gender ?? '');
+        setAgeRange(draft.ageRange ?? '');
+        setDateOfBirth(draft.dateOfBirth ?? '');
+        setInstitutionName(draft.institutionName ?? '');
+        setInstitutionCountry(draft.institutionCountry ?? '');
+        setEnvironmentalInterests(draft.environmentalInterests || []);
+        setPreferredLanguage(draft.preferredLanguage ?? '');
+        setSocialLinks({
+          instagram: draft.socialLinks?.instagram || '',
+          facebook: draft.socialLinks?.facebook || '',
+          linkedin: draft.socialLinks?.linkedin || '',
+          other: draft.socialLinks?.other || '',
+        });
+        setProfilePrivacy(normalizeProfilePrivacy(draft.profilePrivacy));
+        setIsEditing(true);
+        return;
+      }
+    }
+
+    if (!isEditing) {
       syncFormWithUser(user);
     }
-  }, [user, isEditing]);
+  }, [user, isAuthenticated, isEditing]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !user?.id || !isEditing) return;
+    const timer = setTimeout(() => {
+      saveProfileDraft({
+        uid: user.id,
+        fullName,
+        bio,
+        nationality,
+        countryOfResidence,
+        stateRegion,
+        cityTown,
+        gender,
+        ageRange,
+        dateOfBirth,
+        institutionName,
+        institutionCountry,
+        environmentalInterests,
+        preferredLanguage,
+        socialLinks,
+        profilePrivacy,
+      });
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [
+    isAuthenticated,
+    user?.id,
+    isEditing,
+    fullName,
+    bio,
+    nationality,
+    countryOfResidence,
+    stateRegion,
+    cityTown,
+    gender,
+    ageRange,
+    dateOfBirth,
+    institutionName,
+    institutionCountry,
+    environmentalInterests,
+    preferredLanguage,
+    socialLinks,
+    profilePrivacy,
+  ]);
 
   const lastBadgeSyncSigRef = useRef<string>('');
 
@@ -315,10 +401,15 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
         socialLinks: sanitized.links,
         profilePrivacy: normalizeProfilePrivacy(profilePrivacy),
       });
-      setMsg('Profile updated successfully.');
+      clearProfileDraft(user.id);
+      setMsg(
+        isDeviceOnline()
+          ? 'Profile updated successfully.'
+          : 'Saved locally — profile changes will sync when back online.'
+      );
       setIsEditing(false);
       onProfileUpdated?.();
-      setTimeout(() => setMsg(null), 3000);
+      setTimeout(() => setMsg(null), 4000);
     } catch (err: any) {
       setError(err.message || 'Failed to update profile.');
     } finally {
@@ -851,6 +942,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  clearProfileDraft(user.id);
                   setIsEditing(false);
                   syncFormWithUser(user);
                 }}

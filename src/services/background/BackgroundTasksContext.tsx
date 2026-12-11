@@ -16,6 +16,9 @@ import {
   fetchAdminsFromFirestore,
   fetchMyMasterChallengeRegistrationsFromFirestore,
   invalidateFirestoreCache,
+  markAllNotificationsReadInFirestore,
+  markNotificationReadInFirestore,
+  updateUserProfileFieldsInFirestore,
 } from '../firebase/firestoreService';
 import {
   INELIGIBLE_CHALLENGE_MESSAGE,
@@ -24,9 +27,9 @@ import {
 } from '../../utils/challengeUtils';
 import { useAuth } from '../auth/AuthContext';
 import {
-  attachTransientVideoFile,
   clearConnectDraft,
   clearProofDraft,
+  clearProfileDraft,
   createOperationId,
   enqueueOfflineAction,
   getTransientVideoFile,
@@ -159,6 +162,12 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
       delete timersRef.current[id];
     }
   };
+
+  useEffect(() => {
+    Object.values(timersRef.current).forEach((t) => clearTimeout(t));
+    timersRef.current = {};
+    setTasks([]);
+  }, [activeAuthUser?.id]);
 
   useEffect(() => {
     return () => {
@@ -297,6 +306,7 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
       let createdPost: CommunityPost | null = null;
       try {
         const res = await api.createCommunityPost({
+          operationId,
           title: title.trim(),
           content: content.trim(),
           category,
@@ -311,6 +321,7 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
             res.post.userProfileImageUrl || res.post.userAvatarUrl || userAvatar;
           createdPost = {
             ...res.post,
+            operationId,
             userId: activeUserId,
             ...(resolvedPostAvatar
               ? { userProfileImageUrl: resolvedPostAvatar, userAvatarUrl: resolvedPostAvatar }
@@ -327,6 +338,7 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
         const newPostId = operationId.startsWith('post_') ? operationId : `post_${operationId}`;
         const newPost: CommunityPost = {
           id: newPostId,
+          operationId,
           userId: activeUserId,
           userName: user.fullName || user.email?.split('@')[0] || 'Member',
           userRole: user.role,
@@ -401,7 +413,6 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
       };
 
       setTasks((prev) => [initialTask, ...prev.slice(0, 4)]);
-      clearConnectDraft(input.user.id);
 
       const enqueuePostLocally = async () => {
         await enqueueOfflineAction({
@@ -421,12 +432,14 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
               email: input.user.email,
               fullName: input.user.fullName,
               role: input.user.role,
+              accountStatus: input.user.accountStatus || 'ACTIVE',
               membershipCategory: input.user.membershipCategory,
               profileImageUrl: input.user.profileImageUrl,
               avatarUrl: input.user.avatarUrl,
             },
           },
         });
+        clearConnectDraft(input.user.id);
         updateTask(taskId, {
           stage: 'completed',
           progress: 100,
@@ -443,6 +456,7 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
           }
 
           await executeConnectPostPublish(taskId, { ...input, operationId });
+          clearConnectDraft(input.user.id);
           updateTask(taskId, {
             stage: 'completed',
             progress: 100,
@@ -582,6 +596,7 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
 
       try {
         const res = await api.submitProof({
+          operationId,
           actionType,
           description: description.trim(),
           evidenceUrl: finalEvidenceUrl,
@@ -597,6 +612,7 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
         if (res && res.submission) {
           submissionRecord = {
             ...res.submission,
+            operationId,
             userId: activeUserId,
             ...(masterReg
               ? {
@@ -626,6 +642,7 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
         const newSubId = operationId.startsWith('sub_') ? operationId : `sub_${operationId}`;
         const newSubmission: ProofSubmission = {
           id: newSubId,
+          operationId,
           userId: activeUserId,
           userName: user.fullName || user.email?.split('@')[0] || 'Member',
           userEmail: user.email,
@@ -787,7 +804,6 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
       };
 
       setTasks((prev) => [initialTask, ...prev.slice(0, 4)]);
-      clearProofDraft(input.user.id);
 
       const enqueueProofLocally = async () => {
         await enqueueOfflineAction({
@@ -812,8 +828,10 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
                   endDate: input.challenge.endDate,
                   durationDays: input.challenge.durationDays,
                   status: input.challenge.status,
-                  challengeKind: input.challenge.challengeKind,
-                  masterChallenge: input.challenge.masterChallenge,
+                  challengeType: input.challenge.challengeType,
+                  isMasterChallenge: input.challenge.isMasterChallenge,
+                  startAtMs: input.challenge.startAtMs,
+                  endAtMs: input.challenge.endAtMs,
                 }
               : null,
             evidenceType: input.evidenceType,
@@ -824,12 +842,14 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
               email: input.user.email,
               fullName: input.user.fullName,
               role: input.user.role,
+              accountStatus: input.user.accountStatus || 'ACTIVE',
               membershipCategory: input.user.membershipCategory,
               profileImageUrl: input.user.profileImageUrl,
               avatarUrl: input.user.avatarUrl,
             },
           },
         });
+        clearProofDraft(input.user.id);
         updateTask(taskId, {
           stage: 'completed',
           progress: 100,
@@ -846,6 +866,7 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
           }
 
           const res = await executeProofSubmission(taskId, { ...input, operationId });
+          clearProofDraft(input.user.id);
           updateTask(taskId, {
             stage: 'completed',
             progress: 100,
@@ -883,6 +904,7 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
               email: payload.userSnapshot?.email || '',
               fullName: payload.userSnapshot?.fullName || 'Movement Member',
               role: payload.userSnapshot?.role || 'REGISTERED_USER',
+              accountStatus: payload.userSnapshot?.accountStatus || 'ACTIVE',
               membershipCategory: payload.userSnapshot?.membershipCategory,
               profileImageUrl: payload.userSnapshot?.profileImageUrl,
               avatarUrl: payload.userSnapshot?.avatarUrl,
@@ -976,6 +998,7 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
               email: payload.userSnapshot?.email || '',
               fullName: payload.userSnapshot?.fullName || 'Movement Member',
               role: payload.userSnapshot?.role || 'REGISTERED_USER',
+              accountStatus: payload.userSnapshot?.accountStatus || 'ACTIVE',
               membershipCategory: payload.userSnapshot?.membershipCategory,
               profileImageUrl: payload.userSnapshot?.profileImageUrl,
               avatarUrl: payload.userSnapshot?.avatarUrl,
@@ -1051,6 +1074,63 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
           ok: false,
           needsAttention: !offlineFailure,
           error: msg,
+        };
+      }
+    });
+
+    registerQueueProcessor('mark_notification_read', async (item: StoredQueueItem) => {
+      const payload = item.payload || {};
+      try {
+        if (payload.markAll) {
+          await markAllNotificationsReadInFirestore(
+            payload.userId || item.uid,
+            payload.firebaseUid,
+            true
+          );
+          await api.markAllNotificationsRead().catch(() => {});
+        } else if (payload.notificationId) {
+          await markNotificationReadInFirestore(
+            payload.notificationId,
+            payload.userId || item.uid,
+            Boolean(payload.isBroadcast),
+            true
+          );
+          await api.markNotificationRead(payload.notificationId).catch(() => {});
+        }
+        return { ok: true };
+      } catch (err: any) {
+        return {
+          ok: false,
+          needsAttention: !isOfflineOrNetworkFailure(err),
+          error: err?.message || 'Failed to sync notification read status.',
+        };
+      }
+    });
+
+    registerQueueProcessor('profile_update', async (item: StoredQueueItem) => {
+      const payload = item.payload || {};
+      const targetUid = auth?.currentUser?.uid || item.uid;
+      if (!targetUid || !payload.updates) {
+        return { ok: false, needsAttention: true, error: 'Missing profile update payload.' };
+      }
+      try {
+        await updateUserProfileFieldsInFirestore(
+          targetUid,
+          payload.updates,
+          activeAuthUserRef.current && activeAuthUserRef.current.id === targetUid
+            ? activeAuthUserRef.current
+            : undefined
+        );
+        clearProfileDraft(targetUid);
+        invalidateFirestoreCache('userDoc_' + targetUid);
+        invalidateFirestoreCache('registeredUsers');
+        void refreshUserRef.current(true);
+        return { ok: true };
+      } catch (err: any) {
+        return {
+          ok: false,
+          needsAttention: !isOfflineOrNetworkFailure(err),
+          error: err?.message || 'Failed to sync saved profile changes.',
         };
       }
     });

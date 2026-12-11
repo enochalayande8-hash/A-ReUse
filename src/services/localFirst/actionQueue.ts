@@ -35,6 +35,37 @@ export interface ConnectPostDraft {
   updatedAt: string;
 }
 
+export interface ProfileEditDraft {
+  uid: string;
+  fullName: string;
+  bio: string;
+  nationality: string;
+  countryOfResidence: string;
+  stateRegion: string;
+  cityTown: string;
+  gender: string;
+  ageRange: string;
+  dateOfBirth: string;
+  institutionName: string;
+  institutionCountry: string;
+  environmentalInterests: string[];
+  preferredLanguage: string;
+  socialLinks: {
+    instagram?: string;
+    facebook?: string;
+    linkedin?: string;
+    other?: string;
+  };
+  profilePrivacy: {
+    showDateOfBirthPublicly?: boolean;
+    showAgeRangePublicly?: boolean;
+    showLocationPublicly?: boolean;
+    showInstitutionPublicly?: boolean;
+    showSocialLinksPublicly?: boolean;
+  };
+  updatedAt: string;
+}
+
 export type QueueProcessor = (item: StoredQueueItem) => Promise<{
   ok: boolean;
   needsAttention?: boolean;
@@ -43,12 +74,14 @@ export type QueueProcessor = (item: StoredQueueItem) => Promise<{
 
 const PROOF_DRAFT_KEY_PREFIX = 'areuse_draft_proof_v1_';
 const CONNECT_DRAFT_KEY_PREFIX = 'areuse_draft_connect_v1_';
+const PROFILE_DRAFT_KEY_PREFIX = 'areuse_draft_profile_v1_';
 const MAX_DRAFT_IMAGE_CHARS = 350 * 1024;
 const MAX_QUEUE_IMAGE_CHARS = 1800 * 1024;
 
 const processors = new Map<QueuedActionKind, QueueProcessor>();
 const queueListeners = new Set<() => void>();
 const transientVideoFilesByOp = new Map<string, File>();
+const inFlightOperationIds = new Set<string>();
 
 let flushInFlight: Promise<number> | null = null;
 let reconnectRegistered = false;
@@ -152,6 +185,34 @@ export function readConnectDraft(uid?: string | null): ConnectPostDraft | null {
 export function clearConnectDraft(uid?: string | null): void {
   if (!uid) return;
   removeSafeKey(`${CONNECT_DRAFT_KEY_PREFIX}${uid}`);
+}
+
+export function saveProfileDraft(draft: Omit<ProfileEditDraft, 'updatedAt'>): void {
+  if (!draft.uid) return;
+  const record: ProfileEditDraft = {
+    ...draft,
+    updatedAt: new Date().toISOString(),
+  };
+  writeSafeJson(`${PROFILE_DRAFT_KEY_PREFIX}${draft.uid}`, record);
+}
+
+export function readProfileDraft(uid?: string | null): ProfileEditDraft | null {
+  if (!uid) return null;
+  const draft = readSafeJson<ProfileEditDraft>(`${PROFILE_DRAFT_KEY_PREFIX}${uid}`);
+  if (!draft || draft.uid !== uid) return null;
+  return draft;
+}
+
+export function clearProfileDraft(uid?: string | null): void {
+  if (!uid) return;
+  removeSafeKey(`${PROFILE_DRAFT_KEY_PREFIX}${uid}`);
+}
+
+export function clearUserDrafts(uid?: string | null): void {
+  if (!uid) return;
+  clearProofDraft(uid);
+  clearConnectDraft(uid);
+  clearProfileDraft(uid);
 }
 
 // ---------------------------------------------------------------------------
@@ -274,6 +335,9 @@ export function subscribeActionQueue(listener: () => void): () => void {
 }
 
 export async function processSingleQueuedAction(item: StoredQueueItem): Promise<boolean> {
+  if (item.status === 'SUBMITTED') return true;
+  if (inFlightOperationIds.has(item.operationId)) return false;
+
   const processor = processors.get(item.kind);
   if (!processor) return false;
 
@@ -291,6 +355,7 @@ export async function processSingleQueuedAction(item: StoredQueueItem): Promise<
     return false;
   }
 
+  inFlightOperationIds.add(item.operationId);
   await updateQueuedActionStatus(item.operationId, 'UPLOADING', {
     incrementAttempt: true,
     lastError: '',
@@ -326,6 +391,8 @@ export async function processSingleQueuedAction(item: StoredQueueItem): Promise<
       nextRetryAt: Date.now() + backoffMs,
     });
     return false;
+  } finally {
+    inFlightOperationIds.delete(item.operationId);
   }
 }
 

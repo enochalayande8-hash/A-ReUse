@@ -129,6 +129,7 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
   const [queuedConnectItems, setQueuedConnectItems] = useState<StoredQueueItem[]>([]);
   const [retryingPostOpId, setRetryingPostOpId] = useState<string | null>(null);
   const draftHydratedUidRef = useRef<string>('');
+  const justSubmittedRef = useRef<boolean>(false);
 
   const refreshQueuedPosts = (uid?: string | null) => {
     if (!uid) {
@@ -211,9 +212,16 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
   useEffect(() => {
     if (!isAuthenticated || !user?.id || draftHydratedUidRef.current !== user.id) return;
     const hasDraft = Boolean(title.trim() || content.trim() || imagePreview);
+    if (hasDraft) {
+      justSubmittedRef.current = false;
+    } else if (justSubmittedRef.current) {
+      return;
+    }
     const timer = setTimeout(() => {
       if (!hasDraft) {
-        clearConnectDraft(user.id);
+        if (!justSubmittedRef.current) {
+          clearConnectDraft(user.id);
+        }
         return;
       }
       saveConnectDraft({
@@ -407,6 +415,7 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
     setLastSubmittedTaskId(taskId);
 
     // Clear composer & close modal immediately while background compression/upload runs
+    justSubmittedRef.current = true;
     if (videoObjectUrlRef.current) {
       URL.revokeObjectURL(videoObjectUrlRef.current);
       videoObjectUrlRef.current = null;
@@ -421,7 +430,6 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
     setVideoSizeMb(null);
     setMediaAttachmentType('none');
     setShowCreateModal(false);
-    clearConnectDraft(user.id);
     setSuccessMsg(
       !isDeviceOnline()
         ? 'Post saved offline — it will publish to Connect automatically once connected.'

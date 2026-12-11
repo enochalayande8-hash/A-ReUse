@@ -481,6 +481,16 @@ export const registerMessagingServiceWorker = async (): Promise<ServiceWorkerReg
   return swRegistrationPromise;
 };
 
+export const registerAppShellServiceWorker = async (): Promise<ServiceWorkerRegistration | null> => {
+  if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
+    return null;
+  }
+  if (isEmbeddedIframe() || window.isSecureContext === false) {
+    return null;
+  }
+  return registerMessagingServiceWorker().catch(() => null);
+};
+
 const getMessagingInstance = async (): Promise<Messaging | null> => {
   if (!app || typeof window === 'undefined') return null;
   try {

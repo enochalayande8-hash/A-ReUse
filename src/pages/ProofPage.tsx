@@ -145,6 +145,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
   const [queuedProofItems, setQueuedProofItems] = useState<StoredQueueItem[]>([]);
   const [retryingOpId, setRetryingOpId] = useState<string | null>(null);
   const draftHydratedUidRef = useRef<string>('');
+  const justSubmittedRef = useRef<boolean>(false);
   const ecoFact = getDailyEnvironmentalFact(1);
 
   const refreshQueueList = (uid?: string | null) => {
@@ -225,9 +226,16 @@ export const ProofPage: React.FC<ProofPageProps> = ({
         filePreview ||
         (submissionCategory === 'CHALLENGE' && selectedChallengeId)
     );
+    if (hasContent) {
+      justSubmittedRef.current = false;
+    } else if (justSubmittedRef.current) {
+      return;
+    }
     const timer = setTimeout(() => {
       if (!hasContent) {
-        clearProofDraft(user.id);
+        if (!justSubmittedRef.current) {
+          clearProofDraft(user.id);
+        }
         return;
       }
       saveProofDraft({
@@ -484,6 +492,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
     });
     setLastSubmittedTaskId(taskId);
 
+    justSubmittedRef.current = true;
     if (videoObjectUrlRef.current) {
       URL.revokeObjectURL(videoObjectUrlRef.current);
       videoObjectUrlRef.current = null;
@@ -496,7 +505,6 @@ export const ProofPage: React.FC<ProofPageProps> = ({
     setVideoFile(null);
     setVideoSizeMb(null);
     setIsLoading(false);
-    clearProofDraft(user.id);
     onClearPreselectedChallenge?.();
     setSuccessMsg(
       !isDeviceOnline()

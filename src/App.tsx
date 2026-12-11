@@ -533,6 +533,7 @@ const MainContent: React.FC = () => {
         return;
       }
 
+      const userSnap = readUserSnapshot(requestUid);
       if (hydratedSnapshotUidRef.current !== requestUid) {
         hydratedSnapshotUidRef.current = requestUid;
         userFetchInFlightRef.current = null;
@@ -543,7 +544,6 @@ const MainContent: React.FC = () => {
         invalidateFirestoreCache('peerReviewQueue_');
         invalidateFirestoreCache('adminSubmissions');
         invalidateFirestoreCache('adminCheck_');
-        const userSnap = readUserSnapshot(requestUid);
         setUserSubmissions(
           userSnap && Array.isArray(userSnap.userSubmissions) ? userSnap.userSubmissions : []
         );

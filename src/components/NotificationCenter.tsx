@@ -10,11 +10,15 @@ import {
 import { mergeAndSortNotifications } from '../utils/notificationUtils';
 import { useAuth } from '../services/auth/AuthContext';
 import {
+  enqueueOfflineAction,
   getCachedCategory,
+  getUserActionQueue,
   isDeviceOnline,
   setCachedCategory,
   shouldFetchCategory,
+  subscribeActionQueue,
 } from '../services/localFirst';
+import { isOfflineOrNetworkFailure } from '../services/background/BackgroundTasksContext';
 import {
   requestAndRegisterPushNotifications,
   subscribeForegroundPushMessages,
@@ -99,6 +103,16 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
   isOpenRef.current = isOpen;
   const activeUidRef = useRef<string>(user?.id || user?.firebaseUid || '');
   activeUidRef.current = isAuthenticated ? user?.id || user?.firebaseUid || '' : '';
+  const pendingReadStateRef = useRef<{ markAll: boolean; ids: Set<string> }>({
+    markAll: false,
+    ids: new Set(),
+  });
+
+  const applyPendingReadOverlay = useCallback((items: AppNotification[]): AppNotification[] => {
+    const { markAll, ids } = pendingReadStateRef.current;
+    if (!markAll && ids.size === 0) return items;
+    return items.map((n) => (markAll || ids.has(n.id) ? { ...n, read: true } : n));
+  }, []);
 
   const refreshDiagnostics = useCallback(() => {
     setPushDiagnostics(getPushDiagnostics());
@@ -135,7 +149,9 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
 
   const mergeAndEmitNotifications = useCallback(
     (allowOsAlert: boolean) => {
-      const combined = mergeAndSortNotifications(fsListRef.current, apiListRef.current);
+      const combined = applyPendingReadOverlay(
+        mergeAndSortNotifications(fsListRef.current, apiListRef.current)
+      );
 
       setNotifications(combined);
       const unreadCount = combined.filter((n) => !n.read).length;
@@ -266,6 +282,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
     lastBackgroundSyncAtRef.current = 0;
     setPhoneTestMessage(null);
 
+    pendingReadStateRef.current = { markAll: false, ids: new Set() };
     const requestUid = isAuthenticated ? user?.id || user?.firebaseUid || '' : '';
     if (!requestUid) {
       setNotifications([]);
@@ -273,8 +290,25 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
       return;
     }
 
+    const syncPendingReadStateFromQueue = async () => {
+      const qItems = await getUserActionQueue(requestUid).catch(() => []);
+      const ids = new Set<string>();
+      let markAll = false;
+      for (const item of qItems) {
+        if (item.kind !== 'mark_notification_read' || item.status === 'SUBMITTED') continue;
+        if (item.payload?.markAll) markAll = true;
+        if (item.payload?.notificationId) ids.add(String(item.payload.notificationId));
+      }
+      pendingReadStateRef.current = { markAll, ids };
+    };
+
     let cancelled = false;
+    const unsubQueue = subscribeActionQueue(() => {
+      void syncPendingReadStateFromQueue();
+    });
+
     void (async () => {
+      await syncPendingReadStateFromQueue();
       const cachedNotifs = await getCachedCategory<AppNotification[]>('notifications', {
         uid: requestUid,
         allowExpired: true,
@@ -283,10 +317,11 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
       if (cancelled || activeUidRef.current !== requestUid) return;
 
       if (cachedNotifs?.data && cachedNotifs.data.length > 0) {
-        fsListRef.current = cachedNotifs.data;
-        setNotifications(cachedNotifs.data);
-        onUnreadCountChange?.(cachedNotifs.data.filter((n) => !n.read).length);
-        cachedNotifs.data.forEach((n) => {
+        const overlaid = applyPendingReadOverlay(cachedNotifs.data);
+        fsListRef.current = overlaid;
+        setNotifications(overlaid);
+        onUnreadCountChange?.(overlaid.filter((n) => !n.read).length);
+        overlaid.forEach((n) => {
           if (n.id) markOsNotifShown(n.id);
         });
         initialSyncDoneRef.current = true;
@@ -352,6 +387,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
 
     return () => {
       cancelled = true;
+      unsubQueue();
       unsubscribePush();
       if (typeof window !== 'undefined') {
         window.removeEventListener('areuse:notifications-changed', handleLocalNotificationMutation);
@@ -359,7 +395,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
         document.removeEventListener('visibilitychange', handleForegroundFocus);
       }
     };
-  }, [user?.id, user?.firebaseUid, isAuthenticated, loadNotifications, onUnreadCountChange, refreshDiagnostics]);
+  }, [user?.id, user?.firebaseUid, isAuthenticated, loadNotifications, onUnreadCountChange, refreshDiagnostics, applyPendingReadOverlay]);
 
   // Attach live Firestore notification listeners ONLY while the notification drawer is open
   useEffect(() => {
@@ -445,17 +481,48 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
   const handleMarkAsRead = async (id: string, linkTab?: string) => {
     const targetNotif = notifications.find((n) => n.id === id);
     const updatedList = notifications.map((n) => (n.id === id ? { ...n, read: true } : n));
+    pendingReadStateRef.current.ids.add(id);
     setNotifications(updatedList);
     if (activeUidRef.current) {
       void setCachedCategory('notifications', updatedList, { uid: activeUidRef.current }).catch(() => {});
     }
 
-    try {
-      const readerId = user?.id || user?.firebaseUid;
-      await markNotificationReadInFirestore(id, readerId, targetNotif?.userId === 'ALL');
-      api.markNotificationRead(id).catch(() => {});
-    } catch {
-      // optimistic update
+    const readerId = user?.id || user?.firebaseUid;
+    if (readerId) {
+      if (!isDeviceOnline()) {
+        void enqueueOfflineAction({
+          operationId: `notif_read_${readerId}_${id}`,
+          uid: readerId,
+          kind: 'mark_notification_read',
+          title: 'Mark Notification Read',
+          status: 'WAITING_FOR_CONNECTION',
+          payload: {
+            notificationId: id,
+            userId: readerId,
+            isBroadcast: targetNotif?.userId === 'ALL',
+          },
+        }).catch(() => {});
+      } else {
+        try {
+          await markNotificationReadInFirestore(id, readerId, targetNotif?.userId === 'ALL', true);
+          api.markNotificationRead(id).catch(() => {});
+        } catch (err) {
+          if (isOfflineOrNetworkFailure(err)) {
+            void enqueueOfflineAction({
+              operationId: `notif_read_${readerId}_${id}`,
+              uid: readerId,
+              kind: 'mark_notification_read',
+              title: 'Mark Notification Read',
+              status: 'WAITING_FOR_CONNECTION',
+              payload: {
+                notificationId: id,
+                userId: readerId,
+                isBroadcast: targetNotif?.userId === 'ALL',
+              },
+            }).catch(() => {});
+          }
+        }
+      }
     }
 
     const newUnread = updatedList.filter((n) => !n.read).length;
@@ -470,19 +537,48 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
   // Mark all as read
   const handleMarkAllAsRead = async () => {
     const updatedList = notifications.map((n) => ({ ...n, read: true }));
+    pendingReadStateRef.current.markAll = true;
     setNotifications(updatedList);
     if (onUnreadCountChange) onUnreadCountChange(0);
     if (activeUidRef.current) {
       void setCachedCategory('notifications', updatedList, { uid: activeUidRef.current }).catch(() => {});
     }
 
-    try {
-      if (user?.id) {
-        await markAllNotificationsReadInFirestore(user.id, user.firebaseUid);
+    if (user?.id) {
+      if (!isDeviceOnline()) {
+        void enqueueOfflineAction({
+          operationId: `notif_read_all_${user.id}`,
+          uid: user.id,
+          kind: 'mark_notification_read',
+          title: 'Mark All Notifications Read',
+          status: 'WAITING_FOR_CONNECTION',
+          payload: {
+            markAll: true,
+            userId: user.id,
+            firebaseUid: user.firebaseUid,
+          },
+        }).catch(() => {});
+      } else {
+        try {
+          await markAllNotificationsReadInFirestore(user.id, user.firebaseUid, true);
+          await api.markAllNotificationsRead().catch(() => {});
+        } catch (err) {
+          if (isOfflineOrNetworkFailure(err)) {
+            void enqueueOfflineAction({
+              operationId: `notif_read_all_${user.id}`,
+              uid: user.id,
+              kind: 'mark_notification_read',
+              title: 'Mark All Notifications Read',
+              status: 'WAITING_FOR_CONNECTION',
+              payload: {
+                markAll: true,
+                userId: user.id,
+                firebaseUid: user.firebaseUid,
+              },
+            }).catch(() => {});
+          }
+        }
       }
-      await api.markAllNotificationsRead().catch(() => {});
-    } catch {
-      // optimistic
     }
   };
 

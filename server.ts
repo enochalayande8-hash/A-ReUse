@@ -2132,7 +2132,27 @@ async function startServer() {
         submissionCategory,
         challengeId,
         challengeTitle,
+        operationId,
       } = req.body;
+
+      const cleanOperationId =
+        typeof operationId === 'string'
+          ? operationId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80)
+          : '';
+      if (cleanOperationId) {
+        const existingSubmission = db.submissions.find(
+          (s: any) =>
+            s.userId === user.id &&
+            (s.operationId === cleanOperationId || s.id === cleanOperationId || s.id === `proof_${cleanOperationId}`)
+        );
+        if (existingSubmission) {
+          return res.status(200).json({
+            submission: existingSubmission,
+            deduplicated: true,
+            message: 'Proof already received and queued for verification.',
+          });
+        }
+      }
 
       if (!actionType || !description || (!evidenceUrl && !proofImageUrl && !videoUrl)) {
         return res.status(400).json({ error: 'Action type, description, and evidence photo/video are required.' });
@@ -2241,8 +2261,14 @@ async function startServer() {
 
       const peerEnabled = isChallengeSubmission ? Boolean(linkedChallenge?.peerReviewEnabled) : true;
       const userAvatar = user.profileImageUrl || user.avatarUrl || '';
+      const deterministicSubId = cleanOperationId
+        ? cleanOperationId.startsWith('sub_') || cleanOperationId.startsWith('proof_')
+          ? cleanOperationId
+          : `proof_${cleanOperationId}`
+        : 'proof_' + crypto.randomUUID();
       const newSubmission: DbSchema['submissions'][0] = {
-        id: 'proof_' + crypto.randomUUID(),
+        id: deterministicSubId,
+        ...(cleanOperationId ? { operationId: cleanOperationId } : {}),
         userId: user.id,
         userName: user.fullName,
         userEmail: user.email,
@@ -4141,7 +4167,7 @@ async function startServer() {
 
   app.post('/api/community/posts', requireAuth, (req, res) => {
     const user = (req as any).user as DbSchema['users'][0];
-    const { title, content, category, imageUrl, videoUrl, mediaType, userMembershipCategory, achievementKey } = req.body;
+    const { title, content, category, imageUrl, videoUrl, mediaType, userMembershipCategory, achievementKey, operationId } = req.body;
 
     if (!title || !content) {
       return res.status(400).json({ error: 'Title and content are required.' });
@@ -4156,6 +4182,25 @@ async function startServer() {
       });
     }
 
+    const cleanOperationId =
+      typeof operationId === 'string'
+        ? operationId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80)
+        : '';
+    if (cleanOperationId) {
+      const existingByOp = db.communityPosts.find(
+        (p: any) =>
+          p.userId === user.id &&
+          (p.operationId === cleanOperationId || p.id === cleanOperationId || p.id === `post_${cleanOperationId}`)
+      );
+      if (existingByOp) {
+        return res.status(200).json({
+          post: existingByOp,
+          deduplicated: true,
+          message: 'Post already shared to the movement!',
+        });
+      }
+    }
+
     if (achievementKey && typeof achievementKey === 'string') {
       const existingAch = db.communityPosts.find(
         (p: any) => p.userId === user.id && p.achievementKey === achievementKey
@@ -4167,9 +4212,15 @@ async function startServer() {
 
     const resolvedMediaType = mediaType || (videoUrl ? 'video' : imageUrl ? 'image' : undefined);
     const resolvedCategory = user.membershipCategory || userMembershipCategory;
+    const deterministicPostId = cleanOperationId
+      ? cleanOperationId.startsWith('post_')
+        ? cleanOperationId
+        : `post_${cleanOperationId}`
+      : 'post_' + crypto.randomUUID();
 
     const newPost: DbSchema['communityPosts'][0] = {
-      id: 'post_' + crypto.randomUUID(),
+      id: deterministicPostId,
+      ...(cleanOperationId ? { operationId: cleanOperationId } : {}),
       userId: user.id,
       userName: user.fullName,
       userRole: user.role,
