@@ -4,7 +4,24 @@ import {
   PeerReviewVote,
   ProofSubmission,
 } from '../types';
-import { isChallengeActive, isMasterChallenge } from './challengeUtils';
+import {
+  getMasterContainerId,
+  isAnyMasterScopeChallenge,
+  isChallengeActive,
+} from './challengeUtils';
+
+export function getSubmissionMasterContainerId(
+  sub: Partial<ProofSubmission>,
+  challengeMap?: Map<string, Challenge>
+): string {
+  if (sub.masterContainerId) return sub.masterContainerId;
+  if (sub.parentMasterChallengeId) return sub.parentMasterChallengeId;
+  if (sub.challengeId && challengeMap) {
+    const ch = challengeMap.get(sub.challengeId);
+    if (ch) return getMasterContainerId(ch);
+  }
+  return '';
+}
 
 export const STANDARD_PEER_REVIEWS = 5;
 export const AVAILABILITY_WAIT_HOURS = 6;
@@ -296,7 +313,11 @@ export function selectEligiblePeerReviewChallengeIds(params: {
       }
       continue;
     }
-    if (isChallengeActive(ch, nowMs) || heldObligationChallengeIds.has(ch.id)) {
+    const parentMaster = ch.parentMasterChallengeId
+      ? challengeMap.get(ch.parentMasterChallengeId)
+      : null;
+    const isParentActive = !parentMaster || isChallengeActive(parentMaster, nowMs);
+    if ((isChallengeActive(ch, nowMs) && isParentActive) || heldObligationChallengeIds.has(ch.id)) {
       eligibleSet.add(ch.id);
     }
   }
@@ -399,8 +420,12 @@ export function filterAndSortPeerReviewCandidates(params: PeerReviewFilterParams
         if (challengeIdFilter && s.challengeId !== challengeIdFilter) return false;
         if (!eligibleChallengeSet.has(s.challengeId)) return false;
 
-        if (isMasterChallenge(ch) || s.isMasterChallenge === true) {
-          const myReg = myMasterRegByChallenge.get(s.challengeId);
+        const containerId = getSubmissionMasterContainerId(s, challengeMap);
+        const isMasterScope =
+          Boolean(containerId) || isAnyMasterScopeChallenge(ch) || s.isMasterChallenge === true;
+        if (isMasterScope) {
+          const regKey = containerId || s.challengeId;
+          const myReg = myMasterRegByChallenge.get(regKey);
           if (!myReg || !s.masterGroupId || myReg.groupRecordId === s.masterGroupId) {
             return false;
           }

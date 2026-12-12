@@ -1,7 +1,8 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Challenge,
   MasterChallengeRegistration,
+  MasterGroupScoreboardEntry,
   PeerReviewDecision,
   PeerReviewQueueItem,
   ProofSubmission,
@@ -28,6 +29,10 @@ import {
   getChallengeStartMs,
   getChallengeExpirationMs,
   isMasterChallenge,
+  isMasterHostedChildChallenge,
+  isAnyMasterScopeChallenge,
+  getMasterContainerId,
+  canParticipateOrSubmitChallenge,
   isUserEligibleForChallenge,
   formatEligibleCategoriesLabel,
   getChallengeButtonState,
@@ -57,11 +62,14 @@ import {
   KeyRound,
   ShieldCheck,
   WifiOff,
+  Users,
 } from 'lucide-react';
+import { readSafeJson, writeSafeJson } from '../services/firebase/safeStorage';
 import {
   getCachedCategory,
   isDeviceOnline,
   markCategoryStale,
+  setCachedCategory,
   shouldFetchCategory,
   subscribeSyncStatus,
 } from '../services/localFirst';
@@ -70,6 +78,7 @@ interface ChallengePageProps {
   challenges?: Challenge[];
   userSubmissions?: ProofSubmission[];
   masterRegistrations?: MasterChallengeRegistration[];
+  masterGroupScoreboards?: Record<string, MasterGroupScoreboardEntry[]>;
   isDataUnavailable?: boolean;
   isActive?: boolean;
   focusedChallengeId?: string | null;
@@ -83,13 +92,26 @@ interface ChallengePageProps {
   onClearFocusPeerReview?: () => void;
 }
 
-const FALLBACK_CHECK_COOLDOWN_MS = 5 * 60 * 1000;
+const FALLBACK_CHECK_COOLDOWN_MS = 15 * 60 * 1000;
 const lastFallbackCheckByUid = new Map<string, number>();
+
+function getLastFallbackCheckMs(uid: string): number {
+  const mem = lastFallbackCheckByUid.get(uid) || 0;
+  const saved = readSafeJson<{ checkedAt?: number }>(`areuse_fallback_check_v1_${uid}`);
+  const disk = typeof saved?.checkedAt === 'number' ? saved.checkedAt : 0;
+  return Math.max(mem, disk);
+}
+
+function recordLastFallbackCheckMs(uid: string, ts: number): void {
+  lastFallbackCheckByUid.set(uid, ts);
+  writeSafeJson(`areuse_fallback_check_v1_${uid}`, { checkedAt: ts });
+}
 
 export const ChallengePage: React.FC<ChallengePageProps> = ({
   challenges = [],
   userSubmissions = [],
   masterRegistrations: propMasterRegistrations,
+  masterGroupScoreboards = {},
   isDataUnavailable = false,
   isActive = true,
   focusedChallengeId = null,
@@ -103,7 +125,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
   onClearFocusPeerReview,
 }) => {
   const { user, isAuthenticated, isAdmin, isTopAdmin, refreshUser } = useAuth();
-  const safeChallenges = Array.isArray(challenges) ? challenges : [];
+  const safeChallenges = useMemo(() => (Array.isArray(challenges) ? challenges : []), [challenges]);
   const challengesRef = useRef<Challenge[]>(safeChallenges);
   challengesRef.current = safeChallenges;
   const userSubmissionsRef = useRef<ProofSubmission[]>(
@@ -118,14 +140,30 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
   refreshUserRef.current = refreshUser;
   const onChallengeDataUpdatedRef = useRef(onChallengeDataUpdated);
   onChallengeDataUpdatedRef.current = onChallengeDataUpdated;
-  // Feature 5: Expired challenges (>7 days) automatically disappear from active challenges view
-  const activeChallenges = safeChallenges.filter((c) => isChallengeActive(c));
-  const upcomingMasterChallenges = safeChallenges.filter(
-    (c) => isMasterChallenge(c) && isChallengeUpcoming(c)
+  // Feature 5: Expired challenges automatically disappear from active challenges view; hosted children require an active parent Master Container
+  const activeChallenges = useMemo(
+    () =>
+      safeChallenges.filter((c) => {
+        if (!isChallengeActive(c)) return false;
+        if (isMasterHostedChildChallenge(c)) {
+          const parent = safeChallenges.find((p) => p.id === getMasterContainerId(c));
+          return canParticipateOrSubmitChallenge(c, parent).allowed;
+        }
+        return true;
+      }),
+    [safeChallenges]
+  );
+  const topLevelActiveChallenges = useMemo(
+    () => activeChallenges.filter((c) => !isMasterHostedChildChallenge(c)),
+    [activeChallenges]
+  );
+  const upcomingMasterChallenges = useMemo(
+    () => safeChallenges.filter((c) => isMasterChallenge(c) && isChallengeUpcoming(c)),
+    [safeChallenges]
   );
 
   const [selectedChallengeId, setSelectedChallengeId] = useState<string | null>(
-    activeChallenges.length > 0 ? activeChallenges[0].id : null
+    topLevelActiveChallenges[0]?.id || activeChallenges[0]?.id || null
   );
   const [eligibilityError, setEligibilityError] = useState<string | null>(null);
   const [pendingNoticeChallenge, setPendingNoticeChallenge] = useState<Challenge | null>(null);
@@ -186,17 +224,42 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
   }, [user?.id, isAuthenticated]);
 
   const selectedChallenge =
-    activeChallenges.find((c) => c.id === selectedChallengeId) || activeChallenges[0] || null;
-  const isSelectedMaster = isMasterChallenge(selectedChallenge);
-  const selectedMasterReg =
-    isSelectedMaster && selectedChallenge
-      ? masterRegs.find((r) => r.challengeId === selectedChallenge.id) || null
+    activeChallenges.find((c) => c.id === selectedChallengeId) ||
+    topLevelActiveChallenges[0] ||
+    activeChallenges[0] ||
+    null;
+  const isSelectedMasterContainer = isMasterChallenge(selectedChallenge);
+  const isSelectedMasterChild = isMasterHostedChildChallenge(selectedChallenge);
+  const isSelectedMasterScope = isAnyMasterScopeChallenge(selectedChallenge);
+  const selectedMasterContainerId = getMasterContainerId(selectedChallenge);
+  const parentMasterForSelected =
+    isSelectedMasterChild && selectedMasterContainerId
+      ? safeChallenges.find((c) => c.id === selectedMasterContainerId) || null
       : null;
+  const selectedMasterReg =
+    isSelectedMasterScope && selectedMasterContainerId
+      ? masterRegs.find((r) => r.challengeId === selectedMasterContainerId) || null
+      : null;
+  const hostedChildChallenges = isSelectedMasterContainer && selectedChallenge
+    ? safeChallenges
+        .filter((c) => c.parentMasterChallengeId === selectedChallenge.id)
+        .sort((a, b) => {
+          const rank = (ch: Challenge) =>
+            isChallengeActive(ch) ? 0 : isChallengeUpcoming(ch) ? 1 : 2;
+          const rDiff = rank(a) - rank(b);
+          if (rDiff !== 0) return rDiff;
+          return getChallengeStartMs(a) - getChallengeStartMs(b);
+        })
+    : [];
+  const selectedMasterGroupScoreboard = isSelectedMasterContainer && selectedChallenge
+    ? masterGroupScoreboards[selectedChallenge.id] || []
+    : [];
   const selectedChallengeCta = getChallengeButtonState(
     selectedChallenge,
     user,
     userSubmissions,
-    obligations
+    obligations,
+    parentMasterForSelected
   );
   const hasApprovedForSelectedChallenge = Boolean(
     selectedChallenge &&
@@ -249,15 +312,29 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
       }
 
       if (!isDeviceOnline()) {
-        const cachedPeer = await getCachedCategory<{ assignments?: PeerReviewQueueItem[]; obligations?: Record<string, { completed: number; required: number; challengeTitle: string }> }>('peerQueueItems', {
-          uid: user.id,
-          allowExpired: true,
-        }).catch(() => null);
+        const [cachedPeer, cachedObligations] = await Promise.all([
+          getCachedCategory<PeerReviewQueueItem[] | { assignments?: PeerReviewQueueItem[]; obligations?: Record<string, { completed: number; required: number; challengeTitle: string }> }>('peerQueueItems', {
+            uid: user.id,
+            allowExpired: true,
+          }).catch(() => null),
+          getCachedCategory<Record<string, { completed: number; required: number; challengeTitle: string }>>(
+            'peerObligations',
+            {
+              uid: user.id,
+              allowExpired: true,
+            }
+          ).catch(() => null),
+        ]);
         if (cachedPeer?.data && Array.isArray((cachedPeer.data as any).assignments)) {
           setQueueItems((cachedPeer.data as any).assignments);
-          setObligations((cachedPeer.data as any).obligations || {});
+          setObligations(
+            (cachedPeer.data as any).obligations || cachedObligations?.data || {}
+          );
         } else if (Array.isArray(cachedPeer?.data)) {
-          setQueueItems(cachedPeer.data as any);
+          setQueueItems(cachedPeer.data);
+          if (cachedObligations?.data) {
+            setObligations(cachedObligations.data);
+          }
         }
         return;
       }
@@ -272,7 +349,8 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
               requestUid,
               undefined,
               user.email,
-              challengesRef.current
+              challengesRef.current,
+              force
             ).catch(() => null),
           ]);
           if (activeUserIdRef.current !== requestUid) {
@@ -362,11 +440,11 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
             );
           }
 
-          // Trigger background 6-hour wait start / release / fallback evaluation with cooldown
+          // Trigger background 6-hour wait start / release / fallback evaluation with persisted cooldown
           if (Object.keys(mergedObligations).length > 0 || mySubs.some((s) => s.peerReviewEnabled)) {
-            const lastCheck = lastFallbackCheckByUid.get(user.id) || 0;
+            const lastCheck = getLastFallbackCheckMs(user.id);
             if (Date.now() - lastCheck >= FALLBACK_CHECK_COOLDOWN_MS) {
-              lastFallbackCheckByUid.set(user.id, Date.now());
+              recordLastFallbackCheckMs(user.id, Date.now());
               api
                 .checkPeerReviewFallback()
                 .then((fbRes) => {
@@ -386,6 +464,10 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
             setQueueItems(sortedMerged);
             setObligations(mergedObligations);
             setAvailabilityWaits(waitMap);
+            void Promise.all([
+              setCachedCategory('peerQueueItems', sortedMerged, { uid: user.id }),
+              setCachedCategory('peerObligations', mergedObligations, { uid: user.id }),
+            ]).catch(() => {});
           }
           lastQueueLoadAtRef.current = Date.now();
         } catch (err) {
@@ -426,9 +508,9 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
       activeChallenges.length > 0 &&
       !activeChallenges.some((c) => c.id === selectedChallengeId)
     ) {
-      setSelectedChallengeId(activeChallenges[0].id);
+      setSelectedChallengeId(topLevelActiveChallenges[0]?.id || activeChallenges[0].id);
     }
-  }, [focusedChallengeId, activeChallenges, selectedChallengeId, onClearFocusedChallenge]);
+  }, [focusedChallengeId, activeChallenges, topLevelActiveChallenges, selectedChallengeId, onClearFocusedChallenge]);
 
   const scrollToPeerReview = useCallback(() => {
     peerReviewSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -455,7 +537,8 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
 
   const handleJoinMasterChallenge = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (!selectedChallenge || !isMasterChallenge(selectedChallenge)) return;
+    const containerId = getMasterContainerId(selectedChallenge);
+    if (!selectedChallenge || !isAnyMasterScopeChallenge(selectedChallenge) || !containerId) return;
     setEligibilityError(null);
     setGroupJoinError(null);
     setGroupJoinSuccess(null);
@@ -464,7 +547,8 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
       setGroupJoinError('Please sign in to register with a Secret Group ID.');
       return;
     }
-    if (!isUserEligibleForChallenge(user, selectedChallenge)) {
+    const eligibilityTarget = parentMasterForSelected || selectedChallenge;
+    if (!isUserEligibleForChallenge(user, eligibilityTarget)) {
       setEligibilityError(INELIGIBLE_CHALLENGE_MESSAGE);
       return;
     }
@@ -476,7 +560,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
 
     setIsJoiningGroup(true);
     try {
-      const res = await api.registerForMasterChallenge(selectedChallenge.id, trimmedCode);
+      const res = await api.registerForMasterChallenge(containerId, trimmedCode);
       if (res?.registration) {
         setMasterRegs((prev) => [
           ...prev.filter((r) => r.challengeId !== res.registration.challengeId),
@@ -485,7 +569,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
         onMasterRegistrationAdded?.(res.registration);
         setGroupCodeInput('');
         setGroupJoinSuccess(
-          `Registered to "${res.registration.groupName}". Your group membership is locked for this Master Challenge.`
+          `Registered to "${res.registration.groupName}". Your group membership is locked and unlocked for all hosted challenges inside this Master Challenge.`
         );
         await markCategoryStale('peerQueueItems', { uid: user.id });
         await loadPeerReviewQueue(true);
@@ -501,20 +585,34 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
   const handleStartChallenge = (challenge: Challenge) => {
     setEligibilityError(null);
     setGroupJoinError(null);
-    if (selectedChallengeCta.action === 'VIEW_STATUS') {
+    const parentMaster = isMasterHostedChildChallenge(challenge)
+      ? safeChallenges.find((c) => c.id === getMasterContainerId(challenge)) || null
+      : null;
+    const challengeCta =
+      challenge.id === selectedChallenge?.id
+        ? selectedChallengeCta
+        : getChallengeButtonState(challenge, user, userSubmissions, obligations, parentMaster);
+
+    if (challengeCta.action === 'VIEW_STATUS') {
       onNavigateToProof();
       return;
     }
-    if (selectedChallengeCta.action === 'COMPLETE_REVIEWS') {
+    if (challengeCta.action === 'COMPLETE_REVIEWS') {
       scrollToPeerReview();
+      return;
+    }
+    const participationCheck = canParticipateOrSubmitChallenge(challenge, parentMaster);
+    if (!participationCheck.allowed) {
+      setEligibilityError(participationCheck.reason || 'This challenge is not open for submissions.');
       return;
     }
     if (isAuthenticated && user && !isUserEligibleForChallenge(user, challenge)) {
       setEligibilityError(INELIGIBLE_CHALLENGE_MESSAGE);
       return;
     }
-    if (isMasterChallenge(challenge) && isAuthenticated && user) {
-      const existingReg = masterRegs.find((r) => r.challengeId === challenge.id);
+    if (isAnyMasterScopeChallenge(challenge) && isAuthenticated && user) {
+      const containerId = getMasterContainerId(challenge);
+      const existingReg = masterRegs.find((r) => r.challengeId === containerId);
       if (!existingReg) {
         setGroupJoinError(
           'Enter and verify your Secret Group ID above before joining or submitting to this Master Challenge.'
@@ -587,7 +685,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
         });
         await loadPeerReviewQueue(true);
         await refreshUser();
-        void api.syncBadges().catch(() => {});
+        void api.syncBadges({ force: true }).catch(() => {});
         onChallengeDataUpdated?.();
       }
     } catch (err: any) {
@@ -671,17 +769,22 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
         />
       ) : (
         <div className="space-y-4">
-          {/* Challenge Selector List */}
+          {/* Challenge Selector List (Top-level campaigns: Master Containers + Standard Challenges) */}
           <div className="space-y-2">
             <h3 className="text-xs font-bold text-[#40281d] uppercase tracking-wider">
-              Active Campaigns ({activeChallenges.length})
+              Active Campaigns ({topLevelActiveChallenges.length})
             </h3>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {activeChallenges.map((c) => {
-                const isSelected = selectedChallenge?.id === c.id;
-                const expiringSoon = isChallengeExpiringSoon(c);
+              {topLevelActiveChallenges.map((c) => {
                 const isMaster = isMasterChallenge(c);
+                const isSelected =
+                  selectedChallenge?.id === c.id ||
+                  (isMaster && isSelectedMasterChild && selectedMasterContainerId === c.id);
+                const expiringSoon = isChallengeExpiringSoon(c);
                 const cardReg = isMaster ? masterRegs.find((r) => r.challengeId === c.id) : null;
+                const hostedChildrenCount = isMaster
+                  ? safeChallenges.filter((child) => child.parentMasterChallengeId === c.id).length
+                  : 0;
                 return (
                   <div
                     key={c.id || Math.random().toString()}
@@ -703,6 +806,17 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                             }`}
                           >
                             Master Challenge
+                          </span>
+                        )}
+                        {hostedChildrenCount > 0 && (
+                          <span
+                            className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                              isSelected
+                                ? 'bg-white/15 text-[#f4df9e]'
+                                : 'bg-[#f4df9e]/70 text-[#5c463b]'
+                            }`}
+                          >
+                            {hostedChildrenCount} Hosted
                           </span>
                         )}
                         <span
@@ -759,15 +873,40 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
           {selectedChallenge && (
             <div className="app-card p-5 sm:p-7 border border-[#eadfce] space-y-5">
               <div>
+                {isSelectedMasterChild && (
+                  <div className="mb-3 p-2.5 rounded-xl bg-[#fbf7ed] border border-[#e8ce82] flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-[11px] font-semibold text-[#5c463b]">
+                      Hosted Challenge inside{' '}
+                      <strong className="text-[#40281d]">
+                        {parentMasterForSelected?.title || selectedChallenge.masterChallengeTitle || 'Master Challenge'}
+                      </strong>
+                    </span>
+                    {parentMasterForSelected && (
+                      <button
+                        type="button"
+                        onClick={() => handleSelectChallenge(parentMasterForSelected.id)}
+                        className="text-[11px] font-bold text-[#8b6508] hover:text-[#40281d] underline cursor-pointer"
+                      >
+                        Back to Master Container
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    {isSelectedMaster && (
+                    {isSelectedMasterContainer && (
                       <span className="px-2.5 py-0.5 rounded-full text-xs font-extrabold uppercase tracking-wider bg-[#40281d] text-[#e2a72e]">
                         Master Challenge
                       </span>
                     )}
+                    {isSelectedMasterChild && (
+                      <span className="px-2.5 py-0.5 rounded-full text-xs font-extrabold uppercase tracking-wider bg-[#40281d] text-[#e2a72e]">
+                        Hosted Master Event
+                      </span>
+                    )}
                     <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-[#f4df9e]/70 text-[#5c463b] border border-[#e8ce82]">
-                      {isSelectedMaster
+                      {isSelectedMasterScope
                         ? `${getChallengeRemainingLabel(selectedChallenge)} • Closes ${new Date(
                             getChallengeExpirationMs(selectedChallenge)
                           ).toLocaleString([], {
@@ -791,10 +930,37 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                   </div>
                 </div>
 
+                {selectedChallenge.coverImageUrl && (
+                  <div className="mb-3 rounded-2xl overflow-hidden border border-[#eadfce] max-h-52">
+                    <img
+                      src={selectedChallenge.coverImageUrl}
+                      alt={selectedChallenge.title}
+                      className="w-full h-44 sm:h-52 object-cover"
+                    />
+                  </div>
+                )}
+
                 <h2 className="font-serif-heading text-xl sm:text-2xl font-bold text-[#40281d] tracking-tight mb-3">
                   {selectedChallenge.title}
                 </h2>
                 <FormattedDescription text={selectedChallenge.description} />
+
+                {Array.isArray(selectedChallenge.objectives) &&
+                  selectedChallenge.objectives.length > 0 && (
+                    <div className="mt-3 p-3 rounded-xl bg-[#fbf7ed] border border-[#eadfce] space-y-1.5">
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-[#40281d]">
+                        Competition Objectives
+                      </div>
+                      <ul className="space-y-1 text-xs text-[#5c463b]">
+                        {selectedChallenge.objectives.map((obj, idx) => (
+                          <li key={idx} className="flex items-start gap-2">
+                            <span className="w-1.5 h-1.5 rounded-full bg-[#e2a72e] mt-1.5 shrink-0" />
+                            <span>{obj}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
               </div>
 
               {/* Rules & Actions */}
@@ -860,7 +1026,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
               </div>
 
               {/* Master Challenge Schedule & Secret Group ID Registration */}
-              {isSelectedMaster && (
+              {isSelectedMasterScope && (
                 <div className="space-y-3 pt-2 border-t border-[#eadfce]">
                   <div className="text-[11px] text-[#5c463b] flex flex-wrap items-center gap-x-4 gap-y-1">
                     <span>
@@ -881,11 +1047,13 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                         minute: '2-digit',
                       })}
                     </span>
-                    {typeof selectedChallenge.masterGroupsCount === 'number' &&
-                      selectedChallenge.masterGroupsCount > 0 && (
+                    {typeof (parentMasterForSelected?.masterGroupsCount ?? selectedChallenge.masterGroupsCount) ===
+                      'number' &&
+                      (parentMasterForSelected?.masterGroupsCount ?? selectedChallenge.masterGroupsCount ?? 0) >
+                        0 && (
                         <span>
                           <strong className="text-[#40281d]">Participating Groups:</strong>{' '}
-                          {selectedChallenge.masterGroupsCount}
+                          {parentMasterForSelected?.masterGroupsCount ?? selectedChallenge.masterGroupsCount}
                         </span>
                       )}
                   </div>
@@ -899,7 +1067,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                             Registered Group: {selectedMasterReg.groupName}
                           </div>
                           <div className="text-[11px] text-[#46705b]">
-                            Locked for this Master Challenge — cannot be switched. Cross-group peer reviews apply automatically.
+                            Locked for this Master Challenge &amp; all hosted challenges inside it — cross-group peer reviews apply automatically.
                           </div>
                         </div>
                       </div>
@@ -913,7 +1081,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                       <KeyRound className="w-4 h-4 text-[#8b6508] shrink-0" />
                       <span>
                         Sign in first, then enter your school, institution, or group{' '}
-                        <strong className="text-[#40281d]">Secret Group ID</strong> to register and participate.
+                        <strong className="text-[#40281d]">Secret Group ID</strong> to unlock this Master Challenge and its hosted challenges.
                       </span>
                     </div>
                   ) : (
@@ -928,7 +1096,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                             Secret Group ID Required to Join
                           </div>
                           <p className="text-[11px] text-[#5c463b] mt-0.5 leading-relaxed">
-                            Enter the Secret Group ID assigned to your school, organization, or group for this Master Challenge. Once verified, your group cannot be changed.
+                            Enter the Secret Group ID assigned to your school, organization, or group. Once verified, your group is locked and unlocks all hosted challenges inside this Master Challenge.
                           </p>
                         </div>
                       </div>
@@ -965,6 +1133,150 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                       <span>{groupJoinSuccess}</span>
                     </div>
                   )}
+
+                  {/* Hosted Challenges inside Selected Master Container */}
+                  {isSelectedMasterContainer && (
+                    <div className="pt-2 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <h4 className="text-xs font-bold text-[#40281d] uppercase tracking-wider flex items-center gap-1.5">
+                          <Award className="w-3.5 h-3.5 text-[#e2a72e]" />
+                          <span>Hosted Challenges Inside ({hostedChildChallenges.length})</span>
+                        </h4>
+                        {selectedMasterReg && (
+                          <span className="text-[11px] font-semibold text-[#365646]">
+                            Unlocked via {selectedMasterReg.groupName}
+                          </span>
+                        )}
+                      </div>
+
+                      {hostedChildChallenges.length === 0 ? (
+                        <div className="p-3 rounded-xl bg-[#fbf7ed] border border-[#eadfce] text-xs text-[#78675e]">
+                          Top Admin has not added separate hosted event sub-challenges yet — you can participate directly in the main Master Challenge below.
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                          {hostedChildChallenges.map((child) => {
+                            const childEligibleCheck = canParticipateOrSubmitChallenge(
+                              child,
+                              selectedChallenge
+                            );
+                            const childCta = getChallengeButtonState(
+                              child,
+                              user,
+                              userSubmissions,
+                              obligations,
+                              selectedChallenge
+                            );
+                            const childActive = isChallengeActive(child) && childEligibleCheck.allowed;
+                            const childUpcoming = isChallengeUpcoming(child);
+                            return (
+                              <div
+                                key={child.id}
+                                className="p-3.5 rounded-2xl bg-[#fbf7ed] border border-[#eadfce] flex flex-col justify-between gap-2.5"
+                              >
+                                <div className="space-y-1.5">
+                                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                                    <span
+                                      className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full ${
+                                        childActive
+                                          ? 'bg-[#dce8d8] text-[#365646]'
+                                          : childUpcoming
+                                          ? 'bg-[#f4df9e]/80 text-[#694c03]'
+                                          : 'bg-gray-200 text-gray-700'
+                                      }`}
+                                    >
+                                      {getChallengeRemainingLabel(child)}
+                                    </span>
+                                    <span className="text-xs font-bold text-[#8b6508]">
+                                      +{child.pointsReward || 0} Pts
+                                    </span>
+                                  </div>
+                                  <div className="font-bold text-sm text-[#40281d] leading-snug">
+                                    {child.title}
+                                  </div>
+                                  <p className="text-[11px] text-[#5c463b] line-clamp-2">
+                                    {child.description}
+                                  </p>
+                                  <div className="flex items-center gap-1.5 flex-wrap text-[10px] text-[#78675e]">
+                                    <span>
+                                      {new Date(getChallengeStartMs(child)).toLocaleDateString()} →{' '}
+                                      {new Date(getChallengeExpirationMs(child)).toLocaleDateString()}
+                                    </span>
+                                    {child.peerReviewEnabled === true && (
+                                      <span className="px-1.5 py-0.5 rounded-full bg-[#f4df9e]/70 text-[#694c03] font-bold">
+                                        Peer Review
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#eadfce]">
+                                  <button
+                                    type="button"
+                                    onClick={() => childActive && handleSelectChallenge(child.id)}
+                                    disabled={!childActive}
+                                    className="text-[11px] font-bold text-[#8b6508] hover:text-[#40281d] disabled:opacity-40 cursor-pointer"
+                                  >
+                                    {childActive ? 'View Rules' : 'Schedule Locked'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={!childActive || childCta.disabled}
+                                    onClick={() => handleStartChallenge(child)}
+                                    className="px-3 py-1.5 rounded-xl bg-[#40281d] text-[#fffdf8] text-[11px] font-bold hover:bg-[#523325] disabled:opacity-50 cursor-pointer"
+                                  >
+                                    {isAuthenticated && !selectedMasterReg && childCta.action === 'START'
+                                      ? 'Join Group First'
+                                      : childCta.label}
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Group Competition Scoreboard Summary */}
+                  {isSelectedMasterContainer && selectedMasterGroupScoreboard.length > 0 && (
+                    <div className="pt-2 space-y-2">
+                      <h4 className="text-xs font-bold text-[#40281d] uppercase tracking-wider flex items-center gap-1.5">
+                        <Users className="w-3.5 h-3.5 text-[#46705b]" />
+                        <span>Live Group Competition Scoreboard</span>
+                      </h4>
+                      <div className="rounded-2xl border border-[#eadfce] overflow-hidden bg-[#fffdf8]">
+                        <div className="divide-y divide-[#eadfce]">
+                          {selectedMasterGroupScoreboard.slice(0, 6).map((grp) => (
+                            <div
+                              key={grp.groupRecordId || grp.groupName}
+                              className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <span
+                                  className={`w-6 h-6 rounded-lg inline-flex items-center justify-center font-bold text-[11px] shrink-0 ${
+                                    grp.rank === 1
+                                      ? 'bg-[#e2a72e] text-[#40281d]'
+                                      : 'bg-[#fbf7ed] text-[#5c463b] border border-[#eadfce]'
+                                  }`}
+                                >
+                                  {grp.rank}
+                                </span>
+                                <span className="font-bold text-[#40281d] truncate">
+                                  {grp.groupName}
+                                </span>
+                                <span className="text-[10px] text-[#78675e] shrink-0">
+                                  ({grp.participatingMembersCount || 0} members • {grp.approvedSubmissionsCount || 0} approved)
+                                </span>
+                              </div>
+                              <span className="font-bold text-[#8b6508] shrink-0">
+                                {grp.totalPoints || 0} pts
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -978,7 +1290,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
               {/* Action Call to action */}
               <div className="pt-4 border-t border-[#eadfce] flex flex-col sm:flex-row items-center justify-between gap-3">
                 <div className="text-xs text-[#78675e]">
-                  {isSelectedMaster && isAuthenticated && !selectedMasterReg && selectedChallengeCta.action === 'START' ? (
+                  {isSelectedMasterScope && isAuthenticated && !selectedMasterReg && selectedChallengeCta.action === 'START' ? (
                     <span className="font-semibold text-[#8b6508]">
                       Enter and verify your Secret Group ID above to unlock this Master Challenge.
                     </span>
@@ -1009,7 +1321,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                     className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-[#40281d] text-[#fffdf8] text-xs font-bold hover:bg-[#523325] disabled:opacity-50 transition-all flex items-center justify-center gap-2 shadow-xs cursor-pointer active:scale-98"
                   >
                     <span>
-                      {isSelectedMaster &&
+                      {isSelectedMasterScope &&
                       isAuthenticated &&
                       !selectedMasterReg &&
                       selectedChallengeCta.action === 'START'
@@ -1255,11 +1567,12 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                           >
                             {isPersonal ? 'Personal Activity (1 Peer Review)' : challengeTitle}
                           </span>
-                          {sub.isMasterChallenge && sub.masterGroupName && (
-                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#40281d] text-[#e2a72e] truncate">
-                              Group: {sub.masterGroupName}
-                            </span>
-                          )}
+                          {(sub.isMasterChallenge || sub.masterContainerId || sub.parentMasterChallengeId) &&
+                            sub.masterGroupName && (
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#40281d] text-[#e2a72e] truncate">
+                                Cross-Group Review • {sub.masterGroupName}
+                              </span>
+                            )}
                         </div>
                         <span className="text-[10px] font-bold text-[#78675e] shrink-0">
                           {completedReviews} / {maxReviews} review{maxReviews === 1 ? '' : 's'}

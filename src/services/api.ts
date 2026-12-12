@@ -21,6 +21,7 @@ import {
   PeerReviewQueueItem,
   MasterChallengeGroup,
   MasterChallengeRegistration,
+  SystemHealthResponse,
 } from '../types';
 import { auth } from './firebase/firebaseConfig';
 import { readSafeJson, removeSafeKey, writeSafeJson } from './firebase/safeStorage';
@@ -100,7 +101,11 @@ export function resetLegacyExpressRoutesProbe(): void {
 
 function isExpressOnlyLegacyEndpoint(endpoint: string): boolean {
   const path = endpoint.split('?')[0];
-  if (path === '/api/admin/organization/upload-logo') {
+  if (
+    path === '/api/admin/organization/upload-logo' ||
+    path === '/api/admin/system-health' ||
+    path === '/api/system-health'
+  ) {
     return false;
   }
   if (path === '/api/notifications') {
@@ -806,7 +811,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  syncBadges: () =>
+  syncBadges: (options?: { force?: boolean }) =>
     request<{
       success: boolean;
       earnedBadges: Array<{
@@ -828,6 +833,7 @@ export const api = {
       streakCount: number;
     }>('/api/badges/sync', {
       method: 'POST',
+      body: JSON.stringify({ force: Boolean(options?.force) }),
     }),
 
   reactToCommunityPost: (postId: string, emoji: string) =>
@@ -985,6 +991,8 @@ export const api = {
     rules?: string[];
     requiredActions?: string[];
     peerReviewEnabled?: boolean;
+    coverImageUrl?: string;
+    objectives?: string[];
     groups: Array<{ groupName: string; secretCode?: string; status?: 'ACTIVE' | 'INACTIVE' }>;
   }) =>
     request<{ success: boolean; challenge: Challenge; groups: MasterChallengeGroup[] }>(
@@ -1007,6 +1015,8 @@ export const api = {
     rules?: string[];
     requiredActions?: string[];
     peerReviewEnabled?: boolean;
+    coverImageUrl?: string;
+    objectives?: string[];
     status?: Challenge['status'];
   }) =>
     request<{ success: boolean; challenge: Challenge }>(
@@ -1014,6 +1024,67 @@ export const api = {
       {
         method: 'POST',
         body: JSON.stringify({ action: 'update-master-challenge', ...payload }),
+      }
+    ),
+
+  createHostedMasterChallenge: (payload: {
+    parentMasterChallengeId: string;
+    title: string;
+    description: string;
+    startDate: string;
+    endDate: string;
+    pointsReward: number;
+    eligibilityRequirements?: string;
+    eligibleCategories?: MembershipCategory[];
+    rules?: string[];
+    requiredActions?: string[];
+    peerReviewEnabled?: boolean;
+  }) =>
+    request<{ success: boolean; challenge: Challenge; hostedChallengesCount: number }>(
+      '/api/master-challenges/manage',
+      {
+        method: 'POST',
+        body: JSON.stringify({ action: 'create-hosted-challenge', ...payload }),
+      }
+    ),
+
+  updateHostedMasterChallenge: (payload: {
+    challengeId: string;
+    title?: string;
+    description?: string;
+    startDate?: string;
+    endDate?: string;
+    pointsReward?: number;
+    eligibilityRequirements?: string;
+    eligibleCategories?: MembershipCategory[];
+    rules?: string[];
+    requiredActions?: string[];
+    peerReviewEnabled?: boolean;
+    status?: Challenge['status'];
+  }) =>
+    request<{ success: boolean; challenge: Challenge }>(
+      '/api/master-challenges/manage',
+      {
+        method: 'POST',
+        body: JSON.stringify({ action: 'update-hosted-challenge', ...payload }),
+      }
+    ),
+
+  closeHostedMasterChallenge: (challengeId: string, status: 'COMPLETED' | 'INACTIVE' = 'COMPLETED') =>
+    request<{ success: boolean; challenge: Challenge }>(
+      '/api/master-challenges/manage',
+      {
+        method: 'POST',
+        body: JSON.stringify({ action: 'close-hosted-challenge', challengeId, status }),
+      }
+    ),
+
+  deleteHostedMasterChallenge: (challengeId: string) =>
+    request<{ success: boolean; hostedChallengesCount: number }>(
+      '/api/master-challenges/manage',
+      {
+        method: 'POST',
+        body: JSON.stringify({ action: 'delete-hosted-challenge', challengeId }),
       }
     ),
 
@@ -1062,5 +1133,22 @@ export const api = {
     request<{ success: boolean }>('/api/master-challenges/manage', {
       method: 'POST',
       body: JSON.stringify({ action: 'delete-master-challenge', challengeId }),
+    }),
+
+  getSystemHealth: () => request<SystemHealthResponse>('/api/admin/system-health'),
+
+  syncAdminCustomClaim: (payload: { uid?: string; email?: string }) =>
+    request<{
+      success: boolean;
+      foundAuthUser: boolean;
+      uid?: string;
+      email?: string;
+      role?: string;
+      changed: boolean;
+      revokedTokens: boolean;
+      reason: string;
+    }>('/api/admin/system-health', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'sync-custom-claim', ...payload }),
     }),
 };

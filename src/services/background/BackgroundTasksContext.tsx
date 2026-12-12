@@ -14,6 +14,7 @@ import {
   createNotificationInFirestore,
   createSubmissionInFirestore,
   fetchAdminsFromFirestore,
+  fetchChallengesFromFirestore,
   fetchMyMasterChallengeRegistrationsFromFirestore,
   invalidateFirestoreCache,
   markAllNotificationsReadInFirestore,
@@ -21,9 +22,13 @@ import {
   updateUserProfileFieldsInFirestore,
 } from '../firebase/firestoreService';
 import {
+  canParticipateOrSubmitChallenge,
+  getMasterContainerId,
   INELIGIBLE_CHALLENGE_MESSAGE,
+  isAnyMasterScopeChallenge,
   isChallengeActive,
   isMasterChallenge,
+  isMasterHostedChildChallenge,
 } from '../../utils/challengeUtils';
 import { useAuth } from '../auth/AuthContext';
 import {
@@ -114,6 +119,7 @@ export interface ProofSubmissionTaskInput {
   description: string;
   submissionCategory: SubmissionCategory;
   challenge: Challenge | null;
+  parentMasterChallenge?: Challenge | null;
   evidenceType: 'image' | 'video';
   evidenceUrl: string;
   imageBlob?: Blob | null;
@@ -129,10 +135,10 @@ export interface ProfilePhotoTaskInput {
   user: User;
   applyImmediateSave: boolean;
   updateProfile: (
-    fullNameOrUpdates?: string,
+    fullNameOrUpdates?: any,
     profileImageUrl?: string,
     bio?: string
-  ) => Promise<void>;
+  ) => Promise<unknown>;
   onUrlReady?: (url: string) => void;
   onSuccessMessage?: (msg: string) => void;
   onErrorMessage?: (msg: string) => void;
@@ -562,24 +568,36 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
       }
 
       let masterReg: MasterChallengeRegistration | null = null;
+      let resolvedMasterContainerId = '';
+      let resolvedParentMasterId = '';
       if (isChallengeSubmission && challenge) {
-        if (!isChallengeActive(challenge)) {
+        let parentMaster: Challenge | null = input.parentMasterChallenge || null;
+        if (isMasterHostedChildChallenge(challenge) && !parentMaster) {
+          const allChs = await fetchChallengesFromFirestore().catch(() => [] as Challenge[]);
+          const parentId = getMasterContainerId(challenge);
+          parentMaster = allChs.find((c) => c.id === parentId) || null;
+        }
+        const eligibilityCheck = canParticipateOrSubmitChallenge(challenge, parentMaster);
+        if (!eligibilityCheck.allowed) {
           throw new Error(
-            isMasterChallenge(challenge)
-              ? 'This Master Challenge has expired or is not currently active.'
-              : 'This challenge is not currently active.'
+            eligibilityCheck.reason ||
+              (isAnyMasterScopeChallenge(challenge)
+                ? 'This Master Challenge has expired or is not currently active.'
+                : 'This challenge is not currently active.')
           );
         }
-        if (isMasterChallenge(challenge)) {
+        if (isAnyMasterScopeChallenge(challenge)) {
+          resolvedMasterContainerId = getMasterContainerId(challenge) || challenge.id;
+          resolvedParentMasterId = challenge.parentMasterChallengeId || (isMasterHostedChildChallenge(challenge) ? resolvedMasterContainerId : '');
           try {
-            const regRes = await api.getMyMasterChallengeRegistrations(challenge.id);
+            const regRes = await api.getMyMasterChallengeRegistrations(resolvedMasterContainerId);
             masterReg =
               regRes.registration ||
-              regRes.registrations?.find((r) => r.challengeId === challenge.id) ||
+              regRes.registrations?.find((r) => r.challengeId === resolvedMasterContainerId) ||
               null;
           } catch {
             const regs = await fetchMyMasterChallengeRegistrationsFromFirestore(activeUserId);
-            masterReg = regs.find((r) => r.challengeId === challenge.id) || null;
+            masterReg = regs.find((r) => r.challengeId === resolvedMasterContainerId) || null;
           }
           if (!masterReg) {
             throw new Error(
@@ -621,9 +639,11 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
             ...res.submission,
             operationId,
             userId: activeUserId,
-            ...(masterReg
+            ...(masterReg && challenge
               ? {
-                  isMasterChallenge: true,
+                  isMasterChallenge: isMasterChallenge(challenge),
+                  masterContainerId: resolvedMasterContainerId,
+                  ...(resolvedParentMasterId ? { parentMasterChallengeId: resolvedParentMasterId } : {}),
                   masterGroupId: masterReg.groupRecordId,
                   masterGroupName: masterReg.groupName,
                 }
@@ -638,7 +658,9 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
           msg === INELIGIBLE_CHALLENGE_MESSAGE ||
           msg.includes('eligible') ||
           msg.includes('expired') ||
-          msg.includes('Secret Group ID')
+          msg.includes('Secret Group ID') ||
+          msg.includes('closed') ||
+          msg.includes('paused')
         ) {
           throw apiErr;
         }
@@ -665,7 +687,9 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
                 originalChallengePoints: challenge.pointsReward,
                 ...(masterReg
                   ? {
-                      isMasterChallenge: true,
+                      isMasterChallenge: isMasterChallenge(challenge),
+                      masterContainerId: resolvedMasterContainerId,
+                      ...(resolvedParentMasterId ? { parentMasterChallengeId: resolvedParentMasterId } : {}),
                       masterGroupId: masterReg.groupRecordId,
                       masterGroupName: masterReg.groupName,
                     }
@@ -837,10 +861,14 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
                   status: input.challenge.status,
                   challengeType: input.challenge.challengeType,
                   isMasterChallenge: input.challenge.isMasterChallenge,
+                  parentMasterChallengeId: input.challenge.parentMasterChallengeId,
+                  masterChallengeId: input.challenge.masterChallengeId,
+                  masterChallengeTitle: input.challenge.masterChallengeTitle,
                   startAtMs: input.challenge.startAtMs,
                   endAtMs: input.challenge.endAtMs,
                 }
               : null,
+            parentMasterChallenge: input.parentMasterChallenge || null,
             evidenceType: input.evidenceType,
             evidenceUrl: input.evidenceUrl.trim(),
             imageDataUrl: input.evidenceType === 'image' ? input.imageDataUrl || undefined : undefined,
@@ -960,6 +988,7 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
           description: payload.description || '',
           submissionCategory: payload.submissionCategory || 'PERSONAL',
           challenge: payload.challenge || null,
+          parentMasterChallenge: payload.parentMasterChallenge || null,
           evidenceType: payload.evidenceType || 'image',
           evidenceUrl: payload.evidenceUrl || '',
           imageDataUrl: payload.imageDataUrl || null,
@@ -1151,7 +1180,9 @@ export const BackgroundTasksProvider: React.FC<{ children: React.ReactNode }> = 
         clearProfileDraft(targetUid);
         invalidateFirestoreCache('userDoc_' + targetUid);
         void markCategoryStale('registeredUsers');
+        void markCategoryStale('publicUserProfiles');
         void markCategoryStale('userProfile', { uid: targetUid });
+        void api.updateProfile(payload.updates).catch(() => null);
         void refreshUserRef.current(true);
         return { ok: true };
       } catch (err: any) {

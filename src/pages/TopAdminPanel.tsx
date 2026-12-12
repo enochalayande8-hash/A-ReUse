@@ -9,6 +9,8 @@ import {
   AuditLog,
   User,
   SystemStats,
+  CachedSystemStatsSnapshot,
+  TopAdminSystemHealthResponse,
   ProofSubmission,
   MembershipCategory,
   DEFAULT_ORGANIZATION_PROFILE,
@@ -29,6 +31,7 @@ import {
   getChallengeRemainingLabel,
   formatEligibleCategoriesLabel,
   isMasterChallenge,
+  isMasterHostedChildChallenge,
   formatDateTimeLocalValue,
   parseDateTimeLocalToIso,
 } from '../utils/challengeUtils';
@@ -72,6 +75,7 @@ import {
   Pencil,
   Copy,
   Sparkles,
+  Activity,
 } from 'lucide-react';
 import {
   saveOrgProfileToFirestore,
@@ -94,12 +98,25 @@ import {
   createNotificationInFirestore,
   fetchMasterChallengeGroupsFromFirestore,
   syncChallengePeerReviewModeInFirestore,
+  fetchImpactSettingsFromFirestore,
+  getCurrentFirestoreServiceStatus,
+  isQuotaCircuitOpen,
 } from '../services/firebase/firestoreService';
 import {
+  getActionQueueCount,
+  getCachedCategory,
+  getFullTopAdminDiagnosticsReport,
+  getLocalFirstDiagnostics,
+  getSyncStatusSnapshot,
+  isDeviceOnline,
+  LocalFirstDiagnosticsSnapshot,
   markCategoryStale,
   patchChallengeInLocalCache,
   patchPrizeInLocalCache,
+  registerReconnectHandler,
   removePrizeFromLocalCache,
+  setCachedCategory,
+  TopAdminFullDiagnosticsReport,
 } from '../services/localFirst';
 
 interface TopAdminPanelProps {
@@ -130,9 +147,15 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
     | 'payment'
     | 'users'
     | 'audit'
+    | 'health'
   >('stats');
 
   const [stats, setStats] = useState<SystemStats | null>(null);
+  const [statsMeta, setStatsMeta] = useState<CachedSystemStatsSnapshot | null>(null);
+  const [clientDiagnostics, setClientDiagnostics] = useState<TopAdminFullDiagnosticsReport | null>(null);
+  const [localFirstMetrics, setLocalFirstMetrics] = useState<LocalFirstDiagnosticsSnapshot | null>(null);
+  const [serverHealthReport, setServerHealthReport] = useState<TopAdminSystemHealthResponse | null>(null);
+  const [isLoadingHealth, setIsLoadingHealth] = useState(false);
   const [admins, setAdmins] = useState<AdminUserRecord[]>([]);
   const [registeredUsers, setRegisteredUsers] = useState<User[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
@@ -209,6 +232,8 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
     startLocal: defaultMasterStart(),
     endLocal: defaultMasterEnd(),
     pointsReward: 50,
+    coverImageUrl: '',
+    objectivesText: '',
     eligibleCategories: [...MEMBERSHIP_CATEGORIES] as MembershipCategory[],
     eligibilityRequirements: 'Registered A-ReUse members holding an authorized Secret Group ID',
     peerReviewEnabled: true,
@@ -238,12 +263,43 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
     startLocal: '',
     endLocal: '',
     pointsReward: 50,
+    coverImageUrl: '',
+    objectivesText: '',
     eligibilityRequirements: '',
     eligibleCategories: [...MEMBERSHIP_CATEGORIES] as MembershipCategory[],
     peerReviewEnabled: true,
     status: 'ACTIVE' as Challenge['status'],
   });
   const [isSavingMasterEdit, setIsSavingMasterEdit] = useState(false);
+
+  // Unlimited Hosted Child Challenges inside a Master Challenge Container
+  const [expandedHostedMasterId, setExpandedHostedMasterId] = useState<string | null>(null);
+  const [showAddHostedFormForMasterId, setShowAddHostedFormForMasterId] = useState<string | null>(null);
+  const [hostedDraftForm, setHostedDraftForm] = useState({
+    title: '',
+    description: '',
+    startLocal: defaultMasterStart(),
+    endLocal: defaultMasterEnd(),
+    pointsReward: 25,
+    eligibilityRequirements: '',
+    eligibleCategories: [...MEMBERSHIP_CATEGORIES] as MembershipCategory[],
+    peerReviewEnabled: true,
+    requiredActionsText: 'Submit verified photo or video evidence for this hosted challenge',
+    rulesText: 'One Master Challenge Group ID registration covers all hosted challenges inside this container',
+  });
+  const [isSavingHostedChild, setIsSavingHostedChild] = useState(false);
+  const [editingHostedChildId, setEditingHostedChildId] = useState<string | null>(null);
+  const [editHostedChildForm, setEditHostedChildForm] = useState({
+    title: '',
+    description: '',
+    startLocal: '',
+    endLocal: '',
+    pointsReward: 25,
+    eligibilityRequirements: '',
+    eligibleCategories: [...MEMBERSHIP_CATEGORIES] as MembershipCategory[],
+    peerReviewEnabled: true,
+    status: 'ACTIVE' as Challenge['status'],
+  });
 
   // Standard 7-Day Challenge Inline Edit State
   const [editingStandardChallengeId, setEditingStandardChallengeId] = useState<string | null>(null);
@@ -273,10 +329,29 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   // New admin email state
   const [newAdminEmail, setNewAdminEmail] = useState('');
 
-  const loadAllAdminData = async () => {
-    if (!isTopAdmin) return;
+  const loadAllAdminData = async (forceRefresh = false) => {
+    if (!isTopAdmin || !user?.id) return;
     setIsLoading(true);
     try {
+      // 1. Hydrate prior cached systemStats snapshot immediately so metrics never flash 0
+      const cachedStatsEntry = await getCachedCategory<CachedSystemStatsSnapshot>('systemStats', {
+        uid: user.id,
+        allowExpired: true,
+      }).catch(() => null);
+      if (cachedStatsEntry?.data?.stats) {
+        const hydratedMeta: CachedSystemStatsSnapshot = {
+          ...cachedStatsEntry.data,
+          source: 'cache',
+          availability: isDeviceOnline() ? 'stale' : 'offline',
+        };
+        setStats((prev) => prev || cachedStatsEntry.data.stats);
+        setStatsMeta((prev) => prev || hydratedMeta);
+      }
+
+      if (!isDeviceOnline()) {
+        return;
+      }
+
       const [statsRes, adminsRes, usersRes, auditRes, impactRes, orgRes, payRes] = await Promise.all([
         api.getSystemStats().catch(() => ({ stats: null })),
         api.getAdmins().catch(() => ({ admins: [] })),
@@ -294,21 +369,34 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       if (resolvedAdmins.length === 0) {
         resolvedAdmins = await fetchAdminsFromFirestore().catch(() => []);
       }
-      setAdmins(resolvedAdmins);
+      if (resolvedAdmins.length > 0) {
+        setAdmins(resolvedAdmins);
+      }
 
       // Prefer Firestore user roster (with reconciled stats), merging API users if present
-      const fsUsers = await fetchRegisteredUsersFromFirestore().catch(() => []);
+      let fsUsersFetchFailed = false;
+      const fsUsers = await fetchRegisteredUsersFromFirestore(true, forceRefresh).catch(() => {
+        fsUsersFetchFailed = true;
+        return [] as User[];
+      });
       const userMap = new Map<string, User>();
       (usersRes.users || []).forEach((u) => u?.id && userMap.set(u.id, u));
       fsUsers.forEach((u) => u?.id && userMap.set(u.id, u));
       const resolvedUsers = Array.from(userMap.values());
-      setRegisteredUsers(resolvedUsers);
+      if (resolvedUsers.length > 0 || !fsUsersFetchFailed) {
+        setRegisteredUsers(resolvedUsers);
+      }
 
       if (auditRes.auditLogs) setAuditLogs(auditRes.auditLogs);
-      if (impactRes.settings) setImpactSettings(impactRes.settings);
+      if (impactRes.settings) {
+        setImpactSettings(impactRes.settings);
+      } else {
+        const fsImpact = await fetchImpactSettingsFromFirestore(forceRefresh).catch(() => null);
+        if (fsImpact) setImpactSettings(fsImpact);
+      }
 
       // Resolve organization profile: prioritize Firestore (consistent with App.tsx) and fall back to API/defaults
-      const fsOrg = await fetchOrgProfileFromFirestore().catch(() => null);
+      const fsOrg = await fetchOrgProfileFromFirestore(false, forceRefresh).catch(() => null);
       const resolvedOrg = fsOrg || orgRes.profile || DEFAULT_ORGANIZATION_PROFILE;
       setOrgProfile({
         ...DEFAULT_ORGANIZATION_PROFILE,
@@ -320,14 +408,18 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
 
       // Load all user submissions from Firestore and API
       const mergedSubs = new Map<string, ProofSubmission>();
+      let fsSubsFailed = false;
       try {
-        const fsSubs = await fetchAdminSubmissionsFromFirestore();
+        const fsSubs = await fetchAdminSubmissionsFromFirestore('ALL', true, forceRefresh);
         (fsSubs || []).forEach((s) => mergedSubs.set(s.id, s));
       } catch (fsErr) {
+        fsSubsFailed = true;
         console.warn('Firestore fetchAdminSubmissions note:', fsErr);
       }
+      let apiSubsSucceeded = false;
       try {
         const apiSubs = await api.getAdminSubmissions();
+        apiSubsSucceeded = true;
         (apiSubs?.submissions || []).forEach((s) => {
           if (!mergedSubs.has(s.id)) mergedSubs.set(s.id, s);
         });
@@ -337,7 +429,29 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       const combinedSubs = Array.from(mergedSubs.values()).sort(
         (a, b) => new Date(b.submittedAt || 0).getTime() - new Date(a.submittedAt || 0).getTime()
       );
-      setSubmissions(combinedSubs);
+      if (combinedSubs.length > 0 || (!fsSubsFailed && !isQuotaCircuitOpen())) {
+        setSubmissions(combinedSubs);
+      }
+
+      const hasAuthoritativeSource =
+        Boolean(resolvedStats) ||
+        (!fsUsersFetchFailed && !fsSubsFailed) ||
+        apiSubsSucceeded;
+
+      if (!hasAuthoritativeSource) {
+        const fallbackSnapshot = cachedStatsEntry?.data;
+        if (fallbackSnapshot?.stats) {
+          const preserved: CachedSystemStatsSnapshot = {
+            ...fallbackSnapshot,
+            source: 'cache',
+            availability: isDeviceOnline() ? 'stale' : 'offline',
+            errorReason: 'Quota limit or connection unavailable; showing last saved metrics.',
+          };
+          setStats(preserved.stats);
+          setStatsMeta(preserved);
+        }
+        return;
+      }
 
       // Authoritative calculation guarantees 100% accurate System Stats on Vercel and all platforms
       const pendingCount = combinedSubs.filter((s) => s.status === 'PENDING').length;
@@ -345,9 +459,14 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       const approvedCount = approvedSubs.length;
       const rejectedCount = combinedSubs.filter((s) => s.status === 'REJECTED').length;
 
-      const bagsFromSubs = approvedSubs.reduce((sum, s) => sum + (Number(s.bagsAvoided) || 0), 0);
+      const bagsFromSubmissions = approvedSubs.reduce((sum, s) => sum + (Number(s.bagsAvoided) || 0), 0);
       const bagsFromUsers = resolvedUsers.reduce((sum, u) => sum + (Number(u.verifiedBagsAvoided) || 0), 0);
-      const totalBags = Math.max(bagsFromSubs, bagsFromUsers, resolvedStats?.totalVerifiedBagsAvoided || 0);
+      const totalBags = Math.max(
+        bagsFromSubmissions,
+        bagsFromUsers,
+        resolvedStats?.totalVerifiedBagsAvoided || 0,
+        cachedStatsEntry?.data?.stats?.totalVerifiedBagsAvoided || 0
+      );
 
       const co2MinSubs = approvedSubs.reduce((sum, s) => sum + (Number(s.co2eGramsMin) || 0), 0);
       const co2MinUsers = resolvedUsers.reduce((sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMin) || 0), 0);
@@ -358,27 +477,80 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       const totalCo2MaxGrams = Math.max(co2MaxSubs, co2MaxUsers);
 
       const computedStats: SystemStats = {
-        registeredUsersCount: Math.max(resolvedUsers.length, resolvedStats?.registeredUsersCount || 0),
-        pendingSubmissionsCount: combinedSubs.length > 0 ? pendingCount : (resolvedStats?.pendingSubmissionsCount || 0),
-        approvedSubmissionsCount: combinedSubs.length > 0 ? approvedCount : (resolvedStats?.approvedSubmissionsCount || 0),
-        rejectedSubmissionsCount: combinedSubs.length > 0 ? rejectedCount : (resolvedStats?.rejectedSubmissionsCount || 0),
+        registeredUsersCount: Math.max(
+          resolvedUsers.length,
+          resolvedStats?.registeredUsersCount || 0,
+          cachedStatsEntry?.data?.stats?.registeredUsersCount || 0
+        ),
+        pendingSubmissionsCount:
+          combinedSubs.length > 0
+            ? pendingCount
+            : resolvedStats?.pendingSubmissionsCount ?? cachedStatsEntry?.data?.stats?.pendingSubmissionsCount ?? 0,
+        approvedSubmissionsCount:
+          combinedSubs.length > 0
+            ? approvedCount
+            : resolvedStats?.approvedSubmissionsCount ?? cachedStatsEntry?.data?.stats?.approvedSubmissionsCount ?? 0,
+        rejectedSubmissionsCount:
+          combinedSubs.length > 0
+            ? rejectedCount
+            : resolvedStats?.rejectedSubmissionsCount ?? cachedStatsEntry?.data?.stats?.rejectedSubmissionsCount ?? 0,
         totalVerifiedActions: Math.max(
           approvedCount,
           resolvedUsers.reduce((sum, u) => sum + (Number(u.verifiedActionsCount) || 0), 0),
-          resolvedStats?.totalVerifiedActions || 0
+          resolvedStats?.totalVerifiedActions || 0,
+          cachedStatsEntry?.data?.stats?.totalVerifiedActions || 0
         ),
         totalVerifiedBagsAvoided: totalBags,
-        totalCo2eAvoidedKgMin: totalCo2MinGrams > 0
-          ? Number((totalCo2MinGrams / 1000).toFixed(2))
-          : (resolvedStats?.totalCo2eAvoidedKgMin || 0),
-        totalCo2eAvoidedKgMax: totalCo2MaxGrams > 0
-          ? Number((totalCo2MaxGrams / 1000).toFixed(2))
-          : (resolvedStats?.totalCo2eAvoidedKgMax || 0),
-        activeChallengesCount: challenges.filter((c) => c.status === 'ACTIVE').length || (resolvedStats?.activeChallengesCount || 0),
-        activePrizesCount: prizes.filter((p) => p.status === 'ACTIVE').length || (resolvedStats?.activePrizesCount || 0),
+        totalCo2eAvoidedKgMin:
+          totalCo2MinGrams > 0
+            ? Number((totalCo2MinGrams / 1000).toFixed(2))
+            : resolvedStats?.totalCo2eAvoidedKgMin || cachedStatsEntry?.data?.stats?.totalCo2eAvoidedKgMin || 0,
+        totalCo2eAvoidedKgMax:
+          totalCo2MaxGrams > 0
+            ? Number((totalCo2MaxGrams / 1000).toFixed(2))
+            : resolvedStats?.totalCo2eAvoidedKgMax || cachedStatsEntry?.data?.stats?.totalCo2eAvoidedKgMax || 0,
+        activeChallengesCount:
+          challenges.filter((c) => c.status === 'ACTIVE').length ||
+          resolvedStats?.activeChallengesCount ||
+          cachedStatsEntry?.data?.stats?.activeChallengesCount ||
+          0,
+        activePrizesCount:
+          prizes.filter((p) => p.status === 'ACTIVE').length ||
+          resolvedStats?.activePrizesCount ||
+          cachedStatsEntry?.data?.stats?.activePrizesCount ||
+          0,
       };
 
+      const hasAnyMetric =
+        computedStats.registeredUsersCount > 0 ||
+        computedStats.totalVerifiedActions > 0 ||
+        computedStats.pendingSubmissionsCount > 0 ||
+        computedStats.activeChallengesCount > 0;
+
+      // Never overwrite a populated cached snapshot with all zeros when queries degraded
+      if (!hasAnyMetric && cachedStatsEntry?.data?.stats && (fsUsersFetchFailed || fsSubsFailed)) {
+        const preserved: CachedSystemStatsSnapshot = {
+          ...cachedStatsEntry.data,
+          source: 'cache',
+          availability: 'stale',
+          errorReason: 'Database reads temporarily unavailable; displaying cached totals.',
+        };
+        setStats(preserved.stats);
+        setStatsMeta(preserved);
+        return;
+      }
+
+      const liveSnapshot: CachedSystemStatsSnapshot = {
+        stats: computedStats,
+        lastUpdatedAt: new Date().toISOString(),
+        source: fsSubsFailed && fsUsersFetchFailed && !resolvedStats ? 'cache' : 'live',
+        availability: fsSubsFailed && fsUsersFetchFailed && !resolvedStats ? 'stale' : 'fresh',
+      };
       setStats(computedStats);
+      setStatsMeta(liveSnapshot);
+      await setCachedCategory('systemStats', liveSnapshot, {
+        uid: user.id,
+      }).catch(() => {});
     } catch (err) {
       console.error('Failed to load top admin control data:', err);
     } finally {
@@ -387,8 +559,47 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   };
 
   useEffect(() => {
-    loadAllAdminData();
-  }, [isTopAdmin]);
+    void loadAllAdminData(false);
+  }, [isTopAdmin, user?.id]);
+
+  useEffect(() => {
+    if (!isTopAdmin) return;
+    return registerReconnectHandler(() => {
+      void loadAllAdminData(true);
+    });
+  }, [isTopAdmin, user?.id]);
+
+  const loadTopAdminHealthDiagnostics = async () => {
+    if (!isTopAdmin || !user?.id) return;
+    setIsLoadingHealth(true);
+    try {
+      const syncSnap = getSyncStatusSnapshot();
+      const fsStatus = getCurrentFirestoreServiceStatus();
+      const pendingQueueCount = await getActionQueueCount(user.id).catch(() => 0);
+      const [report, serverHealth] = await Promise.all([
+        getFullTopAdminDiagnosticsReport({
+          isOnline: syncSnap.isOnline,
+          quotaCircuitOpen: Boolean(syncSnap.quotaCircuitOpen || fsStatus?.isQuota),
+          pendingQueueCount,
+          lastSuccessfulSyncAt: syncSnap.lastSyncAt,
+        }),
+        api.getSystemHealth().catch(() => null),
+      ]);
+      setClientDiagnostics(report);
+      setLocalFirstMetrics(getLocalFirstDiagnostics());
+      if (serverHealth && serverHealth.role === 'TOP_ADMIN') {
+        setServerHealthReport(serverHealth);
+      }
+    } finally {
+      setIsLoadingHealth(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === 'health' && isTopAdmin) {
+      void loadTopAdminHealthDiagnostics();
+    }
+  }, [activeTab, isTopAdmin, user?.id]);
 
   const showMsg = (type: 'success' | 'error', text: string) => {
     setFeedback({ type, text });
@@ -604,9 +815,39 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       return;
     }
     setExpandedGroupsChallengeId(challengeId);
+    setExpandedHostedMasterId(null);
     setEditingMasterId(null);
     setNewGroupDraft({ groupName: '', secretCode: '' });
     void loadGroupsForMasterChallenge(challengeId);
+  };
+
+  const handleToggleHostedPanel = (c: Challenge) => {
+    if (expandedHostedMasterId === c.id) {
+      setExpandedHostedMasterId(null);
+      setShowAddHostedFormForMasterId(null);
+      setEditingHostedChildId(null);
+      return;
+    }
+    setExpandedHostedMasterId(c.id);
+    setExpandedGroupsChallengeId(null);
+    setEditingMasterId(null);
+    setEditingHostedChildId(null);
+    setShowAddHostedFormForMasterId(null);
+    setHostedDraftForm({
+      title: '',
+      description: '',
+      startLocal: formatDateTimeLocalValue(Math.max(Date.now(), c.startAtMs || Date.parse(c.startDate) || Date.now())),
+      endLocal: formatDateTimeLocalValue(c.endAtMs || Date.parse(c.endDate) || Date.now() + 7 * 86400000),
+      pointsReward: Number(c.pointsReward) || 25,
+      eligibilityRequirements: c.eligibilityRequirements || '',
+      eligibleCategories:
+        Array.isArray(c.eligibleCategories) && c.eligibleCategories.length > 0
+          ? c.eligibleCategories
+          : [...MEMBERSHIP_CATEGORIES],
+      peerReviewEnabled: c.peerReviewEnabled === true,
+      requiredActionsText: 'Submit verified photo or video evidence for this hosted challenge',
+      rulesText: 'One Master Challenge Group ID registration covers all hosted challenges inside this container',
+    });
   };
 
   const handleOpenEditMasterChallenge = (c: Challenge) => {
@@ -616,12 +857,15 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
     }
     setEditingMasterId(c.id);
     setExpandedGroupsChallengeId(null);
+    setExpandedHostedMasterId(null);
     setEditMasterForm({
       title: c.title || '',
       description: c.description || '',
       startLocal: formatDateTimeLocalValue(c.startAtMs || c.startDate),
       endLocal: formatDateTimeLocalValue(c.endAtMs || c.endDate),
       pointsReward: Number(c.pointsReward) || 50,
+      coverImageUrl: c.coverImageUrl || '',
+      objectivesText: Array.isArray(c.objectives) ? c.objectives.join('\n') : '',
       eligibilityRequirements: c.eligibilityRequirements || '',
       eligibleCategories:
         Array.isArray(c.eligibleCategories) && c.eligibleCategories.length > 0
@@ -653,12 +897,18 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
 
     setIsCreatingMasterChallenge(true);
     try {
+      const parsedObjectives = masterForm.objectivesText
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean);
       const res = await api.createMasterChallenge({
         title: masterForm.title.trim(),
         description: masterForm.description.trim(),
         startDate: startIso,
         endDate: endIso,
         pointsReward: Number(masterForm.pointsReward) || 50,
+        ...(masterForm.coverImageUrl.trim() ? { coverImageUrl: masterForm.coverImageUrl.trim() } : {}),
+        ...(parsedObjectives.length > 0 ? { objectives: parsedObjectives } : {}),
         eligibilityRequirements:
           masterForm.eligibilityRequirements.trim() ||
           formatEligibleCategoriesLabel(masterForm.eligibleCategories),
@@ -711,6 +961,8 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         startLocal: defaultMasterStart(),
         endLocal: defaultMasterEnd(),
         pointsReward: 50,
+        coverImageUrl: '',
+        objectivesText: '',
         eligibleCategories: [...MEMBERSHIP_CATEGORIES],
         eligibilityRequirements: 'Registered A-ReUse members holding an authorized Secret Group ID',
         peerReviewEnabled: true,
@@ -740,21 +992,35 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
     }
     setIsSavingMasterEdit(true);
     try {
-      await api.updateMasterChallenge({
+      const parsedObjectives = editMasterForm.objectivesText
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const res = await api.updateMasterChallenge({
         challengeId,
         title: editMasterForm.title.trim(),
         description: editMasterForm.description.trim(),
         startDate: startIso,
         endDate: endIso,
         pointsReward: Number(editMasterForm.pointsReward) || 50,
+        coverImageUrl: editMasterForm.coverImageUrl.trim(),
+        objectives: parsedObjectives,
         eligibilityRequirements: editMasterForm.eligibilityRequirements.trim(),
         eligibleCategories: editMasterForm.eligibleCategories,
         peerReviewEnabled: editMasterForm.peerReviewEnabled,
         status: editMasterForm.status,
       });
+      if (res?.challenge) {
+        await patchChallengeInLocalCache(res.challenge).catch(() => {});
+      }
       await syncChallengePeerReviewModeInFirestore(challengeId, editMasterForm.peerReviewEnabled);
       await markCategoryStale('challenges');
-      showMsg('success', 'Master Challenge schedule and details updated.');
+      showMsg(
+        'success',
+        editMasterForm.status === 'COMPLETED' || editMasterForm.status === 'INACTIVE'
+          ? 'Master Challenge closed/paused for new submissions while preserving all rankings and points.'
+          : 'Master Challenge schedule and details updated.'
+      );
       setEditingMasterId(null);
       onRefreshData();
       loadAllAdminData();
@@ -762,6 +1028,146 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       showMsg('error', err?.message || 'Failed to update Master Challenge.');
     } finally {
       setIsSavingMasterEdit(false);
+    }
+  };
+
+  const handleCreateHostedChild = async (parentMasterChallengeId: string) => {
+    const startIso = parseDateTimeLocalToIso(hostedDraftForm.startLocal);
+    const endIso = parseDateTimeLocalToIso(hostedDraftForm.endLocal);
+    if (!hostedDraftForm.title.trim() || !hostedDraftForm.description.trim()) {
+      showMsg('error', 'Hosted challenge title and description are required.');
+      return;
+    }
+    if (!startIso || !endIso || Date.parse(endIso) <= Date.parse(startIso)) {
+      showMsg('error', 'Hosted challenge expiration date/time must be strictly after its start date/time.');
+      return;
+    }
+    setIsSavingHostedChild(true);
+    try {
+      const res = await api.createHostedMasterChallenge({
+        parentMasterChallengeId,
+        title: hostedDraftForm.title.trim(),
+        description: hostedDraftForm.description.trim(),
+        startDate: startIso,
+        endDate: endIso,
+        pointsReward: Number(hostedDraftForm.pointsReward) || 25,
+        eligibilityRequirements: hostedDraftForm.eligibilityRequirements.trim(),
+        eligibleCategories: hostedDraftForm.eligibleCategories,
+        requiredActions: hostedDraftForm.requiredActionsText
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean),
+        rules: hostedDraftForm.rulesText
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean),
+        peerReviewEnabled: hostedDraftForm.peerReviewEnabled,
+      });
+      if (res?.challenge) {
+        await patchChallengeInLocalCache(res.challenge).catch(() => {});
+      }
+      await markCategoryStale('challenges');
+      showMsg('success', `Hosted challenge "${hostedDraftForm.title.trim()}" added.`);
+      setShowAddHostedFormForMasterId(null);
+      setHostedDraftForm((prev) => ({ ...prev, title: '', description: '' }));
+      onRefreshData();
+      loadAllAdminData();
+    } catch (err: any) {
+      showMsg('error', err?.message || 'Failed to add hosted challenge.');
+    } finally {
+      setIsSavingHostedChild(false);
+    }
+  };
+
+  const handleOpenEditHostedChild = (child: Challenge) => {
+    if (editingHostedChildId === child.id) {
+      setEditingHostedChildId(null);
+      return;
+    }
+    setEditingHostedChildId(child.id);
+    setEditHostedChildForm({
+      title: child.title || '',
+      description: child.description || '',
+      startLocal: formatDateTimeLocalValue(child.startAtMs || child.startDate),
+      endLocal: formatDateTimeLocalValue(child.endAtMs || child.endDate),
+      pointsReward: Number(child.pointsReward) || 25,
+      eligibilityRequirements: child.eligibilityRequirements || '',
+      eligibleCategories:
+        Array.isArray(child.eligibleCategories) && child.eligibleCategories.length > 0
+          ? child.eligibleCategories
+          : [...MEMBERSHIP_CATEGORIES],
+      peerReviewEnabled: child.peerReviewEnabled === true,
+      status: child.status || 'ACTIVE',
+    });
+  };
+
+  const handleSaveHostedChildEdit = async (challengeId: string) => {
+    const startIso = parseDateTimeLocalToIso(editHostedChildForm.startLocal);
+    const endIso = parseDateTimeLocalToIso(editHostedChildForm.endLocal);
+    if (!startIso || !endIso || Date.parse(endIso) <= Date.parse(startIso)) {
+      showMsg('error', 'Expiration date/time must be strictly after start date/time.');
+      return;
+    }
+    setIsSavingHostedChild(true);
+    try {
+      const res = await api.updateHostedMasterChallenge({
+        challengeId,
+        title: editHostedChildForm.title.trim(),
+        description: editHostedChildForm.description.trim(),
+        startDate: startIso,
+        endDate: endIso,
+        pointsReward: Number(editHostedChildForm.pointsReward) || 25,
+        eligibilityRequirements: editHostedChildForm.eligibilityRequirements.trim(),
+        eligibleCategories: editHostedChildForm.eligibleCategories,
+        peerReviewEnabled: editHostedChildForm.peerReviewEnabled,
+        status: editHostedChildForm.status,
+      });
+      if (res?.challenge) {
+        await patchChallengeInLocalCache(res.challenge).catch(() => {});
+      }
+      await markCategoryStale('challenges');
+      showMsg('success', 'Hosted challenge updated.');
+      setEditingHostedChildId(null);
+      onRefreshData();
+      loadAllAdminData();
+    } catch (err: any) {
+      showMsg('error', err?.message || 'Failed to update hosted challenge.');
+    } finally {
+      setIsSavingHostedChild(false);
+    }
+  };
+
+  const handleCloseHostedChild = async (challengeId: string, status: 'COMPLETED' | 'INACTIVE') => {
+    setIsSavingHostedChild(true);
+    try {
+      const res = await api.closeHostedMasterChallenge(challengeId, status);
+      if (res?.challenge) {
+        await patchChallengeInLocalCache(res.challenge).catch(() => {});
+      }
+      await markCategoryStale('challenges');
+      showMsg('success', status === 'COMPLETED' ? 'Hosted challenge closed (rankings preserved).' : 'Hosted challenge paused.');
+      onRefreshData();
+      loadAllAdminData();
+    } catch (err: any) {
+      showMsg('error', err?.message || 'Failed to close hosted challenge.');
+    } finally {
+      setIsSavingHostedChild(false);
+    }
+  };
+
+  const handleDeleteHostedChild = async (challengeId: string) => {
+    if (!confirm('Delete this hosted challenge? Historical approved points already earned remain untouched.')) return;
+    setIsSavingHostedChild(true);
+    try {
+      await api.deleteHostedMasterChallenge(challengeId);
+      await markCategoryStale('challenges');
+      showMsg('success', 'Hosted challenge deleted.');
+      onRefreshData();
+      loadAllAdminData();
+    } catch (err: any) {
+      showMsg('error', err?.message || 'Failed to delete hosted challenge.');
+    } finally {
+      setIsSavingHostedChild(false);
     }
   };
 
@@ -1017,6 +1423,8 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         }
       }
 
+      void api.syncAdminCustomClaim({ email: cleanEmail }).catch(() => {});
+
       showMsg('success', successMessage);
       setNewAdminEmail('');
       await loadAllAdminData();
@@ -1047,6 +1455,10 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         if (!updatedInBackend) throw fsErr;
       }
 
+      void api
+        .syncAdminCustomClaim({ uid: admin.userId, email: admin.email })
+        .catch(() => {});
+
       showMsg('success', `Admin status changed to ${newStatus}.`);
       await loadAllAdminData();
       onRefreshData();
@@ -1075,6 +1487,10 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       } catch (fsErr) {
         if (!removedInBackend) throw fsErr;
       }
+
+      void api
+        .syncAdminCustomClaim({ uid: admin.userId, email: admin.email })
+        .catch(() => {});
 
       showMsg('success', 'Admin access revoked.');
       await loadAllAdminData();
@@ -1371,6 +1787,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
     { id: 'payment', label: 'Banking & Payments', icon: CreditCard },
     { id: 'users', label: 'Member Roster', icon: UserCheck },
     { id: 'audit', label: 'Audit Trail', icon: History },
+    { id: 'health', label: 'System Health', icon: Activity },
   ];
 
   return (
@@ -1391,7 +1808,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         </div>
 
         <button
-          onClick={loadAllAdminData}
+          onClick={() => void loadAllAdminData(true)}
           disabled={isLoading}
           className="self-start md:self-auto px-3.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold text-[#FDFBF7] border border-white/20 flex items-center gap-2 transition-all cursor-pointer"
         >
@@ -1523,20 +1940,45 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
 
           {/* Header Action Bar */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-4 rounded-2xl border border-[#2C1810]/10 shadow-2xs">
-            <div>
-              <h2 className="text-base font-bold text-[#2C1810]">Authoritative System Intelligence</h2>
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-base font-bold text-[#2C1810]">Authoritative System Intelligence</h2>
+                {statsMeta && (
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                      statsMeta.source === 'live' && statsMeta.availability === 'fresh'
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : statsMeta.availability === 'offline'
+                        ? 'bg-amber-50 text-amber-800 border-amber-200'
+                        : 'bg-stone-100 text-[#5D4037] border-[#2C1810]/15'
+                    }`}
+                  >
+                    {statsMeta.source === 'live' && statsMeta.availability === 'fresh'
+                      ? 'Live Snapshot'
+                      : `Cached Snapshot (${statsMeta.availability})`}
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-[#795548]">
                 Real-time aggregated metrics computed from verified Google Cloud Firestore collections and review submissions.
+                {statsMeta?.lastUpdatedAt && Date.parse(statsMeta.lastUpdatedAt) > 0 && (
+                  <span className="ml-1 font-semibold text-[#2C1810]">
+                    Last updated {new Date(statsMeta.lastUpdatedAt).toLocaleString()}.
+                  </span>
+                )}
               </p>
+              {statsMeta?.errorReason && statsMeta.source === 'cache' && (
+                <p className="text-[11px] font-semibold text-amber-700">{statsMeta.errorReason}</p>
+              )}
             </div>
             <button
               type="button"
-              onClick={loadAllAdminData}
+              onClick={() => void loadAllAdminData(true)}
               disabled={isLoading}
               className="px-3.5 py-2 rounded-xl bg-[#2C1810] text-[#D4AF37] hover:bg-[#3E2723] text-xs font-bold flex items-center gap-2 transition-all cursor-pointer shadow-2xs self-start sm:self-auto disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-              <span>Recalculate & Sync Stats</span>
+              <span>Recalculate &amp; Sync Stats</span>
             </button>
           </div>
 
@@ -1803,7 +2245,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
               </span>
               <button
                 type="button"
-                onClick={loadAllAdminData}
+                onClick={() => void loadAllAdminData(false)}
                 disabled={isLoading}
                 className="px-3 py-1.5 rounded-xl bg-white border border-[#2C1810]/15 hover:bg-[#FDFBF7] text-xs font-bold text-[#2C1810] flex items-center gap-1 shadow-2xs cursor-pointer"
               >
@@ -2596,6 +3038,33 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-[#2C1810] mb-1">
+                    Cover Image / Banner URL (Optional)
+                  </label>
+                  <input
+                    type="url"
+                    value={masterForm.coverImageUrl}
+                    onChange={(e) => setMasterForm({ ...masterForm, coverImageUrl: e.target.value })}
+                    placeholder="https://..."
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-[#2C1810] mb-1">
+                    Key Objectives (Optional, one per line)
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={masterForm.objectivesText}
+                    onChange={(e) => setMasterForm({ ...masterForm, objectivesText: e.target.value })}
+                    placeholder={'Eliminate campus single-use bags\nTrack group verification streaks'}
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-[#2C1810] mb-1">
                     Required Actions (one per line)
                   </label>
                   <textarea
@@ -2730,8 +3199,18 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
           )}
 
           {(() => {
-            const activeAndUpcoming = challenges.filter((c) => !isChallengeExpired(c));
-            const expiredHistory = challenges.filter((c) => isChallengeExpired(c));
+            const topLevelChallenges = challenges.filter((c) => !isMasterHostedChildChallenge(c));
+            const hostedByMasterId: Record<string, Challenge[]> = {};
+            challenges.forEach((c) => {
+              if (isMasterHostedChildChallenge(c) && c.parentMasterChallengeId) {
+                if (!hostedByMasterId[c.parentMasterChallengeId]) {
+                  hostedByMasterId[c.parentMasterChallengeId] = [];
+                }
+                hostedByMasterId[c.parentMasterChallengeId].push(c);
+              }
+            });
+            const activeAndUpcoming = topLevelChallenges.filter((c) => !isChallengeExpired(c));
+            const expiredHistory = topLevelChallenges.filter((c) => isChallengeExpired(c));
 
             const renderGroupManagementPanel = (c: Challenge) => {
               if (expandedGroupsChallengeId !== c.id) return null;
@@ -3082,6 +3561,35 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                       })}
                     </div>
                   </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-bold text-[#2C1810] mb-1">
+                        Cover Image URL (Optional)
+                      </label>
+                      <input
+                        type="url"
+                        value={editMasterForm.coverImageUrl}
+                        onChange={(e) =>
+                          setEditMasterForm((f) => ({ ...f, coverImageUrl: e.target.value }))
+                        }
+                        placeholder="https://..."
+                        className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-[#2C1810] mb-1">
+                        Objectives (One per line)
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={editMasterForm.objectivesText}
+                        onChange={(e) =>
+                          setEditMasterForm((f) => ({ ...f, objectivesText: e.target.value }))
+                        }
+                        className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                      />
+                    </div>
+                  </div>
                   <div>
                     <label className="block text-[11px] font-bold text-[#2C1810] mb-1">Description</label>
                     <textarea
@@ -3110,6 +3618,282 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                       {isSavingMasterEdit ? 'Saving...' : 'Save Master Challenge'}
                     </button>
                   </div>
+                </div>
+              );
+            };
+
+            const renderHostedChallengesPanel = (master: Challenge) => {
+              if (expandedHostedMasterId !== master.id) return null;
+              const children = hostedByMasterId[master.id] || [];
+              const isMasterClosed = master.status === 'COMPLETED' || master.status === 'INACTIVE' || isChallengeExpired(master);
+              return (
+                <div className="p-4 rounded-xl bg-[#FDFBF7] border border-[#D4AF37]/60 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-xs font-bold text-[#2C1810] uppercase flex items-center gap-1.5">
+                        <Award className="w-3.5 h-3.5 text-[#D4AF37]" />
+                        <span>Hosted Challenges inside "{master.title}" ({children.length})</span>
+                      </h4>
+                      <p className="text-[11px] text-[#795548]">
+                        Unlimited hosted child challenges. Members registered once under this Master Challenge participate across all hosted challenges under their locked group.
+                      </p>
+                    </div>
+                    {!isMasterClosed && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setShowAddHostedFormForMasterId((prev) => (prev === master.id ? null : master.id))
+                        }
+                        className="px-3 py-1.5 rounded-xl bg-[#2C1810] text-[#D4AF37] text-xs font-bold hover:bg-[#3E2723] flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <PlusCircle className="w-3.5 h-3.5" />
+                        <span>{showAddHostedFormForMasterId === master.id ? 'Cancel New Hosted' : 'Add Hosted Challenge'}</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {showAddHostedFormForMasterId === master.id && !isMasterClosed && (
+                    <div className="p-3.5 rounded-xl bg-white border border-[#D4AF37]/60 space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        <div className="sm:col-span-2">
+                          <label className="block text-[11px] font-bold text-[#2C1810] mb-1">Hosted Challenge Title</label>
+                          <input
+                            type="text"
+                            value={hostedDraftForm.title}
+                            onChange={(e) => setHostedDraftForm((f) => ({ ...f, title: e.target.value }))}
+                            placeholder="e.g. Week 1 Reusable Bag Campus Blitz"
+                            className="w-full px-3 py-1.5 rounded-lg bg-[#FDFBF7] border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-[#2C1810] mb-1">Points Reward</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={10000}
+                            value={hostedDraftForm.pointsReward}
+                            onChange={(e) =>
+                              setHostedDraftForm((f) => ({
+                                ...f,
+                                pointsReward: parseInt(e.target.value, 10) || 25,
+                              }))
+                            }
+                            className="w-full px-3 py-1.5 rounded-lg bg-[#FDFBF7] border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                          />
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] font-bold text-[#2C1810] mb-1">Start Date &amp; Time</label>
+                          <input
+                            type="datetime-local"
+                            value={hostedDraftForm.startLocal}
+                            onChange={(e) => setHostedDraftForm((f) => ({ ...f, startLocal: e.target.value }))}
+                            className="w-full px-3 py-1.5 rounded-lg bg-[#FDFBF7] border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-[#2C1810] mb-1">Expiration Date &amp; Time</label>
+                          <input
+                            type="datetime-local"
+                            value={hostedDraftForm.endLocal}
+                            onChange={(e) => setHostedDraftForm((f) => ({ ...f, endLocal: e.target.value }))}
+                            className="w-full px-3 py-1.5 rounded-lg bg-[#FDFBF7] border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 p-2 rounded-lg bg-[#FDFBF7] border border-[#2C1810]/10">
+                        <span className="text-[11px] font-bold text-[#2C1810]">Cross-Group Peer Review</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setHostedDraftForm((f) => ({ ...f, peerReviewEnabled: !f.peerReviewEnabled }))
+                          }
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                            hostedDraftForm.peerReviewEnabled
+                              ? 'bg-[#2C1810] text-[#D4AF37] border-[#D4AF37]'
+                              : 'bg-stone-100 text-[#5D4037] border-[#2C1810]/15'
+                          }`}
+                        >
+                          {hostedDraftForm.peerReviewEnabled ? 'ON' : 'OFF'}
+                        </button>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-bold text-[#2C1810] mb-1">Description &amp; Rules</label>
+                        <textarea
+                          rows={3}
+                          value={hostedDraftForm.description}
+                          onChange={(e) => setHostedDraftForm((f) => ({ ...f, description: e.target.value }))}
+                          placeholder="Describe actions, proof format, and rules for this hosted challenge..."
+                          className="w-full px-3 py-1.5 rounded-lg bg-[#FDFBF7] border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                        />
+                      </div>
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowAddHostedFormForMasterId(null)}
+                          className="px-3 py-1.5 rounded-lg text-xs font-bold text-[#795548] cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isSavingHostedChild}
+                          onClick={() => handleCreateHostedChild(master.id)}
+                          className="px-4 py-1.5 rounded-lg bg-[#2C1810] text-[#D4AF37] text-xs font-bold cursor-pointer disabled:opacity-50"
+                        >
+                          {isSavingHostedChild ? 'Adding...' : 'Publish Hosted Challenge'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {children.length === 0 ? (
+                    <p className="text-xs text-[#8D6E63] p-3 rounded-lg bg-white border border-[#2C1810]/10">
+                      No hosted child challenges added yet. Use "Add Hosted Challenge" above to host challenges inside this Master Challenge.
+                    </p>
+                  ) : (
+                    <div className="space-y-2">
+                      {children.map((child) => {
+                        const childExpired = isChallengeExpired(child);
+                        const isChildEditing = editingHostedChildId === child.id;
+                        return (
+                          <div key={child.id} className="p-3 rounded-xl bg-white border border-[#2C1810]/10 space-y-2">
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                              <div className="space-y-0.5">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-xs font-bold text-[#2C1810]">{child.title}</span>
+                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#2C1810] text-[#D4AF37]">
+                                    +{child.pointsReward} pts
+                                  </span>
+                                  <span className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                                    child.status === 'INACTIVE' || childExpired
+                                      ? 'bg-stone-100 text-stone-700 border-stone-200'
+                                      : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  }`}>
+                                    {getChallengeRemainingLabel(child)}
+                                  </span>
+                                  <span className="text-[10px] font-semibold text-[#5D4037]">
+                                    Peer Review: {child.peerReviewEnabled ? 'ON' : 'OFF'}
+                                  </span>
+                                </div>
+                                <p className="text-[11px] text-[#795548]">
+                                  {new Date(child.startAtMs || child.startDate).toLocaleString()} → {new Date(child.endAtMs || child.endDate).toLocaleString()}
+                                </p>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenEditHostedChild(child)}
+                                  className="px-2.5 py-1 rounded-lg bg-stone-100 text-[#2C1810] text-[11px] font-bold hover:bg-stone-200 cursor-pointer"
+                                >
+                                  {isChildEditing ? 'Close' : 'Edit'}
+                                </button>
+                                {!childExpired && child.status !== 'INACTIVE' && (
+                                  <button
+                                    type="button"
+                                    disabled={isSavingHostedChild}
+                                    onClick={() => handleCloseHostedChild(child.id, 'COMPLETED')}
+                                    className="px-2.5 py-1 rounded-lg bg-amber-50 text-amber-900 border border-amber-200 text-[11px] font-bold hover:bg-amber-100 cursor-pointer"
+                                  >
+                                    Close
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={isSavingHostedChild}
+                                  onClick={() => handleDeleteHostedChild(child.id)}
+                                  className="p-1 rounded-lg text-red-600 hover:bg-red-50 cursor-pointer"
+                                  title="Delete Hosted Challenge"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+
+                            {isChildEditing && (
+                              <div className="p-3 rounded-lg bg-[#FDFBF7] border border-[#D4AF37]/50 space-y-2.5">
+                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                  <input
+                                    type="text"
+                                    value={editHostedChildForm.title}
+                                    onChange={(e) => setEditHostedChildForm((f) => ({ ...f, title: e.target.value }))}
+                                    className="sm:col-span-2 px-2.5 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                                  />
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    value={editHostedChildForm.pointsReward}
+                                    onChange={(e) =>
+                                      setEditHostedChildForm((f) => ({
+                                        ...f,
+                                        pointsReward: parseInt(e.target.value, 10) || 25,
+                                      }))
+                                    }
+                                    className="px-2.5 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                                  />
+                                </div>
+                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                  <input
+                                    type="datetime-local"
+                                    value={editHostedChildForm.startLocal}
+                                    onChange={(e) => setEditHostedChildForm((f) => ({ ...f, startLocal: e.target.value }))}
+                                    className="px-2.5 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                                  />
+                                  <input
+                                    type="datetime-local"
+                                    value={editHostedChildForm.endLocal}
+                                    onChange={(e) => setEditHostedChildForm((f) => ({ ...f, endLocal: e.target.value }))}
+                                    className="px-2.5 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                                  />
+                                  <select
+                                    value={editHostedChildForm.status}
+                                    onChange={(e) =>
+                                      setEditHostedChildForm((f) => ({
+                                        ...f,
+                                        status: e.target.value as Challenge['status'],
+                                      }))
+                                    }
+                                    className="px-2.5 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                                  >
+                                    <option value="ACTIVE">ACTIVE</option>
+                                    <option value="UPCOMING">UPCOMING</option>
+                                    <option value="INACTIVE">INACTIVE</option>
+                                    <option value="COMPLETED">COMPLETED</option>
+                                  </select>
+                                </div>
+                                <textarea
+                                  rows={2}
+                                  value={editHostedChildForm.description}
+                                  onChange={(e) => setEditHostedChildForm((f) => ({ ...f, description: e.target.value }))}
+                                  className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#2C1810]/20 text-xs text-[#2C1810]"
+                                />
+                                <div className="flex items-center justify-between">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setEditHostedChildForm((f) => ({ ...f, peerReviewEnabled: !f.peerReviewEnabled }))
+                                    }
+                                    className="px-2.5 py-1 rounded-lg bg-white border border-[#2C1810]/15 text-[11px] font-bold text-[#2C1810] cursor-pointer"
+                                  >
+                                    Peer Review: {editHostedChildForm.peerReviewEnabled ? 'ON' : 'OFF'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isSavingHostedChild}
+                                    onClick={() => handleSaveHostedChildEdit(child.id)}
+                                    className="px-3.5 py-1.5 rounded-lg bg-[#2C1810] text-[#D4AF37] text-xs font-bold cursor-pointer"
+                                  >
+                                    {isSavingHostedChild ? 'Saving...' : 'Save Hosted Challenge'}
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               );
             };
@@ -3173,6 +3957,11 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                                     {c.masterGroupsCount} Group(s)
                                   </span>
                                 )}
+                                {isMaster && (
+                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#FDFBF7] text-[#2C1810] border border-[#D4AF37]/40">
+                                    {(hostedByMasterId[c.id]?.length ?? c.hostedChallengesCount ?? 0)} Hosted Challenge(s)
+                                  </span>
+                                )}
                               </div>
                               <p className="text-[11px] text-[#795548]">
                                 Eligible:{' '}
@@ -3191,6 +3980,18 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                             <div className="flex flex-wrap items-center gap-2 flex-shrink-0">
                               {isMaster ? (
                                 <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleHostedPanel(c)}
+                                    className="px-3 py-1.5 rounded-xl bg-[#2C1810] text-[#D4AF37] border border-[#D4AF37] text-[11px] font-bold hover:bg-[#3E2723] flex items-center gap-1.5 cursor-pointer"
+                                  >
+                                    <Award className="w-3.5 h-3.5" />
+                                    <span>
+                                      {expandedHostedMasterId === c.id
+                                        ? 'Hide Hosted'
+                                        : `Hosted Challenges (${hostedByMasterId[c.id]?.length ?? c.hostedChallengesCount ?? 0})`}
+                                    </span>
+                                  </button>
                                   <button
                                     type="button"
                                     onClick={() => handleToggleManageGroupsPanel(c.id)}
@@ -3415,6 +4216,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                             </div>
                           )}
 
+                          {isMaster && renderHostedChallengesPanel(c)}
                           {isMaster && renderEditMasterPanel(c)}
                           {isMaster && renderGroupManagementPanel(c)}
                         </div>
@@ -3478,6 +4280,13 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                                 <>
                                   <button
                                     type="button"
+                                    onClick={() => handleToggleHostedPanel(c)}
+                                    className="px-3 py-1.5 rounded-xl bg-white border border-[#2C1810]/20 text-[11px] font-bold text-[#2C1810] cursor-pointer"
+                                  >
+                                    Hosted ({hostedByMasterId[c.id]?.length ?? c.hostedChallengesCount ?? 0})
+                                  </button>
+                                  <button
+                                    type="button"
                                     onClick={() => handleToggleManageGroupsPanel(c.id)}
                                     className="px-3 py-1.5 rounded-xl bg-white border border-[#D4AF37] text-[11px] font-bold text-[#2C1810] cursor-pointer"
                                   >
@@ -3505,6 +4314,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                             </div>
                           </div>
 
+                          {isMaster && renderHostedChallengesPanel(c)}
                           {isMaster && renderEditMasterPanel(c)}
                           {isMaster && renderGroupManagementPanel(c)}
                         </div>
@@ -4373,6 +5183,165 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
               )}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {/* Tab 10: System Health & Full Diagnostics Inspector (TOP_ADMIN ONLY) */}
+      {activeTab === 'health' && (
+        <div className="space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-4 rounded-2xl border border-[#2C1810]/10 shadow-2xs">
+            <div>
+              <h2 className="text-base font-bold text-[#2C1810]">
+                System Health &amp; Diagnostics Inspector (Top Admin)
+              </h2>
+              <p className="text-xs text-[#795548]">
+                Server runtime readiness, Firestore connectivity/quota health, Cloudinary status, startup timings, and sync error telemetry (all credentials &amp; PII redacted).
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadTopAdminHealthDiagnostics()}
+              disabled={isLoadingHealth}
+              className="px-3.5 py-2 rounded-xl bg-[#2C1810] text-[#D4AF37] hover:bg-[#3E2723] text-xs font-bold flex items-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingHealth ? 'animate-spin' : ''}`} />
+              <span>Run Diagnostics Refresh</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="p-4 rounded-2xl bg-white border border-[#2C1810]/10">
+              <span className="text-[11px] font-bold uppercase text-[#8D6E63] block">Overall Status</span>
+              <span className="text-xl font-black text-[#2C1810] mt-1 block">
+                {serverHealthReport?.overallStatus || clientDiagnostics?.summary.overallStatus || 'HEALTHY'}
+              </span>
+              <span className="text-[11px] text-[#795548]">
+                Client {clientDiagnostics?.summary.isOnline ?? true ? 'Online' : 'Offline'}
+              </span>
+            </div>
+            <div className="p-4 rounded-2xl bg-white border border-[#2C1810]/10">
+              <span className="text-[11px] font-bold uppercase text-[#8D6E63] block">Firestore Admin Probe</span>
+              <span className="text-xl font-black text-[#2C1810] mt-1 block capitalize">
+                {serverHealthReport?.services.database || 'checked'}
+              </span>
+              <span className="text-[11px] text-[#795548]">
+                {serverHealthReport?.firebaseAdmin.firestoreLatencyMs !== null &&
+                serverHealthReport?.firebaseAdmin.firestoreLatencyMs !== undefined
+                  ? `Latency: ${serverHealthReport.firebaseAdmin.firestoreLatencyMs} ms`
+                  : 'Latency unavailable'}
+              </span>
+            </div>
+            <div className="p-4 rounded-2xl bg-white border border-[#2C1810]/10">
+              <span className="text-[11px] font-bold uppercase text-[#8D6E63] block">Cache Hit / Read Docs</span>
+              <span className="text-xl font-black text-[#2C1810] mt-1 block">
+                {localFirstMetrics?.cacheHits || 0} hits
+              </span>
+              <span className="text-[11px] text-[#795548]">
+                Est. {localFirstMetrics?.firestoreReadDocsEstimated || 0} docs read • {localFirstMetrics?.staticVersionSkips || 0} skipped
+              </span>
+            </div>
+            <div className="p-4 rounded-2xl bg-white border border-[#2C1810]/10">
+              <span className="text-[11px] font-bold uppercase text-[#8D6E63] block">Init &amp; Sync Health</span>
+              <span className="text-xl font-black text-[#2C1810] mt-1 block">
+                {clientDiagnostics?.duplicateInitializationCount || 0} dup init
+              </span>
+              <span className="text-[11px] text-[#795548]">
+                {clientDiagnostics?.quotaErrors.length || 0} quota errs • {clientDiagnostics?.syncErrors.length || 0} sync errs
+              </span>
+            </div>
+          </div>
+
+          {serverHealthReport && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="p-4 rounded-2xl bg-white border border-[#2C1810]/10 space-y-2 text-xs">
+                <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#2C1810]">
+                  Server Runtime &amp; Cloudinary Readiness
+                </h3>
+                <div className="grid grid-cols-2 gap-2 text-[#5D4037]">
+                  <div>Runtime: <strong className="text-[#2C1810]">{serverHealthReport.runtime.nodeVersion}</strong></div>
+                  <div>Environment: <strong className="text-[#2C1810]">{serverHealthReport.runtime.environment}</strong></div>
+                  <div>Uptime: <strong className="text-[#2C1810]">{serverHealthReport.runtime.uptimeSeconds}s</strong></div>
+                  <div>Memory RSS / Heap: <strong className="text-[#2C1810]">{serverHealthReport.runtime.memoryRssMb} / {serverHealthReport.runtime.heapUsedMb} MB</strong></div>
+                  <div>Cloudinary Configured: <strong className="text-[#2C1810]">{serverHealthReport.cloudinary.configured ? 'Yes' : 'No'}</strong></div>
+                  <div>Storage Used: <strong className="text-[#2C1810]">{Math.round((localFirstMetrics?.storageBytesUsed || 0) / 1024)} KB</strong></div>
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-white border border-[#2C1810]/10 space-y-2 text-xs">
+                <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#2C1810]">
+                  Firebase Admin &amp; Named Database Check
+                </h3>
+                <div className="grid grid-cols-2 gap-2 text-[#5D4037]">
+                  <div>Project: <strong className="text-[#2C1810]">{serverHealthReport.firebaseAdmin.projectId}</strong></div>
+                  <div>Service Creds: <strong className="text-[#2C1810]">{serverHealthReport.firebaseAdmin.credentialsConfigured ? 'Ready' : 'Fallback'}</strong></div>
+                  <div>Auth Ready: <strong className="text-[#2C1810]">{serverHealthReport.firebaseAdmin.authReady ? 'Yes' : 'No'}</strong></div>
+                  <div>Push FCM: <strong className="text-[#2C1810]">{serverHealthReport.firebaseAdmin.fcmPermissionAvailable ? 'Available' : 'Limited'}</strong></div>
+                </div>
+                {serverHealthReport.firebaseAdmin.firestoreErrorSummary && (
+                  <p className="text-[11px] text-amber-800 bg-amber-50 p-2 rounded-lg border border-amber-200">
+                    {serverHealthReport.firebaseAdmin.firestoreErrorSummary}
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
+          {clientDiagnostics && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="p-4 rounded-2xl bg-white border border-[#2C1810]/10 space-y-2">
+                <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#2C1810]">
+                  Startup Performance &amp; Initialization Cycles ({clientDiagnostics.initializationCycles.length})
+                </h3>
+                <div className="text-xs text-[#5D4037] grid grid-cols-2 gap-2 pb-2 border-b border-[#2C1810]/10">
+                  <div>Last Boot: <strong>{clientDiagnostics.performanceMetrics.lastBootDurationMs ?? '—'} ms</strong></div>
+                  <div>Avg Startup: <strong>{clientDiagnostics.performanceMetrics.averageStartupMs ?? '—'} ms</strong></div>
+                  <div>Cache Hydrate: <strong>{clientDiagnostics.performanceMetrics.lastCacheHydrationDurationMs ?? '—'} ms</strong></div>
+                  <div>Remote Sync: <strong>{clientDiagnostics.performanceMetrics.lastRemoteSyncDurationMs ?? '—'} ms</strong></div>
+                </div>
+                <div className="max-h-48 overflow-y-auto space-y-1.5">
+                  {clientDiagnostics.initializationCycles.length === 0 ? (
+                    <p className="text-xs text-[#8D6E63]">No initialization cycles recorded yet.</p>
+                  ) : (
+                    clientDiagnostics.initializationCycles.map((cyc) => (
+                      <div key={cyc.cycleId} className="p-2 rounded-lg bg-[#FDFBF7] border border-[#2C1810]/10 text-[11px] flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[#2C1810] truncate">
+                          {cyc.reason} • {new Date(cyc.startedAt).toLocaleTimeString()}
+                        </span>
+                        <span className={`px-2 py-0.5 rounded font-bold ${cyc.duplicateDetected ? 'bg-amber-100 text-amber-900' : 'bg-emerald-50 text-emerald-700'}`}>
+                          {cyc.duplicateDetected ? 'Duplicate' : cyc.reinitialized ? 'Reinit' : 'Clean'} ({cyc.eventsCount})
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-white border border-[#2C1810]/10 space-y-2">
+                <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#2C1810]">
+                  Recent Quota &amp; Sync Events ({clientDiagnostics.quotaErrors.length + clientDiagnostics.syncErrors.length})
+                </h3>
+                <div className="max-h-56 overflow-y-auto space-y-1.5">
+                  {[...clientDiagnostics.quotaErrors, ...clientDiagnostics.syncErrors]
+                    .sort((a, b) => (b.timestampMs || 0) - (a.timestampMs || 0))
+                    .slice(0, 20)
+                    .map((ev) => (
+                      <div key={ev.id} className="p-2 rounded-lg bg-[#FDFBF7] border border-[#2C1810]/10 text-[11px] space-y-0.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-[#2C1810]">{ev.type}</span>
+                          <span className="text-[#8D6E63]">{new Date(ev.timestamp).toLocaleTimeString()}</span>
+                        </div>
+                        {ev.errorSummary && <p className="text-[#795548]">{ev.errorSummary}</p>}
+                      </div>
+                    ))}
+                  {clientDiagnostics.quotaErrors.length + clientDiagnostics.syncErrors.length === 0 && (
+                    <p className="text-xs text-emerald-700 font-semibold">
+                      No recent quota or synchronization errors recorded.
+                    </p>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

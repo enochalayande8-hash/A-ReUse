@@ -12,6 +12,9 @@ import {
   formatEligibleCategoriesLabel,
   getChallengeButtonState,
   isMasterChallenge,
+  isMasterHostedChildChallenge,
+  isAnyMasterScopeChallenge,
+  getMasterContainerId,
 } from '../utils/challengeUtils';
 import { getDailyEnvironmentalFact } from '../utils/environmentalEducation';
 import {
@@ -91,7 +94,9 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   const safeChallenges = Array.isArray(challenges) ? challenges : [];
   const dailyFact = getDailyEnvironmentalFact(factOffset);
 
-  const activeChallenges = safeChallenges.filter((c) => isChallengeActive(c));
+  const activeChallenges = safeChallenges.filter(
+    (c) => isChallengeActive(c) && !isMasterHostedChildChallenge(c)
+  );
   const displayedActiveChallenges = activeChallenges.slice(0, 3);
 
   const hasVerifiedActivity =
@@ -133,8 +138,9 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
       }));
       return;
     }
-    if (isMasterChallenge(challenge)) {
-      const hasReg = masterRegs.some((r) => r.challengeId === challenge.id);
+    if (isAnyMasterScopeChallenge(challenge)) {
+      const containerId = getMasterContainerId(challenge);
+      const hasReg = masterRegs.some((r) => r.challengeId === containerId);
       if (!hasReg) {
         handleOpenChallengeDetails(challenge.id);
         return;
@@ -287,6 +293,9 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
               const expiringSoon = isChallengeExpiringSoon(challenge);
               const cta = getChallengeButtonState(challenge, user, userSubmissions);
               const isMaster = isMasterChallenge(challenge);
+              const hostedChildrenCount = isMaster
+                ? safeChallenges.filter((child) => child.parentMasterChallengeId === challenge.id).length
+                : 0;
               const participants = Number(participantCounts[challenge.id] || 0);
               const cardError = eligibilityErrorByChallenge[challenge.id];
               const isMasterRegJoined =
@@ -315,7 +324,10 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                       </span>
                       {isMaster && (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#40281d] text-[#f4df9e] border border-[#e8ce82]">
-                          <span>Master Challenge</span>
+                          <span>
+                            Master Challenge
+                            {hostedChildrenCount > 0 ? ` • ${hostedChildrenCount} Hosted` : ''}
+                          </span>
                         </span>
                       )}
                       {challenge.peerReviewEnabled === true && (

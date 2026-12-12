@@ -5,6 +5,7 @@ import {
   CommunityPost,
   LeaderboardEntry,
   MasterChallengeRegistration,
+  MasterGroupScoreboardEntry,
   OrganizationProfile,
   PeerReviewQueueItem,
   Prize,
@@ -25,6 +26,7 @@ export interface PublicOfflineSnapshot {
   leaderboard?: LeaderboardEntry[];
   challengeLeaderboards?: Record<string, ChallengeLeaderboardEntry[]>;
   masterChallengeLeaderboards?: Record<string, ChallengeLeaderboardEntry[]>;
+  masterGroupScoreboards?: Record<string, MasterGroupScoreboardEntry[]>;
   participantCounts?: Record<string, number>;
   communityPosts?: CommunityPost[];
   orgProfile?: OrganizationProfile;
@@ -167,6 +169,14 @@ export function writePublicSnapshot(partial: Partial<PublicOfflineSnapshot>): vo
       10,
       40
     );
+  }
+  if (partial.masterGroupScoreboards !== undefined) {
+    const sanitizedGroups: Record<string, MasterGroupScoreboardEntry[]> = {};
+    for (const [mid, list] of Object.entries(partial.masterGroupScoreboards).slice(0, 15)) {
+      if (!Array.isArray(list)) continue;
+      sanitizedGroups[mid] = list.slice(0, 40);
+    }
+    next.masterGroupScoreboards = sanitizedGroups;
   }
   if (partial.participantCounts !== undefined) {
     next.participantCounts = partial.participantCounts;

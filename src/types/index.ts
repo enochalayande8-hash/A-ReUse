@@ -250,12 +250,21 @@ export interface ProofSubmission {
   ledgerHistory?: PointsTransaction[];
   // Master Challenge group binding
   isMasterChallenge?: boolean;
+  masterContainerId?: string;
+  parentMasterChallengeId?: string;
   masterGroupId?: string;
   masterGroupName?: string;
   operationId?: string;
 }
 
 export type ChallengeStatus = 'ACTIVE' | 'UPCOMING' | 'COMPLETED' | 'INACTIVE';
+
+export type ChallengeLifecycleState =
+  | 'DRAFT'
+  | 'SCHEDULED'
+  | 'ACTIVE'
+  | 'COMPLETED'
+  | 'CANCELLED';
 
 export type MasterChallengeGroupStatus = 'ACTIVE' | 'INACTIVE';
 
@@ -309,12 +318,19 @@ export interface Challenge {
   renewCount?: number;
   renewalCount?: number;
   status: ChallengeStatus;
+  lifecycleState?: ChallengeLifecycleState;
   createdAt: string;
   updatedAt?: string;
   createdBy: string;
-  // Master Challenge configuration
+  // Master Challenge container & hosted child challenge configuration
   isMasterChallenge?: boolean;
-  challengeType?: 'STANDARD' | 'MASTER';
+  challengeType?: 'STANDARD' | 'MASTER' | 'MASTER_CHILD';
+  parentMasterChallengeId?: string;
+  masterChallengeId?: string;
+  masterChallengeTitle?: string;
+  coverImageUrl?: string;
+  objectives?: string[];
+  hostedChallengesCount?: number;
   startAtMs?: number;
   endAtMs?: number;
   masterGroupsCount?: number;
@@ -547,10 +563,22 @@ export interface ChallengeLeaderboardEntry {
   masterGroupName?: string;
 }
 
+export interface MasterGroupScoreboardEntry {
+  groupRecordId: string;
+  groupName: string;
+  totalPoints: number;
+  approvedSubmissionsCount: number;
+  participatingMembersCount: number;
+  bagsAvoided: number;
+  rank: number;
+  status?: MasterChallengeGroupStatus;
+}
+
 export interface RankingsResponse {
   globalLeaderboard: LeaderboardEntry[];
   challengeLeaderboards: Record<string, ChallengeLeaderboardEntry[]>;
   masterChallengeLeaderboards: Record<string, ChallengeLeaderboardEntry[]>;
+  masterGroupScoreboards?: Record<string, MasterGroupScoreboardEntry[]>;
   participantCounts: Record<string, number>;
   generatedAt?: string;
   stale?: boolean;
@@ -570,3 +598,71 @@ export interface SystemStats {
   activeChallengesCount: number;
   activePrizesCount: number;
 }
+
+export interface CachedSystemStatsSnapshot {
+  stats: SystemStats;
+  lastUpdatedAt: string;
+  source: 'live' | 'cache' | 'derived';
+  availability: 'fresh' | 'stale' | 'offline' | 'unavailable';
+  errorReason?: string;
+}
+
+export type SystemHealthOverallStatus = 'HEALTHY' | 'DEGRADED' | 'LIMITED' | 'UNAVAILABLE';
+
+export interface AdminSystemHealthResponse {
+  role: 'ADMIN';
+  overallStatus: SystemHealthOverallStatus;
+  checkedAt: string;
+  services: {
+    api: 'operational' | 'degraded';
+    database: 'operational' | 'degraded' | 'unavailable';
+    mediaStorage: 'configured' | 'unconfigured';
+    pushDelivery: 'available' | 'limited' | 'unconfigured';
+  };
+  notices: string[];
+}
+
+export interface TopAdminSystemHealthResponse {
+  role: 'TOP_ADMIN';
+  overallStatus: SystemHealthOverallStatus;
+  checkedAt: string;
+  services: {
+    api: 'operational' | 'degraded';
+    database: 'operational' | 'degraded' | 'unavailable';
+    mediaStorage: 'configured' | 'unconfigured';
+    pushDelivery: 'available' | 'limited' | 'unconfigured';
+  };
+  runtime: {
+    nodeVersion: string;
+    platform: string;
+    uptimeSeconds: number;
+    memoryRssMb: number;
+    heapUsedMb: number;
+    heapTotalMb: number;
+    environment: string;
+    vercelRegion?: string;
+  };
+  firebaseAdmin: {
+    projectId: string;
+    databaseId: string;
+    credentialsConfigured: boolean;
+    authReady: boolean;
+    firestoreReady: boolean;
+    messagingReady: boolean;
+    firestoreLatencyMs: number | null;
+    firestoreReachable: boolean;
+    firestoreErrorSummary: string | null;
+    fcmPermissionAvailable: boolean;
+    fcmStatusReason: string | null;
+  };
+  cloudinary: {
+    configured: boolean;
+    cloudNameConfigured: boolean;
+    apiKeyConfigured: boolean;
+    apiSecretConfigured: boolean;
+  };
+  notices: string[];
+}
+
+export type SystemHealthResponse = AdminSystemHealthResponse | TopAdminSystemHealthResponse;
+

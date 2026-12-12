@@ -327,6 +327,12 @@ export async function getUserActionQueue(uid?: string | null): Promise<StoredQue
   return items;
 }
 
+export async function getActionQueueCount(uid?: string | null): Promise<number> {
+  if (!uid) return 0;
+  const items = await getUserActionQueue(uid);
+  return items.filter((q) => q.status !== 'SUBMITTED').length;
+}
+
 export async function getPendingQueuedProfileUpdate(
   uid?: string | null
 ): Promise<Record<string, any> | null> {

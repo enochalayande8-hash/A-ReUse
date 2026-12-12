@@ -7,6 +7,7 @@ import {
   isDeviceOnline,
   readLocalBioStateSync,
   resolveAuthoritativeBio,
+  subscribeActionQueue,
 } from '../services/localFirst';
 import { api } from '../services/api';
 import { getUserBadges, MovementBadge } from '../utils/badgeUtils';
@@ -57,8 +58,31 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   const initialUserRef = useRef<Partial<User> | null | undefined>(initialUser);
   initialUserRef.current = initialUser;
   const [profileUser, setProfileUser] = useState<Partial<User> | null>(initialUser || null);
+  const [queuedBio, setQueuedBio] = useState<string | undefined>(undefined);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [activeTab, setActiveTab] = useState<'stats' | 'badges' | 'info'>('stats');
+
+  useEffect(() => {
+    if (!isOpen || !userId || !viewer?.id || viewer.id !== userId) {
+      setQueuedBio(undefined);
+      return;
+    }
+    let active = true;
+    const loadQueued = async () => {
+      const queuedUpdates = await getPendingQueuedProfileUpdate(userId).catch(() => null);
+      if (active) {
+        setQueuedBio(typeof queuedUpdates?.bio === 'string' ? queuedUpdates.bio : undefined);
+      }
+    };
+    void loadQueued();
+    const unsub = subscribeActionQueue(() => {
+      void loadQueued();
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [isOpen, userId, viewer?.id]);
 
   useEffect(() => {
     if (!isOpen || !userId) {
@@ -104,13 +128,16 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
               ...fetched,
             };
             if (isSelfModal) {
-              const queuedUpdates = getPendingQueuedProfileUpdate(userId);
+              const queuedUpdates = await getPendingQueuedProfileUpdate(userId).catch(() => null);
+              const queuedBioVal =
+                typeof queuedUpdates?.bio === 'string' ? queuedUpdates.bio : undefined;
+              setQueuedBio(queuedBioVal);
               const resolvedBio = resolveAuthoritativeBio({
                 remoteUser: fetched,
                 cachedUser: viewer,
                 fallbackUser: initialUserRef.current,
                 localBioState: readLocalBioStateSync(userId),
-                queuedBio: typeof queuedUpdates?.bio === 'string' ? queuedUpdates.bio : undefined,
+                queuedBio: queuedBioVal,
               });
               if (resolvedBio !== undefined) {
                 merged.bio = resolvedBio;
@@ -173,13 +200,12 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     ...(profileUser || {}),
   } as User;
   if (isSelfModal) {
-    const queuedUpdates = getPendingQueuedProfileUpdate(userId);
     const resolvedSelfBio = resolveAuthoritativeBio({
       remoteUser: profileUser,
       cachedUser: viewer,
       fallbackUser: initialUser,
       localBioState: readLocalBioStateSync(userId),
-      queuedBio: typeof queuedUpdates?.bio === 'string' ? queuedUpdates.bio : undefined,
+      queuedBio,
     });
     if (resolvedSelfBio !== undefined) {
       rawUser.bio = resolvedSelfBio;

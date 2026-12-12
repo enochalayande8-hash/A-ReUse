@@ -67,6 +67,7 @@ import {
   getPendingQueuedProfileUpdate,
   isDeviceOnline,
   markCategoryStale,
+  markInitializationCycleCleanUnmount,
   markLocalBioSynced,
   markStartupReady,
   persistActiveDisplayProfileHint,
@@ -876,6 +877,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       return () => {
         isMounted = false;
+        markInitializationCycleCleanUnmount(cycleId);
       };
     }
 
@@ -1003,6 +1005,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => {
       isMounted = false;
       unsubscribe();
+      markInitializationCycleCleanUnmount(cycleId);
     };
   }, [transitionAccountSession, initialDisplayHint]);
 
@@ -1142,6 +1145,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 persistVerifiedOnboardingSnapshot(updatedSnapshot);
                 persistActiveDisplayProfileHint(updatedSnapshot);
                 void setCachedCategory('userProfile', updatedSnapshot, { uid: userId }).catch(() => {});
+                if (
+                  prev.role !== nextRole ||
+                  prev.adminStatus !== nextAdminStatus
+                ) {
+                  void auth?.currentUser?.getIdToken(true).catch(() => {});
+                }
                 if (
                   prev.verifiedPoints !== nextVerifiedPoints ||
                   prev.verifiedActionsCount !== nextVerifiedActions
@@ -1825,6 +1834,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       invalidateFirestoreCache('userDoc_' + targetId);
     }
     void markCategoryStale('registeredUsers').catch(() => {});
+    void markCategoryStale('publicUserProfiles').catch(() => {});
     void markCategoryStale('rankings').catch(() => {});
 
     return {

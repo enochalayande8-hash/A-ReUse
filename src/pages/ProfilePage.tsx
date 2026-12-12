@@ -8,11 +8,13 @@ import {
   getCachedCategory,
   getPendingQueuedProfileUpdate,
   isDeviceOnline,
+  readLocalBioState,
   readLocalBioStateSync,
   readProfileDraft,
   saveProfileDraft,
   setCachedCategory,
   shouldFetchCategory,
+  subscribeActionQueue,
 } from '../services/localFirst';
 import { EmptyState } from '../components/EmptyState';
 import { AchievementCardModal } from '../components/AchievementCardModal';
@@ -77,7 +79,16 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   onNavigateToAuth,
   onProfileUpdated,
 }) => {
-  const { user, isAuthenticated, isTopAdmin, isAdmin, logout, updateProfile, refreshUser } = useAuth();
+  const {
+    user,
+    isAuthenticated,
+    isTopAdmin,
+    isAdmin,
+    isOptimisticSession,
+    logout,
+    updateProfile,
+    refreshUser,
+  } = useAuth();
   const { tasks: bgTasks, startProfilePhotoUpload } = useBackgroundTasks();
   const isUploadingPhoto = bgTasks.some(
     (t) =>
@@ -117,7 +128,34 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     streakCount: user?.streakCount || user?.verifiedActionsCount || 0,
   });
   const [achievementModalOpen, setAchievementModalOpen] = useState(false);
+  const [hasPendingProfileSync, setHasPendingProfileSync] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const uid = user?.id;
+    if (!uid) {
+      setHasPendingProfileSync(false);
+      return;
+    }
+    let cancelled = false;
+    const refreshPendingState = async () => {
+      const [queued, localBio] = await Promise.all([
+        getPendingQueuedProfileUpdate(uid).catch(() => null),
+        readLocalBioState(uid).catch(() => readLocalBioStateSync(uid)),
+      ]);
+      if (!cancelled) {
+        setHasPendingProfileSync(Boolean(queued || localBio?.pendingSync));
+      }
+    };
+    void refreshPendingState();
+    const unsub = subscribeActionQueue(() => {
+      void refreshPendingState();
+    });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [user?.id, user?.bio, user?.updatedAt]);
 
   const syncFormWithUser = (currentUser: NonNullable<typeof user>) => {
     setFullName(currentUser.fullName || '');
@@ -253,7 +291,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
         });
       }
 
-      if (!isActive) return;
+      if (!isActive || isOptimisticSession) return;
 
       const sigUnchanged = cached?.data?.signature === syncSig;
       if (sigUnchanged && !(await shouldFetchCategory('badgeStats', { uid: user.id }))) {
@@ -268,7 +306,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
       lastBadgeSyncSigRef.current = syncSig;
       try {
-        const res = await api.syncBadges();
+        const res = await api.syncBadges({ force: !sigUnchanged });
         if (cancelled || !res?.success) return;
         const nextPayload: CachedBadgeStatsPayload = {
           signature: syncSig,
@@ -296,7 +334,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isActive, isAuthenticated, user?.id, user?.verifiedActionsCount, user?.verifiedBagsAvoided, user?.verifiedPoints, user?.streakCount, refreshUser]);
+  }, [isActive, isAuthenticated, isOptimisticSession, user?.id, user?.verifiedActionsCount, user?.verifiedBagsAvoided, user?.verifiedPoints, user?.streakCount, refreshUser]);
 
   if (!isAuthenticated || !user) {
     return (
@@ -543,8 +581,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                     </span>
                   )}
                 </p>
-                {(readLocalBioStateSync(user.id)?.pendingSync ||
-                  Boolean(getPendingQueuedProfileUpdate(user.id))) && (
+                {(hasPendingProfileSync || readLocalBioStateSync(user.id)?.pendingSync) && (
                   <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#f4df9e]/50 text-[#8b6508] border border-[#e8ce82]">
                     <Clock className="w-2.5 h-2.5" />
                     <span>Pending cloud sync (saved locally)</span>

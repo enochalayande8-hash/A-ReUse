@@ -81,6 +81,7 @@ import {
   ProofSubmission,
   PeerReviewQueueItem,
   MasterChallengeRegistration,
+  MasterGroupScoreboardEntry,
   OrganizationProfile,
   RankingsResponse,
   DEFAULT_ORGANIZATION_PROFILE,
@@ -135,6 +136,9 @@ const MainContent: React.FC = () => {
   const [masterChallengeLeaderboards, setMasterChallengeLeaderboards] = useState<
     Record<string, ChallengeLeaderboardEntry[]>
   >(() => initialPublicSnapshot?.masterChallengeLeaderboards || {});
+  const [masterGroupScoreboards, setMasterGroupScoreboards] = useState<
+    Record<string, MasterGroupScoreboardEntry[]>
+  >(() => initialPublicSnapshot?.masterGroupScoreboards || {});
   const [participantCounts, setParticipantCounts] = useState<Record<string, number>>(
     () => initialPublicSnapshot?.participantCounts || {}
   );
@@ -184,6 +188,7 @@ const MainContent: React.FC = () => {
   isOptimisticSessionRef.current = isOptimisticSession;
   const challengesRef = useRef<Challenge[]>(challenges);
   challengesRef.current = challenges;
+  const lastPushSyncAtRef = useRef<number>(0);
 
   const normalizeTab = (tab?: string | null): string => {
     if (!tab) return 'home';
@@ -210,14 +215,15 @@ const MainContent: React.FC = () => {
     setCurrentTab('proof');
   };
 
-  // Fetch Public Data (Deduplicated + cooldown-protected to avoid double boot reads)
+  // Fetch Public Data (Deduplicated + cooldown-protected + selective dirtyOnly sync)
   const fetchPublicData = useCallback(
-    async (options?: { force?: boolean; freshRankings?: boolean }) => {
+    async (options?: { force?: boolean; dirtyOnly?: boolean; freshRankings?: boolean }) => {
       const force = Boolean(options?.force);
+      const dirtyOnly = Boolean(options?.dirtyOnly);
       const freshRankings = Boolean(options?.freshRankings);
       const now = Date.now();
 
-      if (!force) {
+      if (!force && !dirtyOnly) {
         if (publicFetchInFlightRef.current) {
           return publicFetchInFlightRef.current;
         }
@@ -245,6 +251,7 @@ const MainContent: React.FC = () => {
               setLeaderboard(cachedRank.data.globalLeaderboard || []);
               setChallengeLeaderboards(cachedRank.data.challengeLeaderboards || {});
               setMasterChallengeLeaderboards(cachedRank.data.masterChallengeLeaderboards || {});
+              setMasterGroupScoreboards(cachedRank.data.masterGroupScoreboards || {});
               setParticipantCounts(cachedRank.data.participantCounts || {});
               setRankingsStaleInfo({
                 isStale: true,
@@ -435,9 +442,13 @@ const MainContent: React.FC = () => {
 
           let resolvedChallengeRankings = rankingsRes?.challengeLeaderboards || null;
           let resolvedMasterRankings = rankingsRes?.masterChallengeLeaderboards || null;
+          let resolvedMasterGroupScoreboards = rankingsRes?.masterGroupScoreboards || {};
           let resolvedParticipantCounts = rankingsRes?.participantCounts || null;
 
-          if ((!resolvedChallengeRankings || !resolvedMasterRankings) && canRunClientRankFallback) {
+          if (
+            (!resolvedChallengeRankings || !resolvedMasterRankings) &&
+            canRunClientRankFallback
+          ) {
             const fallbackRankings = await computeRankingsFromFirestoreFallback(
               safeChallenges,
               isAdminRef.current
@@ -445,6 +456,7 @@ const MainContent: React.FC = () => {
             if (fallbackRankings) {
               resolvedChallengeRankings = fallbackRankings.challengeLeaderboards;
               resolvedMasterRankings = fallbackRankings.masterChallengeLeaderboards;
+              resolvedMasterGroupScoreboards = fallbackRankings.masterGroupScoreboards || {};
               resolvedParticipantCounts = fallbackRankings.participantCounts;
             }
           }
@@ -495,6 +507,7 @@ const MainContent: React.FC = () => {
           }
           if (resolvedChallengeRankings) setChallengeLeaderboards(resolvedChallengeRankings);
           if (resolvedMasterRankings) setMasterChallengeLeaderboards(resolvedMasterRankings);
+          if (resolvedMasterGroupScoreboards) setMasterGroupScoreboards(resolvedMasterGroupScoreboards);
           if (resolvedParticipantCounts) setParticipantCounts(resolvedParticipantCounts);
           setCommunityPosts((prev) => {
             const next = fsPostsOk || safePosts.length > 0 ? safePosts : prev;
@@ -514,6 +527,9 @@ const MainContent: React.FC = () => {
           }
           if (resolvedChallengeRankings) snapshotUpdates.challengeLeaderboards = resolvedChallengeRankings;
           if (resolvedMasterRankings) snapshotUpdates.masterChallengeLeaderboards = resolvedMasterRankings;
+          if (resolvedMasterGroupScoreboards) {
+            snapshotUpdates.masterGroupScoreboards = resolvedMasterGroupScoreboards;
+          }
           if (resolvedParticipantCounts) snapshotUpdates.participantCounts = resolvedParticipantCounts;
           if (fsPostsOk || safePosts.length > 0) snapshotUpdates.communityPosts = safePosts.slice(0, 40);
           if (fsOrgOk || orgRes.profile) snapshotUpdates.orgProfile = safeOrgProfile;
@@ -576,7 +592,9 @@ const MainContent: React.FC = () => {
 
   // Fetch User-specific & Admin Data (Deduplicated & shares masterRegistrations across all tabs)
   const fetchUserData = useCallback(
-    async (force = false) => {
+    async (options: boolean | { force?: boolean; dirtyOnly?: boolean } = false) => {
+      const force = typeof options === 'boolean' ? options : Boolean(options?.force);
+      const dirtyOnly = typeof options === 'object' ? Boolean(options?.dirtyOnly) : false;
       const requestUid = user?.id || '';
       if (!isAuthenticated || !requestUid) {
         hydratedSnapshotUidRef.current = '';
@@ -615,7 +633,7 @@ const MainContent: React.FC = () => {
 
       const fetchKey = `${requestUid}|${isAdmin ? '1' : '0'}`;
       const now = Date.now();
-      if (!force) {
+      if (!force && !dirtyOnly) {
         if (userFetchInFlightRef.current && lastUserFetchKeyRef.current === fetchKey) {
           return userFetchInFlightRef.current;
         }
@@ -674,6 +692,7 @@ const MainContent: React.FC = () => {
 
           const memberListsSyncedRecently =
             !force &&
+            !dirtyOnly &&
             lastMemberListSyncUidRef.current === requestUid &&
             lastMemberListSyncAtRef.current > 0 &&
             Date.now() - lastMemberListSyncAtRef.current < 20_000;
@@ -716,7 +735,8 @@ const MainContent: React.FC = () => {
                     requestUid,
                     undefined,
                     user?.email,
-                    challengesRef.current
+                    challengesRef.current,
+                    force
                   )
                     .then((res) => {
                       fsPeerOk = !res?.degraded;
@@ -929,8 +949,8 @@ const MainContent: React.FC = () => {
           markCategoryStale('connectPostsPage1'),
           markCategoryStale('userProfile', { uid: user.id }),
         ]);
-        fetchUserData(true);
-        fetchPublicData({ force: true });
+        fetchUserData({ dirtyOnly: true });
+        fetchPublicData({ dirtyOnly: true });
         refreshUser(true);
       }
     });
@@ -953,6 +973,11 @@ const MainContent: React.FC = () => {
     let unsubPush: (() => void) | null = null;
     if (isAuthenticated && user?.id) {
       unsubPush = subscribeForegroundPushMessages((payload) => {
+        const now = Date.now();
+        if (now - lastPushSyncAtRef.current < 15_000) {
+          return;
+        }
+        lastPushSyncAtRef.current = now;
         const uid = user.id;
         const tab = payload?.linkTab;
         const staleTasks: Array<Promise<void>> = [
@@ -970,8 +995,8 @@ const MainContent: React.FC = () => {
         }
         invalidateFirestoreCache('userDoc_' + uid);
         void Promise.all(staleTasks).then(() => {
-          fetchPublicData({ force: true, freshRankings: tab === 'rank' });
-          fetchUserData(true);
+          fetchPublicData({ dirtyOnly: true, freshRankings: tab === 'rank' });
+          fetchUserData({ dirtyOnly: true });
           refreshUser(true);
         });
       });
@@ -1011,7 +1036,7 @@ const MainContent: React.FC = () => {
       staleOps.push(markCategoryStale('userProfile', { uid }));
     }
     void Promise.all(staleOps).then(() => {
-      fetchUserData(true);
+      fetchUserData({ dirtyOnly: true });
       refreshUser(true);
     });
   };
@@ -1031,20 +1056,20 @@ const MainContent: React.FC = () => {
       staleOps.push(markCategoryStale('userProfile', { uid }));
     }
     void Promise.all(staleOps).then(() => {
-      fetchUserData(true);
-      fetchPublicData({ force: true, freshRankings: true });
+      fetchUserData({ dirtyOnly: true });
+      fetchPublicData({ dirtyOnly: true, freshRankings: true });
       refreshUser(true);
     });
   };
 
   const handleChallengeDataUpdated = useCallback(() => {
     void Promise.all([
-      markCategoryStale('challenges'),
       markCategoryStale('userSubmissions'),
       markCategoryStale('peerQueueItems'),
+      markCategoryStale('rankings'),
     ]).then(() => {
-      fetchUserData(true);
-      fetchPublicData({ force: true, freshRankings: true });
+      fetchUserData({ dirtyOnly: true });
+      fetchPublicData({ dirtyOnly: true, freshRankings: true });
     });
   }, [fetchUserData, fetchPublicData]);
 
@@ -1222,6 +1247,7 @@ const MainContent: React.FC = () => {
             challenges={challenges}
             userSubmissions={userSubmissions}
             masterRegistrations={masterRegistrations}
+            masterGroupScoreboards={masterGroupScoreboards}
             isDataUnavailable={challengesUnavailable}
             isActive={currentTab === 'challenge'}
             focusedChallengeId={focusedChallengeId}
@@ -1266,6 +1292,7 @@ const MainContent: React.FC = () => {
             challenges={challenges}
             challengeLeaderboards={challengeLeaderboards}
             masterChallengeLeaderboards={masterChallengeLeaderboards}
+            masterGroupScoreboards={masterGroupScoreboards}
             isDataUnavailable={rankingsUnavailable || challengesUnavailable}
             isRankingsStale={rankingsStaleInfo.isStale}
             rankingsUpdatedAt={rankingsStaleInfo.updatedAt}
@@ -1282,7 +1309,7 @@ const MainContent: React.FC = () => {
             onLoadMorePosts={handleLoadMorePosts}
             onPostCreated={() => {
               void markCategoryStale('connectPostsPage1').then(() => {
-                fetchPublicData({ force: true });
+                fetchPublicData({ dirtyOnly: true });
               });
             }}
             onNavigateToAuth={() => handleOpenAuth('login')}
@@ -1304,7 +1331,7 @@ const MainContent: React.FC = () => {
                 markCategoryStale('registeredUsers'),
                 markCategoryStale('rankings'),
               ]).then(() => {
-                fetchPublicData({ force: true, freshRankings: true });
+                fetchPublicData({ dirtyOnly: true });
               });
             }}
           />
@@ -1318,7 +1345,7 @@ const MainContent: React.FC = () => {
             onReviewCompleted={handleAdminReviewDone}
             onChallengesUpdated={() => {
               void markCategoryStale('challenges').then(() => {
-                fetchPublicData({ force: true });
+                fetchPublicData({ dirtyOnly: true });
               });
             }}
           />
@@ -1332,17 +1359,13 @@ const MainContent: React.FC = () => {
             onNavigateToPeerReview={handleNavigateToPeerReview}
             onRefreshData={() => {
               void Promise.all([
-                markCategoryStale('challenges'),
-                markCategoryStale('prizes'),
                 markCategoryStale('rankings'),
-                markCategoryStale('orgProfile'),
-                markCategoryStale('impactSettings'),
                 markCategoryStale('registeredUsers'),
                 markCategoryStale('adminSubmissions'),
                 markCategoryStale('systemStats'),
               ]).then(() => {
-                fetchPublicData({ force: true, freshRankings: true });
-                fetchUserData(true);
+                fetchPublicData({ dirtyOnly: true, freshRankings: true });
+                fetchUserData({ dirtyOnly: true });
               });
             }}
           />
@@ -1370,7 +1393,11 @@ const MainContent: React.FC = () => {
           onSkipReturningUser={isReturningMember ? skipAgreementPrompt : undefined}
           onComplete={async (updates) => {
             await updateProfile(updates);
-            fetchPublicData({ force: true });
+            if (user?.id) {
+              await markCategoryStale('userProfile', { uid: user.id });
+            }
+            await markCategoryStale('registeredUsers');
+            fetchPublicData({ dirtyOnly: true });
           }}
         />
       )}

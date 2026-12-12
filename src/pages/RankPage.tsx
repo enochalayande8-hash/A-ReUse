@@ -1,18 +1,29 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Challenge, ChallengeLeaderboardEntry, LeaderboardEntry, User } from '../types';
+import {
+  Challenge,
+  ChallengeLeaderboardEntry,
+  LeaderboardEntry,
+  MasterGroupScoreboardEntry,
+  User,
+} from '../types';
 import { useAuth } from '../services/auth/AuthContext';
 import { EmptyState } from '../components/EmptyState';
 import { UserProfileModal } from '../components/UserProfileModal';
 import { MembershipBadgeIcon } from '../components/MembershipBadgeIcon';
 import { UserAvatar } from '../components/UserAvatar';
-import { isChallengeActive, isMasterChallenge } from '../utils/challengeUtils';
-import { TrendingUp, Sparkles, Award, KeyRound, Clock } from 'lucide-react';
+import {
+  isChallengeActive,
+  isMasterChallenge,
+  isMasterHostedChildChallenge,
+} from '../utils/challengeUtils';
+import { TrendingUp, Sparkles, Award, KeyRound, Clock, Users } from 'lucide-react';
 
 interface RankPageProps {
   leaderboard?: LeaderboardEntry[];
   challenges?: Challenge[];
   challengeLeaderboards?: Record<string, ChallengeLeaderboardEntry[]>;
   masterChallengeLeaderboards?: Record<string, ChallengeLeaderboardEntry[]>;
+  masterGroupScoreboards?: Record<string, MasterGroupScoreboardEntry[]>;
   isDataUnavailable?: boolean;
   isRankingsStale?: boolean;
   rankingsUpdatedAt?: string;
@@ -26,6 +37,7 @@ export const RankPage: React.FC<RankPageProps> = ({
   challenges = [],
   challengeLeaderboards = {},
   masterChallengeLeaderboards = {},
+  masterGroupScoreboards = {},
   isDataUnavailable = false,
   isRankingsStale = false,
   rankingsUpdatedAt,
@@ -95,6 +107,10 @@ export const RankPage: React.FC<RankPageProps> = ({
 
   const activeMasterEntries: ChallengeLeaderboardEntry[] = selectedMasterChallengeId
     ? masterChallengeLeaderboards[selectedMasterChallengeId] || []
+    : [];
+
+  const activeMasterGroupScoreboard: MasterGroupScoreboardEntry[] = selectedMasterChallengeId
+    ? masterGroupScoreboards[selectedMasterChallengeId] || []
     : [];
 
   const handleOpenUserProfile = (
@@ -457,6 +473,7 @@ export const RankPage: React.FC<RankPageProps> = ({
                 >
                   {ordinaryChallenges.map((c) => (
                     <option key={c.id} value={c.id}>
+                      {isMasterHostedChildChallenge(c) ? '[Master Event] ' : ''}
                       {c.title} ({isChallengeActive(c) ? 'Active' : 'Concluded'})
                     </option>
                   ))}
@@ -523,7 +540,59 @@ export const RankPage: React.FC<RankPageProps> = ({
                 </select>
               </div>
 
-              {activeMasterEntries.length === 0 ? (
+              {activeMasterGroupScoreboard.length > 0 && (
+                <div className="app-card border border-[#eadfce] overflow-hidden shadow-2xs">
+                  <div className="p-3 bg-[#40281d] text-[#fffdf8] border-b border-[#523325] text-xs font-bold flex items-center justify-between gap-2 flex-wrap">
+                    <span className="flex items-center gap-1.5">
+                      <Users className="w-3.5 h-3.5 text-[#e2a72e]" />
+                      <span>Group Competition Scoreboard</span>
+                    </span>
+                    <span className="text-[11px] font-semibold text-[#f4df9e]">
+                      {activeMasterGroupScoreboard.length}{' '}
+                      {activeMasterGroupScoreboard.length === 1 ? 'Group' : 'Groups'}
+                    </span>
+                  </div>
+                  <div className="divide-y divide-[#eadfce]">
+                    {activeMasterGroupScoreboard.map((grp) => (
+                      <div
+                        key={grp.groupRecordId || grp.groupName}
+                        className="p-3.5 flex items-center justify-between gap-3 hover:bg-[#fbf7ed]"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span
+                            className={`w-7 h-7 rounded-xl inline-flex items-center justify-center font-bold text-xs shrink-0 ${
+                              grp.rank === 1
+                                ? 'bg-[#e2a72e] text-[#40281d]'
+                                : grp.rank === 2
+                                ? 'bg-[#eadfce] text-[#40281d]'
+                                : grp.rank === 3
+                                ? 'bg-[#f4df9e]/70 text-[#5c463b]'
+                                : 'bg-[#fbf7ed] text-[#78675e] border border-[#eadfce]'
+                            }`}
+                          >
+                            {grp.rank}
+                          </span>
+                          <div className="min-w-0">
+                            <div className="font-bold text-sm text-[#40281d] truncate">
+                              {grp.groupName}
+                            </div>
+                            <div className="text-[11px] text-[#78675e] truncate">
+                              {grp.participatingMembersCount || 0}{' '}
+                              {grp.participatingMembersCount === 1 ? 'member' : 'members'} •{' '}
+                              {grp.approvedSubmissionsCount || 0} approved • {grp.bagsAvoided || 0} bags saved
+                            </div>
+                          </div>
+                        </div>
+                        <span className="font-serif-heading font-bold text-sm text-[#40281d] bg-[#f4df9e]/60 px-2.5 py-1 rounded-xl border border-[#e8ce82] shrink-0">
+                          {grp.totalPoints || 0} pts
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {activeMasterEntries.length === 0 && activeMasterGroupScoreboard.length === 0 ? (
                 <EmptyState
                   icon={KeyRound}
                   title="Master Challenge Standings Start at 0"
@@ -531,9 +600,9 @@ export const RankPage: React.FC<RankPageProps> = ({
                   actionLabel="Submit Challenge Proof"
                   onAction={onNavigateToProof}
                 />
-              ) : (
+              ) : activeMasterEntries.length > 0 ? (
                 renderChallengeEntryRows(activeMasterEntries, true)
-              )}
+              ) : null}
             </>
           )}
         </div>

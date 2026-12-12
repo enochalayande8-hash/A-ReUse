@@ -50,59 +50,45 @@ service cloud.firestore {
       );
     }
 
-    function isActiveUserDoc(u) {
-      return (!('accountStatus' in u) || (u.accountStatus != 'INACTIVE' && u.accountStatus != 'SUSPENDED')) &&
-        (!('adminStatus' in u) || u.adminStatus != 'INACTIVE');
+    // Custom Claims role & account status helpers (0 Firestore document reads)
+    function hasActiveTokenClaims() {
+      return (!('accountStatus' in request.auth.token) ||
+              (request.auth.token.accountStatus != 'INACTIVE' &&
+               request.auth.token.accountStatus != 'SUSPENDED')) &&
+        (!('adminStatus' in request.auth.token) ||
+         request.auth.token.adminStatus != 'INACTIVE');
     }
 
-    function isActiveAdminRecord(a) {
-      return 'status' in a && a.status == 'ACTIVE';
+    function hasTopAdminClaim() {
+      return isSignedIn() &&
+        'role' in request.auth.token &&
+        request.auth.token.role == 'TOP_ADMIN' &&
+        hasActiveTokenClaims();
     }
 
-    // Appointed Administrator check (only ACTIVE, non-suspended admins qualify; verified email required for email lookup)
+    function hasAdminClaim() {
+      return isSignedIn() &&
+        'role' in request.auth.token &&
+        request.auth.token.role in ['ADMIN', 'TOP_ADMIN'] &&
+        hasActiveTokenClaims();
+    }
+
+    // Appointed Administrator check via cryptographically signed Custom Claims (0 DB reads)
     function isAppointedAdmin() {
-      return isSignedIn() && (
-        (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
-         isActiveAdminRecord(get(/databases/$(database)/documents/admins/$(request.auth.uid)).data)) ||
-        ('email' in request.auth.token &&
-         request.auth.token.email != null &&
-         'email_verified' in request.auth.token &&
-         request.auth.token.email_verified == true &&
-         exists(/databases/$(database)/documents/admins/$(request.auth.token.email.lower())) &&
-         isActiveAdminRecord(get(/databases/$(database)/documents/admins/$(request.auth.token.email.lower())).data)) ||
-        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-         'role' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
-         isActiveUserDoc(get(/databases/$(database)/documents/users/$(request.auth.uid)).data) &&
-         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['ADMIN', 'TOP_ADMIN'])
-      );
+      return hasAdminClaim();
     }
 
-    // TOP_ADMIN role check (verified DB identity or hardcoded bootstrap only; no stale custom claim trust)
+    // TOP_ADMIN role check via Custom Claims or bootstrap Top Admin UID/verified email (0 DB reads)
     function isTopAdmin() {
       return isSignedIn() && (
         isInitialTopAdminUid() ||
-        (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
-         isActiveAdminRecord(get(/databases/$(database)/documents/admins/$(request.auth.uid)).data) &&
-         'role' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data &&
-         get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'TOP_ADMIN') ||
-        ('email' in request.auth.token &&
-         request.auth.token.email != null &&
-         'email_verified' in request.auth.token &&
-         request.auth.token.email_verified == true &&
-         exists(/databases/$(database)/documents/admins/$(request.auth.token.email.lower())) &&
-         isActiveAdminRecord(get(/databases/$(database)/documents/admins/$(request.auth.token.email.lower())).data) &&
-         'role' in get(/databases/$(database)/documents/admins/$(request.auth.token.email.lower())).data &&
-         get(/databases/$(database)/documents/admins/$(request.auth.token.email.lower())).data.role == 'TOP_ADMIN') ||
-        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-         'role' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
-         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'TOP_ADMIN' &&
-         isActiveUserDoc(get(/databases/$(database)/documents/users/$(request.auth.uid)).data))
+        hasTopAdminClaim()
       );
     }
 
-    // ADMIN role check
+    // ADMIN role check (0 DB reads)
     function isAdmin() {
-      return isTopAdmin() || isAppointedAdmin();
+      return isTopAdmin() || hasAdminClaim();
     }
 
     function isValidUserPayload(data) {
@@ -128,9 +114,20 @@ service cloud.firestore {
         (!('termsVersion' in data) || data.termsVersion == null || (data.termsVersion is string && data.termsVersion.size() <= 64));
     }
 
-    function isMasterChallengeData(data) {
-      return ('isMasterChallenge' in data && data.isMasterChallenge == true) ||
-        ('challengeType' in data && data.challengeType == 'MASTER');
+    function isMasterContainerData(data) {
+      return (!('challengeType' in data) || data.challengeType != 'MASTER_CHILD') &&
+        (!('parentMasterChallengeId' in data) || data.parentMasterChallengeId == null || data.parentMasterChallengeId == '') &&
+        (('isMasterChallenge' in data && data.isMasterChallenge == true) ||
+         ('challengeType' in data && data.challengeType == 'MASTER'));
+    }
+
+    function isMasterHostedChildData(data) {
+      return ('challengeType' in data && data.challengeType == 'MASTER_CHILD') ||
+        ('parentMasterChallengeId' in data && data.parentMasterChallengeId is string && data.parentMasterChallengeId != '');
+    }
+
+    function isAnyMasterScopeData(data) {
+      return isMasterContainerData(data) || isMasterHostedChildData(data);
     }
 
     function isValidChallengePayload(data) {
@@ -141,8 +138,18 @@ service cloud.firestore {
         (!('eligibleCategories' in data) || data.eligibleCategories == null || (data.eligibleCategories is list && data.eligibleCategories.size() <= 3)) &&
         (!('peerReviewEnabled' in data) || data.peerReviewEnabled == null || data.peerReviewEnabled is bool) &&
         (!('isMasterChallenge' in data) || data.isMasterChallenge == null || data.isMasterChallenge is bool) &&
-        (!('challengeType' in data) || data.challengeType == null || data.challengeType in ['STANDARD', 'MASTER']) &&
-        (!isMasterChallengeData(data) || (
+        (!('challengeType' in data) || data.challengeType == null || data.challengeType in ['STANDARD', 'MASTER', 'MASTER_CHILD']) &&
+        (!('coverImageUrl' in data) || data.coverImageUrl == null || (data.coverImageUrl is string && data.coverImageUrl.size() <= 2048)) &&
+        (!('objectives' in data) || data.objectives == null || (data.objectives is list && data.objectives.size() <= 20)) &&
+        (!('hostedChallengesCount' in data) || data.hostedChallengesCount == null || (data.hostedChallengesCount is number && data.hostedChallengesCount >= 0)) &&
+        (!('masterChallengeTitle' in data) || data.masterChallengeTitle == null || (data.masterChallengeTitle is string && data.masterChallengeTitle.size() <= 200)) &&
+        (!('lifecycleState' in data) || data.lifecycleState == null || (data.lifecycleState is string && data.lifecycleState.size() <= 64)) &&
+        (!isMasterHostedChildData(data) || (
+          'parentMasterChallengeId' in data &&
+          data.parentMasterChallengeId is string &&
+          isValidId(data.parentMasterChallengeId)
+        )) &&
+        (!isAnyMasterScopeData(data) || (
           'startAtMs' in data && data.startAtMs is number &&
           'endAtMs' in data && data.endAtMs is number &&
           data.endAtMs > data.startAtMs
@@ -162,10 +169,11 @@ service cloud.firestore {
           get(/databases/$(database)/documents/challenges/$(data.challengeId)).data.status != 'INACTIVE' &&
           get(/databases/$(database)/documents/challenges/$(data.challengeId)).data.status != 'COMPLETED' &&
           (
-            (!isMasterChallengeData(get(/databases/$(database)/documents/challenges/$(data.challengeId)).data) &&
+            (!isAnyMasterScopeData(get(/databases/$(database)/documents/challenges/$(data.challengeId)).data) &&
              (!('isMasterChallenge' in data) || data.isMasterChallenge == false)) ||
-            (isMasterChallengeData(get(/databases/$(database)/documents/challenges/$(data.challengeId)).data) &&
+            (isMasterContainerData(get(/databases/$(database)/documents/challenges/$(data.challengeId)).data) &&
              'isMasterChallenge' in data && data.isMasterChallenge == true &&
+             (!('masterContainerId' in data) || data.masterContainerId == data.challengeId) &&
              (!('startAtMs' in get(/databases/$(database)/documents/challenges/$(data.challengeId)).data) ||
               !(get(/databases/$(database)/documents/challenges/$(data.challengeId)).data.startAtMs is number) ||
               request.time.toMillis() >= get(/databases/$(database)/documents/challenges/$(data.challengeId)).data.startAtMs) &&
@@ -175,29 +183,78 @@ service cloud.firestore {
              exists(/databases/$(database)/documents/masterChallengeRegistrations/$(data.challengeId + '_' + request.auth.uid)) &&
              'masterGroupId' in data &&
              data.masterGroupId is string &&
-             data.masterGroupId == get(/databases/$(database)/documents/masterChallengeRegistrations/$(data.challengeId + '_' + request.auth.uid)).data.groupRecordId)
+             data.masterGroupId == get(/databases/$(database)/documents/masterChallengeRegistrations/$(data.challengeId + '_' + request.auth.uid)).data.groupRecordId) ||
+            (isMasterHostedChildData(get(/databases/$(database)/documents/challenges/$(data.challengeId)).data) &&
+             (!('isMasterChallenge' in data) || data.isMasterChallenge == false) &&
+             'parentMasterChallengeId' in get(/databases/$(database)/documents/challenges/$(data.challengeId)).data &&
+             isValidId(get(/databases/$(database)/documents/challenges/$(data.challengeId)).data.parentMasterChallengeId) &&
+             exists(/databases/$(database)/documents/challenges/$(get(/databases/$(database)/documents/challenges/$(data.challengeId)).data.parentMasterChallengeId)) &&
+             isMasterContainerData(get(/databases/$(database)/documents/challenges/$(get(/databases/$(database)/documents/challenges/$(data.challengeId)).data.parentMasterChallengeId)).data) &&
+             get(/databases/$(database)/documents/challenges/$(get(/databases/$(database)/documents/challenges/$(data.challengeId)).data.parentMasterChallengeId)).data.status != 'INACTIVE' &&
+             get(/databases/$(database)/documents/challenges/$(get(/databases/$(database)/documents/challenges/$(data.challengeId)).data.parentMasterChallengeId)).data.status != 'COMPLETED' &&
+             (!('startAtMs' in get(/databases/$(database)/documents/challenges/$(get(/databases/$(database)/documents/challenges/$(data.challengeId)).data.parentMasterChallengeId)).data) ||
+              !(get(/databases/$(database)/documents/challenges/$(get(/databases/$(database)/documents/challenges/$(data.challengeId)).data.parentMasterChallengeId)).data.startAtMs is number) ||
+              request.time.toMillis() >= get(/databases/$(database)/documents/challenges/$(get(/databases/$(database)/documents/challenges/$(data.challengeId)).data.parentMasterChallengeId)).data.startAtMs) &&
+             (!('endAtMs' in get(/databases/$(database)/documents/challenges/$(get(/databases/$(database)/documents/challenges/$(data.challengeId)).data.parentMasterChallengeId)).data) ||
+              !(get(/databases/$(database)/documents/challenges/$(get(/databases/$(database)/documents/challenges/$(data.challengeId)).data.parentMasterChallengeId)).data.endAtMs is number) ||
+              request.time.toMillis() < get(/databases/$(database)/documents/challenges/$(get(/databases/$(database)/documents/challenges/$(data.challengeId)).data.parentMasterChallengeId)).data.endAtMs) &&
+             (!('startAtMs' in get(/databases/$(database)/documents/challenges/$(data.challengeId)).data) ||
+              !(get(/databases/$(database)/documents/challenges/$(data.challengeId)).data.startAtMs is number) ||
+              request.time.toMillis() >= get(/databases/$(database)/documents/challenges/$(data.challengeId)).data.startAtMs) &&
+             (!('endAtMs' in get(/databases/$(database)/documents/challenges/$(data.challengeId)).data) ||
+              !(get(/databases/$(database)/documents/challenges/$(data.challengeId)).data.endAtMs is number) ||
+              request.time.toMillis() < get(/databases/$(database)/documents/challenges/$(data.challengeId)).data.endAtMs) &&
+             'masterContainerId' in data &&
+             data.masterContainerId == get(/databases/$(database)/documents/challenges/$(data.challengeId)).data.parentMasterChallengeId &&
+             exists(/databases/$(database)/documents/masterChallengeRegistrations/$(data.masterContainerId + '_' + request.auth.uid)) &&
+             'masterGroupId' in data &&
+             data.masterGroupId is string &&
+             data.masterGroupId == get(/databases/$(database)/documents/masterChallengeRegistrations/$(data.masterContainerId + '_' + request.auth.uid)).data.groupRecordId)
           )
         );
     }
 
+    function getSubmissionContainerId(subData) {
+      return ('masterContainerId' in subData && subData.masterContainerId is string && subData.masterContainerId != '') ?
+        subData.masterContainerId :
+        (('parentMasterChallengeId' in subData && subData.parentMasterChallengeId is string && subData.parentMasterChallengeId != '') ?
+          subData.parentMasterChallengeId :
+          (('challengeId' in subData &&
+            subData.challengeId is string &&
+            isValidId(subData.challengeId) &&
+            exists(/databases/$(database)/documents/challenges/$(subData.challengeId)) &&
+            'parentMasterChallengeId' in get(/databases/$(database)/documents/challenges/$(subData.challengeId)).data &&
+            get(/databases/$(database)/documents/challenges/$(subData.challengeId)).data.parentMasterChallengeId is string &&
+            get(/databases/$(database)/documents/challenges/$(subData.challengeId)).data.parentMasterChallengeId != '') ?
+            get(/databases/$(database)/documents/challenges/$(subData.challengeId)).data.parentMasterChallengeId :
+            subData.challengeId));
+    }
+
+    function hasExplicitStandardChallengeTag(subData) {
+      return ('isMasterChallenge' in subData && subData.isMasterChallenge == false) &&
+        (!('masterContainerId' in subData) || subData.masterContainerId == null || subData.masterContainerId == '') &&
+        (!('parentMasterChallengeId' in subData) || subData.parentMasterChallengeId == null || subData.parentMasterChallengeId == '');
+    }
+
     function isMasterChallengeSub(subData) {
       return ('isMasterChallenge' in subData && subData.isMasterChallenge == true) ||
-        ('challengeId' in subData &&
+        ('masterContainerId' in subData && subData.masterContainerId is string && subData.masterContainerId != '') ||
+        ('parentMasterChallengeId' in subData && subData.parentMasterChallengeId is string && subData.parentMasterChallengeId != '') ||
+        (!hasExplicitStandardChallengeTag(subData) &&
+         'challengeId' in subData &&
          subData.challengeId is string &&
          isValidId(subData.challengeId) &&
          exists(/databases/$(database)/documents/challenges/$(subData.challengeId)) &&
-         isMasterChallengeData(get(/databases/$(database)/documents/challenges/$(subData.challengeId)).data));
+         isAnyMasterScopeData(get(/databases/$(database)/documents/challenges/$(subData.challengeId)).data));
     }
 
     function isAllowedPeerReviewTarget(subData) {
       return !isMasterChallengeSub(subData) || (
-        'challengeId' in subData &&
-        subData.challengeId is string &&
-        isValidId(subData.challengeId) &&
+        isValidId(getSubmissionContainerId(subData)) &&
         'masterGroupId' in subData &&
         subData.masterGroupId is string &&
-        exists(/databases/$(database)/documents/masterChallengeRegistrations/$(subData.challengeId + '_' + request.auth.uid)) &&
-        get(/databases/$(database)/documents/masterChallengeRegistrations/$(subData.challengeId + '_' + request.auth.uid)).data.groupRecordId != subData.masterGroupId
+        exists(/databases/$(database)/documents/masterChallengeRegistrations/$(getSubmissionContainerId(subData) + '_' + request.auth.uid)) &&
+        get(/databases/$(database)/documents/masterChallengeRegistrations/$(getSubmissionContainerId(subData) + '_' + request.auth.uid)).data.groupRecordId != subData.masterGroupId
       );
     }
 
@@ -231,6 +288,16 @@ service cloud.firestore {
         (!('readBy' in data) || data.readBy is list);
     }
 
+    function isActiveUserDoc(u) {
+      return (!('accountStatus' in u) || (u.accountStatus != 'INACTIVE' && u.accountStatus != 'SUSPENDED')) &&
+        (!('adminStatus' in u) || u.adminStatus != 'INACTIVE');
+    }
+
+    function isActiveAdminRecord(a) {
+      return 'status' in a && a.status == 'ACTIVE';
+    }
+
+    // Recipient validation when a member notifies an active admin about a new proof submission
     function isTargetAdminUser(uid) {
       return (exists(/databases/$(database)/documents/admins/$(uid)) &&
               isActiveAdminRecord(get(/databases/$(database)/documents/admins/$(uid)).data)) ||
@@ -697,7 +764,6 @@ service cloud.firestore {
         voteId == incoming().submissionId + '_' + request.auth.uid &&
         'decision' in incoming() && incoming().decision in ['APPROVE', 'REJECT'] &&
         (!('comment' in incoming()) || (incoming().comment is string && incoming().comment.size() <= 500)) &&
-        !exists(/databases/$(database)/documents/peerReviews/$(voteId)) &&
         exists(/databases/$(database)/documents/submissions/$(incoming().submissionId)) &&
         'userId' in get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data &&
         get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.userId != request.auth.uid &&
@@ -788,26 +854,29 @@ service cloud.firestore {
       allow delete: if isSignedIn() && (('userId' in existing() && existing().userId == request.auth.uid) || isTopAdmin());
     }
 
-    // Challenges (Public read; Top Admin manages Master Challenges & peerReviewEnabled; Regular Admin cannot create/modify Master Challenges or toggle peerReviewEnabled)
+    // Challenges (Public read; Top Admin manages Master Challenges, Hosted Child Challenges & peerReviewEnabled; Regular Admin cannot create/modify Master-scope Challenges or toggle peerReviewEnabled)
     match /challenges/{challengeId} {
       allow get, list: if true;
       allow create: if isSignedIn() && isValidChallengePayload(incoming()) && (
         isTopAdmin() ||
         (isAdmin() &&
-         !isMasterChallengeData(incoming()) &&
+         !isAnyMasterScopeData(incoming()) &&
          (!('peerReviewEnabled' in incoming()) || incoming().peerReviewEnabled == false))
       );
       allow update: if isSignedIn() && isValidChallengePayload(incoming()) && (
         isTopAdmin() ||
         (isAdmin() &&
-         !isMasterChallengeData(existing()) &&
-         !isMasterChallengeData(incoming()) &&
+         !isAnyMasterScopeData(existing()) &&
+         !isAnyMasterScopeData(incoming()) &&
          !incoming().diff(existing()).affectedKeys().hasAny([
-           'peerReviewEnabled', 'isMasterChallenge', 'challengeType', 'masterGroupsCount', 'masterGroupsSummary'
+           'peerReviewEnabled', 'isMasterChallenge', 'challengeType',
+           'parentMasterChallengeId', 'masterChallengeId', 'masterChallengeTitle',
+           'coverImageUrl', 'objectives', 'hostedChallengesCount',
+           'masterGroupsCount', 'masterGroupsSummary'
          ])) ||
         (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'endDate', 'expiredAt']) &&
          'status' in incoming() && incoming().status == 'COMPLETED' &&
-         (!isMasterChallengeData(existing()) || !incoming().diff(existing()).affectedKeys().hasAny(['endDate'])))
+         (!isAnyMasterScopeData(existing()) || !incoming().diff(existing()).affectedKeys().hasAny(['endDate'])))
       );
       allow delete: if isTopAdmin();
     }

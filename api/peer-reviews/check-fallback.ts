@@ -18,6 +18,17 @@ import { dispatchVerifiedNotificationPush } from '../_lib/notificationPush.js';
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
 const MIN_VALID_PEER_REVIEWS = 2;
 const STANDARD_PEER_REVIEWS = 5;
+const ADMIN_GLOBAL_SWEEP_COOLDOWN_MS = 15 * 60 * 1000;
+const CALLER_CHECK_COOLDOWN_MS = 5 * 60 * 1000;
+const SETTINGS_CACHE_TTL_MS = 15 * 60 * 1000;
+const CHALLENGES_CACHE_TTL_MS = 10 * 60 * 1000;
+
+let lastAdminGlobalSweepAt = 0;
+const lastCallerCheckAt = new Map<string, number>();
+let cachedSettings: { data: Record<string, any>; expiresAt: number } | null = null;
+let cachedChallenges: { map: Map<string, Record<string, any>>; expiresAt: number } | null = null;
+let ownSubsIndexUnsupported = false;
+let pendingSubsIndexUnsupported = false;
 
 function calcProportional(approvals: number, count: number, originalPoints: number): number {
   if (count < MIN_VALID_PEER_REVIEWS || originalPoints <= 0) return 0;
@@ -59,18 +70,49 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         ? body.submissionId.trim()
         : null;
 
+    if (!targetSubIdFilter) {
+      const prevCallerAt = lastCallerCheckAt.get(caller.uid) || 0;
+      const withinCallerCooldown = nowMs - prevCallerAt < CALLER_CHECK_COOLDOWN_MS;
+      const withinGlobalCooldown =
+        !allowAllTargets || nowMs - lastAdminGlobalSweepAt < ADMIN_GLOBAL_SWEEP_COOLDOWN_MS;
+      if (withinCallerCooldown && withinGlobalCooldown) {
+        sendJson(res, 200, {
+          success: true,
+          releasedSubmissionIds: [],
+          fallbackFinalizedIds: [],
+          waitStartedSubmissionIds: [],
+          throttled: true,
+        });
+        return;
+      }
+      lastCallerCheckAt.set(caller.uid, nowMs);
+    }
+
+    const runGlobalSweepThisCall =
+      Boolean(targetSubIdFilter) ||
+      (allowAllTargets && nowMs - lastAdminGlobalSweepAt >= ADMIN_GLOBAL_SWEEP_COOLDOWN_MS);
+
     let precheckedCallerSubs: Array<Record<string, any>> | null = null;
-    if (!allowAllTargets) {
+    if (!runGlobalSweepThisCall) {
       let ownSnap;
-      try {
-        ownSnap = await adminDb
-          .collection('submissions')
-          .where('userId', '==', caller.uid)
-          .where('peerReviewEnabled', '==', true)
-          .limit(40)
-          .get();
-      } catch (err) {
-        if (!isMissingIndexError(err)) throw err;
+      if (!ownSubsIndexUnsupported) {
+        try {
+          ownSnap = await adminDb
+            .collection('submissions')
+            .where('userId', '==', caller.uid)
+            .where('peerReviewEnabled', '==', true)
+            .limit(40)
+            .get();
+        } catch (err) {
+          if (!isMissingIndexError(err)) throw err;
+          ownSubsIndexUnsupported = true;
+          ownSnap = await adminDb
+            .collection('submissions')
+            .where('userId', '==', caller.uid)
+            .limit(50)
+            .get();
+        }
+      } else {
         ownSnap = await adminDb
           .collection('submissions')
           .where('userId', '==', caller.uid)
@@ -106,40 +148,64 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       }
     }
 
+    if (runGlobalSweepThisCall && !targetSubIdFilter) {
+      lastAdminGlobalSweepAt = nowMs;
+    }
+
     let strictPendingQueryUsed = false;
     const fetchPendingPeerSubs = async () => {
-      try {
-        const snap = await adminDb
-          .collection('submissions')
-          .where('peerReviewEnabled', '==', true)
-          .where('status', '==', 'PENDING')
-          .limit(150)
-          .get();
-        strictPendingQueryUsed = true;
-        return snap;
-      } catch (err) {
-        if (!isMissingIndexError(err)) throw err;
-        return adminDb
-          .collection('submissions')
-          .where('peerReviewEnabled', '==', true)
-          .limit(150)
-          .get();
+      if (!pendingSubsIndexUnsupported) {
+        try {
+          const snap = await adminDb
+            .collection('submissions')
+            .where('peerReviewEnabled', '==', true)
+            .where('status', '==', 'PENDING')
+            .limit(100)
+            .get();
+          strictPendingQueryUsed = true;
+          return snap;
+        } catch (err) {
+          if (!isMissingIndexError(err)) throw err;
+          pendingSubsIndexUnsupported = true;
+        }
       }
+      return adminDb
+        .collection('submissions')
+        .where('peerReviewEnabled', '==', true)
+        .limit(100)
+        .get();
     };
 
-    const [settingsSnap, subsSnap, challengesSnap] = await Promise.all([
-      adminDb.collection('settings').doc('impactSettings').get(),
+    const getSettingsCached = async (): Promise<Record<string, any>> => {
+      if (cachedSettings && cachedSettings.expiresAt > nowMs) {
+        return cachedSettings.data;
+      }
+      const settingsSnap = await adminDb.collection('settings').doc('impactSettings').get();
+      const data = settingsSnap.exists ? (settingsSnap.data() as Record<string, any>) : {};
+      cachedSettings = { data, expiresAt: nowMs + SETTINGS_CACHE_TTL_MS };
+      return data;
+    };
+
+    const getChallengesCached = async (): Promise<Map<string, Record<string, any>>> => {
+      if (cachedChallenges && cachedChallenges.expiresAt > nowMs) {
+        return cachedChallenges.map;
+      }
+      const challengesSnap = await adminDb.collection('challenges').limit(100).get();
+      const map = new Map<string, Record<string, any>>();
+      challengesSnap.docs.forEach((d) => map.set(d.id, { id: d.id, ...d.data() }));
+      cachedChallenges = { map, expiresAt: nowMs + CHALLENGES_CACHE_TTL_MS };
+      return map;
+    };
+
+    const [settings, subsSnap, challengeMap] = await Promise.all([
+      getSettingsCached(),
       fetchPendingPeerSubs(),
-      adminDb.collection('challenges').limit(100).get(),
+      getChallengesCached(),
     ]);
 
-    const settings = settingsSnap.exists ? (settingsSnap.data() as Record<string, any>) : {};
     const bagsPerReusable = Number(settings?.bagsInOneReusable) || 10;
     const co2eMinPerBag = Number(settings?.co2eMinGramsPerBag) || 15;
     const co2eMaxPerBag = Number(settings?.co2eMaxGramsPerBag) || 33;
-
-    const challengeMap = new Map<string, Record<string, any>>();
-    challengesSnap.docs.forEach((d) => challengeMap.set(d.id, { id: d.id, ...d.data() }));
 
     const mergedSubMap = new Map<string, Record<string, any>>();
     (precheckedCallerSubs || []).forEach((s) => mergedSubMap.set(s.id, s));
@@ -166,12 +232,15 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
 
       for (const cId of heldChallengeIds) {
         const ch = challengeMap.get(cId);
-        const isMaster = Boolean(ch && (ch.isMasterChallenge === true || ch.challengeType === 'MASTER'));
+        const masterContainerId =
+          String(ch?.parentMasterChallengeId || ch?.masterChallengeId || '').trim() ||
+          (ch && (ch.isMasterChallenge === true || ch.challengeType === 'MASTER') ? cId : '');
+        const isMaster = Boolean(masterContainerId);
         let callerGroupId: string | null = null;
         if (isMaster) {
           const regSnap = await adminDb
             .collection('masterChallengeRegistrations')
-            .doc(`${cId}_${caller.uid}`)
+            .doc(`${masterContainerId}_${caller.uid}`)
             .get();
           callerGroupId = regSnap.exists
             ? ((regSnap.data() as Record<string, any>)?.groupRecordId as string) || null
@@ -189,7 +258,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         const isAvailableOther = (s: Record<string, any>) => {
           if (s.userId === caller.uid || s.challengeId !== cId) return false;
           if (s.peerReviewStatus === 'OVERRIDDEN' || s.peerReviewEnabled !== true) return false;
-          if (isMaster) {
+          if (isMaster || s.isMasterChallenge === true || s.masterContainerId) {
             if (!callerGroupId || !s.masterGroupId || s.masterGroupId === callerGroupId) {
               return false;
             }

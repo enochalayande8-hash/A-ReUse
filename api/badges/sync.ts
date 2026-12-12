@@ -7,6 +7,7 @@ import {
   allowMethods,
   authenticateRequest,
   HttpAuthError,
+  readJsonBody,
   sendJson,
   type ApiRequest,
   type ApiResponse,
@@ -14,11 +15,15 @@ import {
 import { dispatchVerifiedNotificationPush } from '../_lib/notificationPush.js';
 import { evaluateMissingBadges } from '../_lib/badgeEvaluator.js';
 
+const BADGE_SYNC_COOLDOWN_MS = 15 * 60 * 1000;
+
 export default async function handler(req: ApiRequest, res: ApiResponse): Promise<void> {
   if (!allowMethods(req, res, ['POST'])) return;
 
   try {
     const caller = await authenticateRequest(req);
+    const body = await readJsonBody<{ force?: boolean }>(req).catch(() => ({ force: false }));
+    const forceSync = Boolean(body?.force);
     const db = getAdminFirestore();
     if (!db || !hasServiceAccountCredentials()) {
       sendJson(res, 503, { error: 'Badge synchronization service is temporarily unavailable.' });
@@ -26,8 +31,40 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
     }
 
     const userRef = db.collection('users').doc(caller.uid);
-    const [userSnap, peerReviewsSnap, postsSnap, approvedSubsSnap] = await Promise.all([
-      userRef.get(),
+    const userSnap = await userRef.get();
+    if (!userSnap.exists) {
+      sendJson(res, 404, { error: 'Member profile not found.' });
+      return;
+    }
+
+    const userData: Record<string, any> = { id: caller.uid, ...(userSnap.data() as Record<string, any>) };
+    const currentBadgesList = Array.isArray(userData.earnedBadges) ? userData.earnedBadges : [];
+    const currentStatsSig = `${Number(userData.verifiedActionsCount || 0)}|${Number(
+      userData.verifiedBagsAvoided || 0
+    )}|${Number(userData.verifiedPoints || 0)}|${currentBadgesList.length}`;
+    const lastSyncMs = Date.parse(String(userData.lastBadgeSyncAt || '')) || 0;
+    const withinCooldown =
+      !forceSync &&
+      lastSyncMs > 0 &&
+      Date.now() - lastSyncMs < BADGE_SYNC_COOLDOWN_MS &&
+      userData.lastBadgeSyncSig === currentStatsSig &&
+      typeof userData.cachedPeerReviewCount === 'number' &&
+      typeof userData.cachedCommunityPostsCount === 'number';
+
+    if (withinCooldown) {
+      sendJson(res, 200, {
+        success: true,
+        earnedBadges: currentBadgesList,
+        newlyUnlocked: [],
+        peerReviewCount: Number(userData.cachedPeerReviewCount || 0),
+        communityPostsCount: Number(userData.cachedCommunityPostsCount || 0),
+        streakCount: Number(userData.streakCount || userData.verifiedActionsCount || 0),
+        cached: true,
+      });
+      return;
+    }
+
+    const [peerReviewsSnap, postsSnap, approvedSubsSnap] = await Promise.all([
       db.collection('peerReviews').where('reviewerId', '==', caller.uid).limit(150).get(),
       db.collection('communityPosts').where('userId', '==', caller.uid).limit(20).get(),
       db
@@ -38,12 +75,6 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         .get(),
     ]);
 
-    if (!userSnap.exists) {
-      sendJson(res, 404, { error: 'Member profile not found.' });
-      return;
-    }
-
-    const userData: Record<string, any> = { id: caller.uid, ...(userSnap.data() as Record<string, any>) };
     const peerReviewCount = peerReviewsSnap.size;
     const communityPostsCount = postsSnap.size;
     const approvedDates = approvedSubsSnap.docs
@@ -70,17 +101,28 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
     );
 
     const currentStreak = Number(userData.streakCount || 0);
-    const currentBadgesCount = Array.isArray(userData.earnedBadges) ? userData.earnedBadges.length : 0;
+    const currentBadgesCount = currentBadgesList.length;
+    const nextStatsSig = `${Number(userData.verifiedActionsCount || 0)}|${Number(
+      userData.verifiedBagsAvoided || 0
+    )}|${Number(userData.verifiedPoints || 0)}|${mergedBadges.length}`;
     const needsUserUpdate =
       newlyUnlocked.length > 0 ||
       mergedBadges.length !== currentBadgesCount ||
       streakCount !== currentStreak ||
-      Boolean(lastVerifiedActionDate && lastVerifiedActionDate !== userData.lastVerifiedActionDate);
+      Boolean(lastVerifiedActionDate && lastVerifiedActionDate !== userData.lastVerifiedActionDate) ||
+      userData.lastBadgeSyncSig !== nextStatsSig ||
+      Number(userData.cachedPeerReviewCount) !== peerReviewCount ||
+      Number(userData.cachedCommunityPostsCount) !== communityPostsCount ||
+      Date.now() - lastSyncMs >= BADGE_SYNC_COOLDOWN_MS;
 
     if (needsUserUpdate) {
       const updatePayload: Record<string, any> = {
         earnedBadges: mergedBadges,
         streakCount,
+        lastBadgeSyncAt: nowIso,
+        lastBadgeSyncSig: nextStatsSig,
+        cachedPeerReviewCount: peerReviewCount,
+        cachedCommunityPostsCount: communityPostsCount,
         ...(lastVerifiedActionDate ? { lastVerifiedActionDate } : {}),
       };
       await userRef.update(updatePayload);

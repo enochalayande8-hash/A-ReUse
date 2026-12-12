@@ -3,6 +3,10 @@
   "outputDirectory": "dist",
   "rewrites": [
     {
+      "source": "/api/system-health",
+      "destination": "/api/admin/system-health"
+    },
+    {
       "source": "/api/notifications/:op",
       "destination": "/api/notifications?op=:op"
     },

@@ -386,8 +386,11 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
 
     // Subscribe to foreground FCM push messages to surface alert and delta-sync notifications
     const unsubscribePush = subscribeForegroundPushMessages((payload) => {
-      lastBackgroundSyncAtRef.current = Date.now();
-      void loadNotifications(true);
+      const now = Date.now();
+      if (now - lastBackgroundSyncAtRef.current >= 10_000) {
+        lastBackgroundSyncAtRef.current = now;
+        void loadNotifications(true);
+      }
       if (getPushPermissionStatus() === 'granted') {
         showLocalDeviceNotification(payload.title, payload.body, payload.linkTab || 'home');
       }
@@ -420,7 +423,11 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
         return;
       }
 
-      lastBackgroundSyncAtRef.current = Date.now();
+      const now = Date.now();
+      if (now - lastBackgroundSyncAtRef.current < 10_000) {
+        return;
+      }
+      lastBackgroundSyncAtRef.current = now;
       void loadNotifications(true);
     };
 

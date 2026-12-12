@@ -33,10 +33,14 @@ import { ImageModal } from '../components/ImageModal';
 import { AchievementCardModal } from '../components/AchievementCardModal';
 import {
   INELIGIBLE_CHALLENGE_MESSAGE,
+  canParticipateOrSubmitChallenge,
+  getMasterContainerId,
+  isAnyMasterScopeChallenge,
   isChallengeActive,
   isUserEligibleForChallenge,
   formatEligibleCategoriesLabel,
   isMasterChallenge,
+  isMasterHostedChildChallenge,
 } from '../utils/challengeUtils';
 import { getDailyEnvironmentalFact } from '../utils/environmentalEducation';
 import {
@@ -96,9 +100,15 @@ export const ProofPage: React.FC<ProofPageProps> = ({
       (t.stage === 'compressing' || t.stage === 'uploading' || t.stage === 'publishing')
   );
   const safeSubmissions = Array.isArray(userSubmissions) ? userSubmissions : [];
-  const activeChallenges = (Array.isArray(challenges) ? challenges : []).filter((c) =>
-    isChallengeActive(c)
-  );
+  const safeChallenges = Array.isArray(challenges) ? challenges : [];
+  const activeChallenges = safeChallenges.filter((c) => {
+    if (!isChallengeActive(c)) return false;
+    if (isMasterHostedChildChallenge(c)) {
+      const parentMaster = safeChallenges.find((m) => m.id === getMasterContainerId(c));
+      return canParticipateOrSubmitChallenge(c, parentMaster).allowed;
+    }
+    return true;
+  });
 
   // Form State
   const [submissionCategory, setSubmissionCategory] = useState<SubmissionCategory>(
@@ -321,10 +331,15 @@ export const ProofPage: React.FC<ProofPageProps> = ({
       ? activeChallenges.find((c) => c.id === selectedChallengeId) || activeChallenges[0] || null
       : null;
 
-  const isSelectedMasterChallenge = isMasterChallenge(selectedChallenge);
+  const isSelectedMasterScope = isAnyMasterScopeChallenge(selectedChallenge);
+  const selectedMasterContainerId = getMasterContainerId(selectedChallenge);
+  const parentMasterChallenge =
+    isMasterHostedChildChallenge(selectedChallenge) && selectedMasterContainerId
+      ? safeChallenges.find((c) => c.id === selectedMasterContainerId) || null
+      : null;
   const selectedMasterReg =
-    isSelectedMasterChallenge && selectedChallenge
-      ? masterRegs.find((r) => r.challengeId === selectedChallenge.id) || null
+    isSelectedMasterScope && selectedMasterContainerId
+      ? masterRegs.find((r) => r.challengeId === selectedMasterContainerId) || null
       : null;
 
   const isEligibleForSelectedChallenge =
@@ -334,14 +349,15 @@ export const ProofPage: React.FC<ProofPageProps> = ({
     isUserEligibleForChallenge(user, selectedChallenge);
 
   const handleJoinMasterChallengeInline = async () => {
-    if (!selectedChallenge || !inlineGroupCode.trim()) {
+    const containerId = getMasterContainerId(selectedChallenge);
+    if (!selectedChallenge || !containerId || !inlineGroupCode.trim()) {
       setMasterJoinError('Please enter your institution or group Secret Group ID.');
       return;
     }
     setJoiningMasterGroup(true);
     setMasterJoinError(null);
     try {
-      const res = await api.registerForMasterChallenge(selectedChallenge.id, inlineGroupCode.trim());
+      const res = await api.registerForMasterChallenge(containerId, inlineGroupCode.trim());
       if (res?.registration) {
         setMasterRegs((prev) => {
           const next = [
@@ -445,11 +461,22 @@ export const ProofPage: React.FC<ProofPageProps> = ({
         setError('Please select an active challenge or switch to Personal Environmental Activity.');
         return;
       }
+      const participationCheck = canParticipateOrSubmitChallenge(
+        selectedChallenge,
+        parentMasterChallenge
+      );
+      if (!participationCheck.allowed) {
+        setError(
+          participationCheck.reason ||
+            'Please select an active challenge or switch to Personal Environmental Activity.'
+        );
+        return;
+      }
       if (!isUserEligibleForChallenge(user, selectedChallenge)) {
         setError(INELIGIBLE_CHALLENGE_MESSAGE);
         return;
       }
-      if (isSelectedMasterChallenge && !selectedMasterReg) {
+      if (isSelectedMasterScope && !selectedMasterReg) {
         setError('Please enter your Secret Group ID to join this Master Challenge before submitting proof.');
         return;
       }
@@ -480,6 +507,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
       description: description.trim(),
       submissionCategory,
       challenge: submissionCategory === 'CHALLENGE' ? selectedChallenge : null,
+      parentMasterChallenge: submissionCategory === 'CHALLENGE' ? parentMasterChallenge : null,
       evidenceType,
       evidenceUrl: evidenceUrl.trim(),
       imageBlob: evidenceType === 'image' ? imageBlob : null,
@@ -902,7 +930,11 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                       >
                         {activeChallenges.map((c) => (
                           <option key={c.id} value={c.id}>
-                            {isMasterChallenge(c) ? '[Master Challenge] ' : ''}
+                            {isMasterChallenge(c)
+                              ? '[Master Challenge] '
+                              : isMasterHostedChildChallenge(c)
+                              ? `[Master Event${c.masterChallengeTitle ? `: ${c.masterChallengeTitle}` : ''}] `
+                              : ''}
                             {c.title} (+{c.pointsReward} pts{c.peerReviewEnabled === true ? ' • Peer Review' : ''})
                           </option>
                         ))}
@@ -925,7 +957,7 @@ export const ProofPage: React.FC<ProofPageProps> = ({
                         </div>
                       )}
 
-                      {isSelectedMasterChallenge && selectedChallenge && isEligibleForSelectedChallenge && (
+                      {isSelectedMasterScope && selectedChallenge && isEligibleForSelectedChallenge && (
                         selectedMasterReg ? (
                           <div className="p-2.5 rounded-xl bg-[#dce8d8]/60 border border-[#c4d9bf] text-[#365646] text-xs flex items-center justify-between gap-2">
                             <span>

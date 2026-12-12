@@ -122,6 +122,8 @@ const SENSITIVE_KEY_PATTERN =
 const inMemoryEvents: DiagnosticRecord[] = [];
 const inMemoryCycles = new Map<string, InitializationCycleSummary>();
 let activeCycleId: string | null = null;
+let activeUnclosedCycleId: string | null = null;
+const cleanUnmountedCycleIds = new Set<string>();
 let lastCycleStartedAtMs = 0;
 let totalCyclesInRuntime = 0;
 let eventCounter = 0;
@@ -268,6 +270,14 @@ export function recordDiagnosticEvent(input: {
   }
 }
 
+export function markInitializationCycleCleanUnmount(cycleId?: string | null): void {
+  if (!cycleId) return;
+  cleanUnmountedCycleIds.add(cycleId);
+  if (activeUnclosedCycleId === cycleId) {
+    activeUnclosedCycleId = null;
+  }
+}
+
 export function startInitializationCycle(reason = 'boot'): {
   cycleId: string;
   isReinitialization: boolean;
@@ -275,9 +285,15 @@ export function startInitializationCycle(reason = 'boot'): {
 } {
   try {
     const nowMs = Date.now();
-    const isReinitialization = totalCyclesInRuntime > 0;
+    const priorWasCleanlyUnmounted =
+      Boolean(activeCycleId && cleanUnmountedCycleIds.has(activeCycleId)) &&
+      activeUnclosedCycleId === null;
+    const hasActiveUnclosedCycle = activeUnclosedCycleId !== null;
+    const isReinitialization =
+      totalCyclesInRuntime > 0 && (hasActiveUnclosedCycle || !priorWasCleanlyUnmounted);
     const isDuplicate =
       isReinitialization &&
+      hasActiveUnclosedCycle &&
       lastCycleStartedAtMs > 0 &&
       nowMs - lastCycleStartedAtMs <= DUPLICATE_INIT_WINDOW_MS;
 
@@ -285,6 +301,7 @@ export function startInitializationCycle(reason = 'boot'): {
     lastCycleStartedAtMs = nowMs;
     const cycleId = `cyc_${nowMs.toString(36)}_${totalCyclesInRuntime}_${Math.random().toString(36).slice(2, 5)}`;
     activeCycleId = cycleId;
+    activeUnclosedCycleId = cycleId;
 
     inMemoryCycles.set(cycleId, {
       cycleId,
@@ -302,7 +319,10 @@ export function startInitializationCycle(reason = 'boot'): {
         status: 'info',
         cycleId,
         origin: reason,
-        details: { cycleNumber: totalCyclesInRuntime },
+        details: {
+          cycleNumber: totalCyclesInRuntime,
+          strictRemount: priorWasCleanlyUnmounted,
+        },
       });
     } else {
       recordDiagnosticEvent({
@@ -475,6 +495,8 @@ export async function resetDiagnosticsForTests(): Promise<void> {
   inMemoryEvents.length = 0;
   inMemoryCycles.clear();
   activeCycleId = null;
+  activeUnclosedCycleId = null;
+  cleanUnmountedCycleIds.clear();
   lastCycleStartedAtMs = 0;
   totalCyclesInRuntime = 0;
   eventCounter = 0;

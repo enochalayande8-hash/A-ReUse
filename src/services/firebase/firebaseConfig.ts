@@ -1,15 +1,14 @@
 import './safeStorage';
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
-  getFirestore,
-  initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
-  memoryLocalCache,
   terminate,
   clearIndexedDbPersistence,
   Firestore,
 } from 'firebase/firestore';
+import {
+  createPersistentFirestoreClient,
+  sharedFirestoreReadCache,
+} from './firestorePersistenceClient';
 import {
   getAuth,
   signInWithEmailAndPassword,
@@ -67,32 +66,7 @@ try {
 export const auth = authInstance as Auth;
 
 function createFirestoreInstance(): Firestore | null {
-  if (!app) return null;
-  const databaseId = firebaseConfig.firestoreDatabaseId || undefined;
-  try {
-    return databaseId
-      ? initializeFirestore(
-          app,
-          { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) },
-          databaseId
-        )
-      : initializeFirestore(app, {
-          localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
-        });
-  } catch (persistErr) {
-    try {
-      return databaseId
-        ? initializeFirestore(app, { localCache: memoryLocalCache() }, databaseId)
-        : initializeFirestore(app, { localCache: memoryLocalCache() });
-    } catch {
-      try {
-        return databaseId ? getFirestore(app, databaseId) : getFirestore(app);
-      } catch (fallbackErr) {
-        console.warn('[Firebase] Firestore initialization warning:', persistErr, fallbackErr);
-        return null;
-      }
-    }
-  }
+  return createPersistentFirestoreClient(app, firebaseConfig.firestoreDatabaseId);
 }
 
 export let db: Firestore = createFirestoreInstance() as Firestore;
@@ -119,6 +93,7 @@ export async function clearClientFirestorePersistenceOnSignOut(): Promise<void> 
 
   const run = async () => {
     cleanupAllActiveFirestoreListeners();
+    sharedFirestoreReadCache.clear();
     const previousDb = db;
     try {
       await terminate(previousDb);

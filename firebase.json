@@ -1,0 +1,7 @@
+{
+  "firestore": {
+    "database": "ai-studio-awarenessglobalm-7a8f1a0a-dbac-4c91-b480-ddd0bbba435f",
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  }
+}

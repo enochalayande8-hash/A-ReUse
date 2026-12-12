@@ -69,6 +69,52 @@ function buildChallengeId(): string {
   return `mc_${Date.now()}_${randomBytes(3).toString('hex')}`;
 }
 
+function buildHostedChallengeId(): string {
+  return `mcc_${Date.now()}_${randomBytes(3).toString('hex')}`;
+}
+
+function isMasterContainerDoc(data: Record<string, any> | undefined | null): boolean {
+  if (!data) return false;
+  if (data.challengeType === 'MASTER_CHILD' || data.parentMasterChallengeId) return false;
+  return data.isMasterChallenge === true || data.challengeType === 'MASTER';
+}
+
+function isHostedChildDoc(data: Record<string, any> | undefined | null): boolean {
+  if (!data) return false;
+  return data.challengeType === 'MASTER_CHILD' || Boolean(data.parentMasterChallengeId);
+}
+
+function normalizeOptionalUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (/^https:\/\//i.test(trimmed) || /^\/assets\//i.test(trimmed)) {
+    return trimmed.slice(0, 2048);
+  }
+  return undefined;
+}
+
+function normalizeObjectives(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((item) => String(item || '').trim())
+    .filter(Boolean)
+    .slice(0, 20);
+}
+
+async function syncHostedChallengesCount(db: Firestore, parentMasterChallengeId: string): Promise<number> {
+  const snap = await db
+    .collection('challenges')
+    .where('parentMasterChallengeId', '==', parentMasterChallengeId)
+    .get();
+  const count = snap.size;
+  await db.collection('challenges').doc(parentMasterChallengeId).set(
+    { hostedChallengesCount: count },
+    { merge: true }
+  );
+  return count;
+}
+
 async function assertGlobalCodeUnique(
   db: Firestore,
   normalizedCode: string,
@@ -239,7 +285,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         throw new HttpAuthError(404, 'Master Challenge not found.');
       }
       const ch = chSnap.data() as Record<string, any>;
-      if (ch.isMasterChallenge !== true && ch.challengeType !== 'MASTER') {
+      if (!isMasterContainerDoc(ch)) {
         throw new HttpAuthError(400, 'This challenge does not use Group ID registration.');
       }
       if (ch.status === 'INACTIVE') {
@@ -371,6 +417,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         ? body.requiredActions.map((r) => String(r || '').trim()).filter(Boolean)
         : [];
       const peerReviewEnabled = Boolean(body.peerReviewEnabled);
+      const coverImageUrl = normalizeOptionalUrl(body.coverImageUrl);
+      const objectives = normalizeObjectives(body.objectives);
       const rawGroups = Array.isArray(body.groups) ? (body.groups as IncomingGroupInput[]) : [];
 
       if (title.length < 3 || title.length > 140) {
@@ -454,6 +502,9 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         eligibilityRequirements,
         eligibleCategories,
         peerReviewEnabled,
+        ...(coverImageUrl ? { coverImageUrl } : {}),
+        ...(objectives.length > 0 ? { objectives } : {}),
+        hostedChallengesCount: 0,
         isMasterChallenge: true,
         challengeType: 'MASTER',
         masterGroupsCount: preparedGroups.length,
@@ -510,8 +561,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         throw new HttpAuthError(404, 'Master Challenge not found.');
       }
       const existing = chSnap.data() as Record<string, any>;
-      if (existing.isMasterChallenge !== true && existing.challengeType !== 'MASTER') {
-        throw new HttpAuthError(400, 'Target challenge is not a Master Challenge.');
+      if (!isMasterContainerDoc(existing)) {
+        throw new HttpAuthError(400, 'Target challenge is not a Master Challenge container.');
       }
 
       const title =
@@ -556,6 +607,10 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         typeof body.peerReviewEnabled === 'boolean'
           ? body.peerReviewEnabled
           : Boolean(existing.peerReviewEnabled);
+      const nextCoverImageUrl =
+        body.coverImageUrl !== undefined ? normalizeOptionalUrl(body.coverImageUrl) : existing.coverImageUrl;
+      const nextObjectives =
+        body.objectives !== undefined ? normalizeObjectives(body.objectives) : existing.objectives;
 
       const updates: Record<string, any> = {
         title,
@@ -578,6 +633,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         requiredActions: Array.isArray(body.requiredActions)
           ? body.requiredActions.map((r) => String(r || '').trim()).filter(Boolean)
           : existing.requiredActions || [],
+        ...(nextCoverImageUrl ? { coverImageUrl: nextCoverImageUrl } : {}),
+        ...(Array.isArray(nextObjectives) ? { objectives: nextObjectives } : {}),
         peerReviewEnabled: nextPeerReviewEnabled,
         status: nextStatus,
         isMasterChallenge: true,
@@ -585,6 +642,35 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       };
 
       await chRef.set(updates, { merge: true });
+
+      // Propagate parent closure or title sync cleanly to hosted child challenges without deleting any submissions or points
+      const hostedChildrenSnap = await adminDb
+        .collection('challenges')
+        .where('parentMasterChallengeId', '==', challengeId)
+        .get();
+      if (!hostedChildrenSnap.empty) {
+        const shouldCloseChildren = nextStatus === 'COMPLETED' || nextStatus === 'INACTIVE';
+        const childTitleChanged = title !== existing.title;
+        if (shouldCloseChildren || childTitleChanged) {
+          for (let i = 0; i < hostedChildrenSnap.docs.length; i += 400) {
+            const batch = adminDb.batch();
+            let dirty = 0;
+            hostedChildrenSnap.docs.slice(i, i + 400).forEach((docSnap) => {
+              const cData = docSnap.data() as Record<string, any>;
+              const patch: Record<string, any> = {};
+              if (childTitleChanged) patch.masterChallengeTitle = title;
+              if (shouldCloseChildren && (cData.status === 'ACTIVE' || cData.status === 'UPCOMING')) {
+                patch.status = nextStatus;
+              }
+              if (Object.keys(patch).length > 0) {
+                batch.update(docSnap.ref, patch);
+                dirty += 1;
+              }
+            });
+            if (dirty > 0) await batch.commit();
+          }
+        }
+      }
 
       if (typeof body.peerReviewEnabled === 'boolean' && nextPeerReviewEnabled !== Boolean(existing.peerReviewEnabled)) {
         const subsSnap = await adminDb
@@ -642,6 +728,280 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
     }
 
     // -----------------------------------------------------------------------
+    // 3B. CREATE UNLIMITED HOSTED CHILD CHALLENGE INSIDE A MASTER CHALLENGE
+    // -----------------------------------------------------------------------
+    if (action === 'create-hosted-challenge') {
+      const parentMasterChallengeId =
+        typeof body.parentMasterChallengeId === 'string' ? body.parentMasterChallengeId.trim() : '';
+      if (!isValidDocId(parentMasterChallengeId)) {
+        throw new HttpAuthError(400, 'Valid parent Master Challenge ID is required.');
+      }
+
+      const parentSnap = await adminDb.collection('challenges').doc(parentMasterChallengeId).get();
+      if (!parentSnap.exists) {
+        throw new HttpAuthError(404, 'Parent Master Challenge not found.');
+      }
+      const parentData = parentSnap.data() as Record<string, any>;
+      if (!isMasterContainerDoc(parentData)) {
+        throw new HttpAuthError(400, 'Hosted challenges can only be added inside a Master Challenge container.');
+      }
+      if (parentData.status === 'INACTIVE' || parentData.status === 'COMPLETED') {
+        throw new HttpAuthError(403, 'Cannot add hosted challenges to a closed or inactive Master Challenge.');
+      }
+
+      const title = typeof body.title === 'string' ? body.title.trim() : '';
+      const description = typeof body.description === 'string' ? body.description.trim() : '';
+      const startMs = parseIsoTimestampMs(body.startDate) ?? Date.now();
+      const endMs = parseIsoTimestampMs(body.endDate);
+      const pointsReward = Number(body.pointsReward);
+      const eligibilityRequirements =
+        typeof body.eligibilityRequirements === 'string' && body.eligibilityRequirements.trim()
+          ? body.eligibilityRequirements.trim()
+          : String(parentData.eligibilityRequirements || 'Registered Master Challenge group members');
+      const eligibleCategories = Array.isArray(body.eligibleCategories)
+        ? body.eligibleCategories.filter((c): c is string => typeof c === 'string' && ALLOWED_CATEGORIES.has(c))
+        : Array.isArray(parentData.eligibleCategories)
+        ? parentData.eligibleCategories
+        : [];
+      const rules = Array.isArray(body.rules)
+        ? body.rules.map((r) => String(r || '').trim()).filter(Boolean)
+        : [];
+      const requiredActions = Array.isArray(body.requiredActions)
+        ? body.requiredActions.map((r) => String(r || '').trim()).filter(Boolean)
+        : [];
+      const peerReviewEnabled =
+        typeof body.peerReviewEnabled === 'boolean'
+          ? body.peerReviewEnabled
+          : Boolean(parentData.peerReviewEnabled);
+
+      if (title.length < 3 || title.length > 140) {
+        throw new HttpAuthError(400, 'Hosted challenge title must be between 3 and 140 characters.');
+      }
+      if (description.length < 5) {
+        throw new HttpAuthError(400, 'Hosted challenge description is required.');
+      }
+      if (!endMs || endMs <= startMs) {
+        throw new HttpAuthError(400, 'Hosted challenge expiration date/time must be after its start date/time.');
+      }
+      if (!Number.isFinite(pointsReward) || pointsReward < 1 || pointsReward > 10000) {
+        throw new HttpAuthError(400, 'Points reward must be between 1 and 10,000.');
+      }
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const childId = buildHostedChallengeId();
+      const status = nowMs >= endMs ? 'COMPLETED' : nowMs < startMs ? 'UPCOMING' : 'ACTIVE';
+
+      const childDoc: Record<string, any> = {
+        id: childId,
+        title,
+        description,
+        startDate: new Date(startMs).toISOString(),
+        endDate: new Date(endMs).toISOString(),
+        startAtMs: startMs,
+        endAtMs: endMs,
+        rules,
+        requiredActions:
+          requiredActions.length > 0
+            ? requiredActions
+            : ['Submit verified photo or video evidence for this Master Challenge event'],
+        pointsReward: Math.round(pointsReward),
+        eligibilityRequirements,
+        eligibleCategories,
+        peerReviewEnabled,
+        isMasterChallenge: false,
+        challengeType: 'MASTER_CHILD',
+        parentMasterChallengeId,
+        masterChallengeId: parentMasterChallengeId,
+        masterChallengeTitle: String(parentData.title || ''),
+        status,
+        createdAt: nowIso,
+        createdBy: caller.uid,
+      };
+
+      await adminDb.collection('challenges').doc(childId).set(childDoc);
+      const hostedChallengesCount = await syncHostedChallengesCount(adminDb, parentMasterChallengeId);
+
+      const auditId = `audit_mcc_add_${Date.now()}_${randomBytes(2).toString('hex')}`;
+      await adminDb.collection('auditLogs').doc(auditId).set({
+        id: auditId,
+        adminId: caller.uid,
+        adminEmail: caller.email,
+        action: 'MASTER_HOSTED_CHALLENGE_CREATED',
+        targetId: childId,
+        targetType: 'CHALLENGE',
+        details: `Created hosted child challenge "${title}" inside Master Challenge "${parentData.title || parentMasterChallengeId}".`,
+        timestamp: nowIso,
+      });
+
+      sendJson(res, 200, { success: true, challenge: childDoc, hostedChallengesCount });
+      return;
+    }
+
+    // -----------------------------------------------------------------------
+    // 3C. UPDATE / CLOSE / DELETE HOSTED CHILD CHALLENGE
+    // -----------------------------------------------------------------------
+    if (action === 'update-hosted-challenge' || action === 'close-hosted-challenge') {
+      const challengeId = typeof body.challengeId === 'string' ? body.challengeId.trim() : '';
+      if (!isValidDocId(challengeId)) {
+        throw new HttpAuthError(400, 'Valid hosted challenge ID is required.');
+      }
+
+      const chRef = adminDb.collection('challenges').doc(challengeId);
+      const chSnap = await chRef.get();
+      if (!chSnap.exists) {
+        throw new HttpAuthError(404, 'Hosted challenge not found.');
+      }
+      const existing = chSnap.data() as Record<string, any>;
+      if (!isHostedChildDoc(existing)) {
+        throw new HttpAuthError(400, 'Target challenge is not a hosted child challenge.');
+      }
+
+      if (action === 'close-hosted-challenge') {
+        const nextStatus = body.status === 'INACTIVE' ? 'INACTIVE' : 'COMPLETED';
+        const nowIso = new Date().toISOString();
+        await chRef.set({ status: nextStatus, updatedAt: nowIso }, { merge: true });
+        sendJson(res, 200, {
+          success: true,
+          challenge: { ...existing, id: challengeId, status: nextStatus, updatedAt: nowIso },
+        });
+        return;
+      }
+
+      const title =
+        typeof body.title === 'string' && body.title.trim() ? body.title.trim() : existing.title;
+      const description =
+        typeof body.description === 'string' && body.description.trim()
+          ? body.description.trim()
+          : existing.description;
+      const startMs =
+        parseIsoTimestampMs(body.startDate) ??
+        parseIsoTimestampMs(existing.startAtMs) ??
+        parseIsoTimestampMs(existing.startDate) ??
+        Date.now();
+      const endMs =
+        parseIsoTimestampMs(body.endDate) ??
+        parseIsoTimestampMs(existing.endAtMs) ??
+        parseIsoTimestampMs(existing.endDate) ??
+        startMs + 86400000;
+      if (endMs <= startMs) {
+        throw new HttpAuthError(400, 'Expiration date/time must be strictly after start date/time.');
+      }
+
+      const pointsReward =
+        body.pointsReward !== undefined ? Number(body.pointsReward) : Number(existing.pointsReward || 10);
+      if (!Number.isFinite(pointsReward) || pointsReward < 1 || pointsReward > 10000) {
+        throw new HttpAuthError(400, 'Points reward must be between 1 and 10,000.');
+      }
+
+      const requestedStatus = typeof body.status === 'string' ? body.status : existing.status;
+      const nowMs = Date.now();
+      const nextStatus =
+        requestedStatus === 'INACTIVE'
+          ? 'INACTIVE'
+          : requestedStatus === 'COMPLETED' || nowMs >= endMs
+          ? 'COMPLETED'
+          : nowMs < startMs
+          ? 'UPCOMING'
+          : 'ACTIVE';
+      const nextPeerReviewEnabled =
+        typeof body.peerReviewEnabled === 'boolean'
+          ? body.peerReviewEnabled
+          : Boolean(existing.peerReviewEnabled);
+
+      const updates: Record<string, any> = {
+        title,
+        description,
+        startDate: new Date(startMs).toISOString(),
+        endDate: new Date(endMs).toISOString(),
+        startAtMs: startMs,
+        endAtMs: endMs,
+        pointsReward: Math.round(pointsReward),
+        eligibilityRequirements:
+          typeof body.eligibilityRequirements === 'string'
+            ? body.eligibilityRequirements.trim()
+            : existing.eligibilityRequirements || '',
+        eligibleCategories: Array.isArray(body.eligibleCategories)
+          ? body.eligibleCategories.filter((c): c is string => typeof c === 'string' && ALLOWED_CATEGORIES.has(c))
+          : existing.eligibleCategories || [],
+        rules: Array.isArray(body.rules)
+          ? body.rules.map((r) => String(r || '').trim()).filter(Boolean)
+          : existing.rules || [],
+        requiredActions: Array.isArray(body.requiredActions)
+          ? body.requiredActions.map((r) => String(r || '').trim()).filter(Boolean)
+          : existing.requiredActions || [],
+        peerReviewEnabled: nextPeerReviewEnabled,
+        status: nextStatus,
+        isMasterChallenge: false,
+        challengeType: 'MASTER_CHILD',
+        updatedAt: new Date(nowMs).toISOString(),
+      };
+
+      await chRef.set(updates, { merge: true });
+
+      if (typeof body.peerReviewEnabled === 'boolean' && nextPeerReviewEnabled !== Boolean(existing.peerReviewEnabled)) {
+        const subsSnap = await adminDb
+          .collection('submissions')
+          .where('challengeId', '==', challengeId)
+          .limit(300)
+          .get();
+        if (!subsSnap.empty) {
+          for (let i = 0; i < subsSnap.docs.length; i += 400) {
+            const batch = adminDb.batch();
+            let dirty = 0;
+            subsSnap.docs.slice(i, i + 400).forEach((docSnap) => {
+              const sub = docSnap.data() as Record<string, any>;
+              if (sub.status !== 'PENDING' || sub.peerReviewStatus === 'OVERRIDDEN') return;
+              const completed = Number(
+                sub.peerReviewCompletedCount ?? (Array.isArray(sub.peerReviewVotes) ? sub.peerReviewVotes.length : 0)
+              );
+              const nextPeerStatus = nextPeerReviewEnabled
+                ? completed >= 5
+                  ? 'FINALIZED'
+                  : completed >= 4
+                  ? 'AWAITING_OBLIGATION'
+                  : 'PENDING_REVIEWS'
+                : 'NOT_APPLICABLE';
+              batch.update(docSnap.ref, {
+                peerReviewEnabled: nextPeerReviewEnabled,
+                peerReviewStatus: nextPeerStatus,
+              });
+              dirty += 1;
+            });
+            if (dirty > 0) await batch.commit();
+          }
+        }
+      }
+
+      sendJson(res, 200, { success: true, challenge: { ...existing, ...updates, id: challengeId } });
+      return;
+    }
+
+    if (action === 'delete-hosted-challenge') {
+      const challengeId = typeof body.challengeId === 'string' ? body.challengeId.trim() : '';
+      if (!isValidDocId(challengeId)) {
+        throw new HttpAuthError(400, 'Valid hosted challenge ID is required.');
+      }
+
+      const chRef = adminDb.collection('challenges').doc(challengeId);
+      const chSnap = await chRef.get();
+      if (!chSnap.exists) {
+        throw new HttpAuthError(404, 'Hosted challenge not found.');
+      }
+      const existing = chSnap.data() as Record<string, any>;
+      if (!isHostedChildDoc(existing)) {
+        throw new HttpAuthError(400, 'Target challenge is not a hosted child challenge.');
+      }
+
+      await chRef.delete();
+      const parentId = String(existing.parentMasterChallengeId || existing.masterChallengeId || '');
+      const hostedChallengesCount = parentId ? await syncHostedChallengesCount(adminDb, parentId) : 0;
+
+      sendJson(res, 200, { success: true, hostedChallengesCount });
+      return;
+    }
+
+    // -----------------------------------------------------------------------
     // 4. ADD GROUP TO EXISTING MASTER CHALLENGE
     // -----------------------------------------------------------------------
     if (action === 'add-group') {
@@ -655,7 +1015,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         throw new HttpAuthError(404, 'Master Challenge not found.');
       }
       const chData = chSnap.data() as Record<string, any>;
-      if (chData.isMasterChallenge !== true && chData.challengeType !== 'MASTER') {
+      if (!isMasterContainerDoc(chData)) {
         throw new HttpAuthError(400, 'Target challenge is not a Master Challenge.');
       }
 
@@ -874,12 +1234,18 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       }
       const chData = chSnap.data() as Record<string, any>;
 
-      const [groupsSnap, regsSnap] = await Promise.all([
+      const [groupsSnap, regsSnap, childrenSnap] = await Promise.all([
         adminDb.collection('masterChallengeGroups').where('challengeId', '==', challengeId).get(),
         adminDb.collection('masterChallengeRegistrations').where('challengeId', '==', challengeId).get(),
+        adminDb.collection('challenges').where('parentMasterChallengeId', '==', challengeId).get(),
       ]);
 
-      const refsToDelete = [chRef, ...groupsSnap.docs.map((d) => d.ref), ...regsSnap.docs.map((d) => d.ref)];
+      const refsToDelete = [
+        chRef,
+        ...childrenSnap.docs.map((d) => d.ref),
+        ...groupsSnap.docs.map((d) => d.ref),
+        ...regsSnap.docs.map((d) => d.ref),
+      ];
       for (let i = 0; i < refsToDelete.length; i += 400) {
         const batch = adminDb.batch();
         refsToDelete.slice(i, i + 400).forEach((ref) => batch.delete(ref));

@@ -55,8 +55,7 @@ export type PublicCacheCategory =
   | 'connectPostsPage1'
   | 'postComments'
   | 'publicUserProfiles'
-  | 'registeredUsers'
-  | 'systemStats';
+  | 'registeredUsers';
 
 export type UserCacheCategory =
   | 'profileDisplay'
@@ -65,9 +64,11 @@ export type UserCacheCategory =
   | 'userSubmissions'
   | 'masterRegistrations'
   | 'peerQueueItems'
+  | 'peerObligations'
   | 'notifications'
   | 'badgeStats'
-  | 'adminSubmissions';
+  | 'adminSubmissions'
+  | 'systemStats';
 
 export type CacheCategory = PublicCacheCategory | UserCacheCategory;
 
@@ -89,22 +90,23 @@ export const CACHE_POLICIES: Record<CacheCategory, CategoryPolicy> = {
   orgProfile: { store: 'publicCache', softTtlMs: 12 * HOUR, maxRetentionMs: 30 * DAY, priority: 'critical', version: 1 },
   impactSettings: { store: 'publicCache', softTtlMs: 12 * HOUR, maxRetentionMs: 30 * DAY, priority: 'normal', version: 1 },
   educationCatalog: { store: 'publicCache', softTtlMs: 30 * DAY, maxRetentionMs: 90 * DAY, priority: 'normal', version: 1 },
-  rankings: { store: 'publicCache', softTtlMs: 10 * MINUTE, maxRetentionMs: 24 * HOUR, priority: 'normal', version: 1 },
-  connectPostsPage1: { store: 'publicCache', softTtlMs: 3 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'normal', version: 1 },
-  postComments: { store: 'publicCache', softTtlMs: 3 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'low', version: 1 },
+  rankings: { store: 'publicCache', softTtlMs: 30 * MINUTE, maxRetentionMs: 24 * HOUR, priority: 'normal', version: 1 },
+  connectPostsPage1: { store: 'publicCache', softTtlMs: 10 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'normal', version: 1 },
+  postComments: { store: 'publicCache', softTtlMs: 10 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'low', version: 1 },
   publicUserProfiles: { store: 'publicCache', softTtlMs: 30 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'low', version: 1 },
-  registeredUsers: { store: 'publicCache', softTtlMs: 10 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'low', version: 1 },
-  systemStats: { store: 'publicCache', softTtlMs: 5 * MINUTE, maxRetentionMs: 24 * HOUR, priority: 'low', version: 1 },
+  registeredUsers: { store: 'publicCache', softTtlMs: 30 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'low', version: 1 },
 
-  profileDisplay: { store: 'userCache', softTtlMs: 5 * MINUTE, maxRetentionMs: 14 * DAY, priority: 'critical', version: 1 },
-  userProfile: { store: 'userCache', softTtlMs: 10 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'critical', version: 1 },
-  adminCheck: { store: 'userCache', softTtlMs: 5 * MINUTE, maxRetentionMs: 24 * HOUR, priority: 'normal', version: 1 },
-  userSubmissions: { store: 'userCache', softTtlMs: 5 * MINUTE, maxRetentionMs: 14 * DAY, priority: 'critical', version: 1 },
+  profileDisplay: { store: 'userCache', softTtlMs: 10 * MINUTE, maxRetentionMs: 14 * DAY, priority: 'critical', version: 1 },
+  userProfile: { store: 'userCache', softTtlMs: 15 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'critical', version: 1 },
+  adminCheck: { store: 'userCache', softTtlMs: 30 * MINUTE, maxRetentionMs: 24 * HOUR, priority: 'normal', version: 1 },
+  userSubmissions: { store: 'userCache', softTtlMs: 15 * MINUTE, maxRetentionMs: 14 * DAY, priority: 'critical', version: 1 },
   masterRegistrations: { store: 'userCache', softTtlMs: 15 * MINUTE, maxRetentionMs: 14 * DAY, priority: 'critical', version: 1 },
-  peerQueueItems: { store: 'userCache', softTtlMs: 2 * MINUTE, maxRetentionMs: 12 * HOUR, priority: 'normal', version: 1 },
-  notifications: { store: 'userCache', softTtlMs: 10 * MINUTE, maxRetentionMs: 14 * DAY, priority: 'normal', version: 1 },
-  badgeStats: { store: 'userCache', softTtlMs: 15 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'normal', version: 1 },
-  adminSubmissions: { store: 'userCache', softTtlMs: 2 * MINUTE, maxRetentionMs: 12 * HOUR, priority: 'normal', version: 1 },
+  peerQueueItems: { store: 'userCache', softTtlMs: 10 * MINUTE, maxRetentionMs: 12 * HOUR, priority: 'normal', version: 1 },
+  peerObligations: { store: 'userCache', softTtlMs: 10 * MINUTE, maxRetentionMs: 12 * HOUR, priority: 'normal', version: 1 },
+  notifications: { store: 'userCache', softTtlMs: 15 * MINUTE, maxRetentionMs: 14 * DAY, priority: 'normal', version: 1 },
+  badgeStats: { store: 'userCache', softTtlMs: 30 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'normal', version: 1 },
+  adminSubmissions: { store: 'userCache', softTtlMs: 10 * MINUTE, maxRetentionMs: 12 * HOUR, priority: 'normal', version: 1 },
+  systemStats: { store: 'userCache', softTtlMs: 15 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'normal', version: 1 },
 };
 
 export interface CachedReadResult<T> {
@@ -290,6 +292,7 @@ function mirrorToSyncSnapshot(category: CacheCategory, data: any, uid?: string):
         leaderboard: r.globalLeaderboard,
         challengeLeaderboards: r.challengeLeaderboards,
         masterChallengeLeaderboards: r.masterChallengeLeaderboards,
+        masterGroupScoreboards: r.masterGroupScoreboards,
         participantCounts: r.participantCounts,
       });
     } else if (category === 'connectPostsPage1' && data && typeof data === 'object') {
@@ -325,6 +328,7 @@ function hydrateFromLegacySnapshot<T>(category: CacheCategory, uid?: string): T 
           globalLeaderboard: pub.leaderboard,
           challengeLeaderboards: pub.challengeLeaderboards || {},
           masterChallengeLeaderboards: pub.masterChallengeLeaderboards || {},
+          masterGroupScoreboards: pub.masterGroupScoreboards || {},
           participantCounts: pub.participantCounts || {},
           generatedAt: pub.savedAt || new Date().toISOString(),
           stale: true,

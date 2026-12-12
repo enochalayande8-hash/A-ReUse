@@ -475,6 +475,8 @@ interface DbSchema {
     integrityFlag?: Record<string, any>;
     evidenceFingerprintId?: string;
     isMasterChallenge?: boolean;
+    masterContainerId?: string;
+    parentMasterChallengeId?: string;
     masterGroupId?: string;
     masterGroupName?: string;
   }>;
@@ -498,7 +500,13 @@ interface DbSchema {
     renewedBy?: string;
     renewalCount?: number;
     isMasterChallenge?: boolean;
-    challengeType?: 'STANDARD' | 'MASTER';
+    challengeType?: 'STANDARD' | 'MASTER' | 'MASTER_CHILD';
+    parentMasterChallengeId?: string;
+    masterChallengeId?: string;
+    masterChallengeTitle?: string;
+    coverImageUrl?: string;
+    objectives?: string[];
+    hostedChallengesCount?: number;
     startAtMs?: number;
     endAtMs?: number;
     masterGroupsCount?: number;
@@ -2166,6 +2174,7 @@ async function startServer() {
       const isChallengeSubmission = submissionCategory === 'CHALLENGE' || Boolean(challengeId);
       let linkedChallenge: DbSchema['challenges'][0] | undefined;
       let masterRegistration: NonNullable<DbSchema['masterChallengeRegistrations']>[0] | undefined;
+      let resolvedMasterContainerId = '';
 
       if (isChallengeSubmission) {
         if (!challengeId) {
@@ -2176,7 +2185,13 @@ async function startServer() {
           return res.status(404).json({ error: 'Selected challenge not found.' });
         }
         const now = Date.now();
-        const isMaster = linkedChallenge.isMasterChallenge === true || linkedChallenge.challengeType === 'MASTER';
+        const isHostedChild =
+          linkedChallenge.challengeType === 'MASTER_CHILD' ||
+          Boolean(linkedChallenge.parentMasterChallengeId);
+        const isMaster =
+          !isHostedChild &&
+          (linkedChallenge.isMasterChallenge === true || linkedChallenge.challengeType === 'MASTER');
+        const isMasterScope = isMaster || isHostedChild;
         const startMs =
           typeof linkedChallenge.startAtMs === 'number'
             ? linkedChallenge.startAtMs
@@ -2185,18 +2200,39 @@ async function startServer() {
           typeof linkedChallenge.endAtMs === 'number'
             ? linkedChallenge.endAtMs
             : new Date(linkedChallenge.endDate).getTime();
-        const endMs = isMaster && !Number.isNaN(customEndMs) ? customEndMs : startMs + SEVEN_DAYS_MS;
+        const endMs = isMasterScope && !Number.isNaN(customEndMs) ? customEndMs : startMs + SEVEN_DAYS_MS;
 
         if (linkedChallenge.status === 'COMPLETED' || linkedChallenge.status === 'INACTIVE' || now >= endMs) {
           return res.status(400).json({
-            error: isMaster
-              ? 'This Master Challenge has expired and is no longer accepting submissions.'
+            error: isMasterScope
+              ? 'This challenge has expired or closed and is no longer accepting submissions.'
               : 'This 7-day challenge has expired and is no longer accepting submissions.',
           });
         }
         if (startMs > now || linkedChallenge.status === 'UPCOMING') {
           return res.status(400).json({ error: 'This challenge has not started yet.' });
         }
+        if (isHostedChild) {
+          const parentId = linkedChallenge.parentMasterChallengeId || linkedChallenge.masterChallengeId || '';
+          const parentCh = db.challenges.find((c) => c.id === parentId);
+          const parentStart = parentCh?.startAtMs ?? (parentCh?.startDate ? new Date(parentCh.startDate).getTime() : 0);
+          const parentEnd = parentCh?.endAtMs ?? (parentCh?.endDate ? new Date(parentCh.endDate).getTime() : 0);
+          if (
+            !parentCh ||
+            parentCh.status === 'INACTIVE' ||
+            parentCh.status === 'COMPLETED' ||
+            (parentStart > 0 && now < parentStart) ||
+            (parentEnd > 0 && now >= parentEnd)
+          ) {
+            return res.status(403).json({
+              error: 'The parent Master Challenge is closed or not active, so hosted challenges are not accepting submissions.',
+            });
+          }
+          resolvedMasterContainerId = parentCh.id;
+        } else if (isMaster) {
+          resolvedMasterContainerId = linkedChallenge.id;
+        }
+
         // Feature 1 & 2: Strict challenge eligibility verified ONLY against saved membershipCategory
         const allowedCategories = linkedChallenge.eligibleCategories || [];
         if (allowedCategories.length > 0) {
@@ -2206,9 +2242,11 @@ async function startServer() {
             });
           }
         }
-        if (isMaster) {
+        if (isMasterScope && resolvedMasterContainerId) {
           masterRegistration = (db.masterChallengeRegistrations || []).find(
-            (r) => r.challengeId === linkedChallenge!.id && (r.userId === user.id || (user.firebaseUid && r.userId === user.firebaseUid))
+            (r) =>
+              r.challengeId === resolvedMasterContainerId &&
+              (r.userId === user.id || (user.firebaseUid && r.userId === user.firebaseUid))
           );
           if (!masterRegistration) {
             return res.status(403).json({
@@ -2290,7 +2328,13 @@ async function startServer() {
               originalChallengePoints: linkedChallenge.pointsReward,
               ...(masterRegistration
                 ? {
-                    isMasterChallenge: true,
+                    isMasterChallenge:
+                      linkedChallenge.isMasterChallenge === true ||
+                      linkedChallenge.challengeType === 'MASTER',
+                    masterContainerId: resolvedMasterContainerId,
+                    ...(linkedChallenge.parentMasterChallengeId
+                      ? { parentMasterChallengeId: linkedChallenge.parentMasterChallengeId }
+                      : {}),
                     masterGroupId: masterRegistration.groupRecordId,
                     masterGroupName: masterRegistration.groupName,
                   }
@@ -2712,11 +2756,18 @@ async function startServer() {
           const ch = challengeMap.get(s.challengeId || '');
           if (!s.peerReviewEnabled || !s.challengeId || ch?.peerReviewEnabled !== true) return false;
           if (challengeIdFilter && s.challengeId !== challengeIdFilter) return false;
-          const isMaster = ch?.isMasterChallenge === true || ch?.challengeType === 'MASTER' || s.isMasterChallenge === true;
+          const masterContainerId =
+            s.masterContainerId ||
+            s.parentMasterChallengeId ||
+            ch?.parentMasterChallengeId ||
+            ch?.masterChallengeId ||
+            (ch?.isMasterChallenge === true || ch?.challengeType === 'MASTER' ? ch.id : '');
+          const isMaster = Boolean(masterContainerId) || s.isMasterChallenge === true;
           if (isMaster) {
+            const regKey = masterContainerId || s.challengeId;
             const reviewerReg = (db.masterChallengeRegistrations || []).find(
               (r) =>
-                r.challengeId === s.challengeId &&
+                r.challengeId === regKey &&
                 (r.userId === user.id || (user.firebaseUid && r.userId === user.firebaseUid))
             );
             if (!reviewerReg || !s.masterGroupId || reviewerReg.groupRecordId === s.masterGroupId) {
@@ -2784,14 +2835,20 @@ async function startServer() {
         if (!submission.peerReviewEnabled || !submission.challengeId || linkedCh?.peerReviewEnabled === false) {
           return res.status(400).json({ error: 'Peer review is not enabled for this submission.' });
         }
-        const isMaster =
-          linkedCh?.isMasterChallenge === true ||
-          linkedCh?.challengeType === 'MASTER' ||
-          submission.isMasterChallenge === true;
+        const masterContainerId =
+          submission.masterContainerId ||
+          submission.parentMasterChallengeId ||
+          linkedCh?.parentMasterChallengeId ||
+          linkedCh?.masterChallengeId ||
+          (linkedCh?.isMasterChallenge === true || linkedCh?.challengeType === 'MASTER'
+            ? linkedCh.id
+            : '');
+        const isMaster = Boolean(masterContainerId) || submission.isMasterChallenge === true;
         if (isMaster) {
+          const regKey = masterContainerId || submission.challengeId;
           const reviewerReg = (db.masterChallengeRegistrations || []).find(
             (r) =>
-              r.challengeId === submission.challengeId &&
+              r.challengeId === regKey &&
               (r.userId === reviewer.id || (reviewer.firebaseUid && r.userId === reviewer.firebaseUid))
           );
           if (!reviewerReg) {
@@ -3984,17 +4041,68 @@ async function startServer() {
 
     const challengeLeaderboards: Record<string, any[]> = {};
     const masterChallengeLeaderboards: Record<string, any[]> = {};
+    const masterGroupScoreboards: Record<string, any[]> = {};
     const masterChallengeIds = new Set<string>();
+    const childToContainerId = new Map<string, string>();
     const participantSets = new Map<string, Set<string>>();
 
     db.challenges.forEach((c) => {
       participantSets.set(c.id, new Set<string>());
-      if (c.isMasterChallenge === true || c.challengeType === 'MASTER') {
+      const isChild = c.challengeType === 'MASTER_CHILD' || Boolean(c.parentMasterChallengeId);
+      if (!isChild && (c.isMasterChallenge === true || c.challengeType === 'MASTER')) {
         masterChallengeIds.add(c.id);
         masterChallengeLeaderboards[c.id] = [];
+        masterGroupScoreboards[c.id] = [];
       } else {
         challengeLeaderboards[c.id] = [];
+        const parentId = c.parentMasterChallengeId || c.masterChallengeId;
+        if (parentId) childToContainerId.set(c.id, parentId);
       }
+    });
+
+    const groupAggregateByContainer = new Map<
+      string,
+      Map<
+        string,
+        {
+          groupRecordId: string;
+          groupName: string;
+          status: 'ACTIVE' | 'INACTIVE';
+          totalPoints: number;
+          approvedSubmissionsCount: number;
+          bagsAvoided: number;
+          memberIds: Set<string>;
+        }
+      >
+    >();
+
+    const ensureGroupAgg = (
+      containerId: string,
+      groupRecordId: string,
+      groupName: string,
+      status: 'ACTIVE' | 'INACTIVE' = 'ACTIVE'
+    ) => {
+      if (!groupAggregateByContainer.has(containerId)) groupAggregateByContainer.set(containerId, new Map());
+      const byGroup = groupAggregateByContainer.get(containerId)!;
+      let entry = byGroup.get(groupRecordId);
+      if (!entry) {
+        entry = {
+          groupRecordId,
+          groupName: groupName || 'Registered Group',
+          status,
+          totalPoints: 0,
+          approvedSubmissionsCount: 0,
+          bagsAvoided: 0,
+          memberIds: new Set<string>(),
+        };
+        byGroup.set(groupRecordId, entry);
+      }
+      return entry;
+    };
+
+    (db.masterChallengeGroups || []).forEach((g) => {
+      masterChallengeIds.add(g.challengeId);
+      ensureGroupAgg(g.challengeId, g.id, g.groupName, g.status);
     });
 
     const masterRegLookup = new Map<string, { groupRecordId?: string; groupName?: string }>();
@@ -4006,28 +4114,25 @@ async function startServer() {
         groupRecordId: reg.groupRecordId,
         groupName: reg.groupName,
       });
+      if (reg.groupRecordId) {
+        ensureGroupAgg(reg.challengeId, reg.groupRecordId, reg.groupName).memberIds.add(canonical);
+      }
     });
 
     const groupedScores = new Map<string, Map<string, any>>();
-    db.submissions.forEach((sub) => {
-      if (!sub.challengeId) return;
-      const cid = sub.challengeId;
-      const canonicalUser = userByAnyId.get(sub.userId);
-      const canonicalUid = canonicalUser?.id || sub.userId;
-
-      if (!participantSets.has(cid)) participantSets.set(cid, new Set<string>());
-      if (sub.status !== 'REJECTED') participantSets.get(cid)!.add(canonicalUid);
-      if (sub.status !== 'APPROVED') return;
-
-      const pts = Number(sub.creditedPoints ?? sub.pointsAwarded ?? 0);
-      const bags = Number(sub.bagsCountCredited ?? sub.bagsAvoided ?? 0);
-      if (!groupedScores.has(cid)) groupedScores.set(cid, new Map<string, any>());
-      const byUser = groupedScores.get(cid)!;
-      const regMeta = masterRegLookup.get(`${cid}::${canonicalUid}`);
-      const groupName = sub.masterGroupName || regMeta?.groupName;
-      const groupId = sub.masterGroupId || regMeta?.groupRecordId;
-
-      const existing = byUser.get(canonicalUid);
+    const masterRollupScores = new Map<string, Map<string, any>>();
+    const upsertScore = (
+      targetMap: Map<string, any>,
+      scoreCid: string,
+      canonicalUid: string,
+      canonicalUser: DbSchema['users'][0] | undefined,
+      sub: DbSchema['submissions'][0],
+      pts: number,
+      bags: number,
+      groupId?: string,
+      groupName?: string
+    ) => {
+      const existing = targetMap.get(canonicalUid);
       if (existing) {
         existing.challengePoints = Number((existing.challengePoints + pts).toFixed(2));
         existing.approvedActionsCount += 1;
@@ -4037,11 +4142,11 @@ async function startServer() {
           existing.masterGroupId = groupId;
         }
       } else {
-        byUser.set(canonicalUid, {
+        targetMap.set(canonicalUid, {
           userId: canonicalUid,
           userName: canonicalUser?.fullName || sub.userName || 'Movement Member',
           position: 0,
-          challengeId: cid,
+          challengeId: scoreCid,
           challengePoints: Number(pts.toFixed(2)),
           approvedActionsCount: 1,
           bagsAvoided: bags,
@@ -4055,6 +4160,49 @@ async function startServer() {
           ...(groupId ? { masterGroupId: groupId } : {}),
           ...(groupName ? { masterGroupName: groupName } : {}),
         });
+      }
+    };
+
+    db.submissions.forEach((sub) => {
+      if (!sub.challengeId) return;
+      const cid = sub.challengeId;
+      const canonicalUser = userByAnyId.get(sub.userId);
+      const canonicalUid = canonicalUser?.id || sub.userId;
+      const containerId =
+        sub.masterContainerId ||
+        sub.parentMasterChallengeId ||
+        childToContainerId.get(cid) ||
+        (masterChallengeIds.has(cid) ? cid : '');
+
+      if (!participantSets.has(cid)) participantSets.set(cid, new Set<string>());
+      if (sub.status !== 'REJECTED') {
+        participantSets.get(cid)!.add(canonicalUid);
+        if (containerId) {
+          if (!participantSets.has(containerId)) participantSets.set(containerId, new Set<string>());
+          participantSets.get(containerId)!.add(canonicalUid);
+        }
+      }
+      if (sub.status !== 'APPROVED') return;
+
+      const pts = Number(sub.creditedPoints ?? sub.pointsAwarded ?? 0);
+      const bags = Number(sub.bagsCountCredited ?? sub.bagsAvoided ?? 0);
+      if (!groupedScores.has(cid)) groupedScores.set(cid, new Map<string, any>());
+      const regMeta = masterRegLookup.get(`${containerId || cid}::${canonicalUid}`);
+      const groupName = sub.masterGroupName || regMeta?.groupName;
+      const groupId = sub.masterGroupId || regMeta?.groupRecordId;
+
+      upsertScore(groupedScores.get(cid)!, cid, canonicalUid, canonicalUser, sub, pts, bags, groupId, groupName);
+
+      if (containerId) {
+        if (!masterRollupScores.has(containerId)) masterRollupScores.set(containerId, new Map<string, any>());
+        upsertScore(masterRollupScores.get(containerId)!, containerId, canonicalUid, canonicalUser, sub, pts, bags, groupId, groupName);
+
+        const gKey = groupId || (groupName ? `name:${groupName.toLowerCase()}` : 'unassigned');
+        const gAgg = ensureGroupAgg(containerId, gKey, groupName || 'Unassigned Group');
+        gAgg.totalPoints = Number((gAgg.totalPoints + pts).toFixed(2));
+        gAgg.approvedSubmissionsCount += 1;
+        gAgg.bagsAvoided += bags;
+        gAgg.memberIds.add(canonicalUid);
       }
     });
 
@@ -4070,6 +4218,34 @@ async function startServer() {
       }
     });
 
+    masterRollupScores.forEach((byUser, containerId) => {
+      masterChallengeLeaderboards[containerId] = Array.from(byUser.values())
+        .filter((e) => e.challengePoints > 0 || e.approvedActionsCount > 0)
+        .sort((a, b) => b.challengePoints - a.challengePoints || b.approvedActionsCount - a.approvedActionsCount)
+        .map((e, i) => ({ ...e, position: i + 1 }));
+    });
+
+    groupAggregateByContainer.forEach((byGroup, containerId) => {
+      masterGroupScoreboards[containerId] = Array.from(byGroup.values())
+        .sort(
+          (a, b) =>
+            b.totalPoints - a.totalPoints ||
+            b.approvedSubmissionsCount - a.approvedSubmissionsCount ||
+            b.bagsAvoided - a.bagsAvoided ||
+            a.groupName.localeCompare(b.groupName)
+        )
+        .map((g, idx) => ({
+          groupRecordId: g.groupRecordId,
+          groupName: g.groupName,
+          totalPoints: Number(g.totalPoints.toFixed(2)),
+          approvedSubmissionsCount: g.approvedSubmissionsCount,
+          participatingMembersCount: g.memberIds.size,
+          bagsAvoided: g.bagsAvoided,
+          rank: idx + 1,
+          status: g.status,
+        }));
+    });
+
     const participantCounts: Record<string, number> = {};
     participantSets.forEach((set, cid) => {
       participantCounts[cid] = set.size;
@@ -4079,6 +4255,7 @@ async function startServer() {
       globalLeaderboard,
       challengeLeaderboards,
       masterChallengeLeaderboards,
+      masterGroupScoreboards,
       participantCounts,
       generatedAt: new Date().toISOString(),
     });
@@ -4722,6 +4899,24 @@ async function startServer() {
       const p = name.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
       return `MC-${p.length >= 2 ? p : 'GRP'}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
     };
+    const isMasterContainerDoc = (c?: DbSchema['challenges'][0] | null) =>
+      Boolean(c && c.challengeType !== 'MASTER_CHILD' && !c.parentMasterChallengeId && (c.isMasterChallenge || c.challengeType === 'MASTER'));
+    const isHostedChildDoc = (c?: DbSchema['challenges'][0] | null) =>
+      Boolean(c && (c.challengeType === 'MASTER_CHILD' || c.parentMasterChallengeId));
+    const normOptUrl = (raw: unknown): string | undefined => {
+      if (typeof raw !== 'string') return undefined;
+      const trimmed = raw.trim();
+      if (!trimmed) return undefined;
+      return /^https:\/\//i.test(trimmed) || /^\/assets\//i.test(trimmed) ? trimmed.slice(0, 2048) : undefined;
+    };
+    const normObjectives = (raw: unknown): string[] =>
+      Array.isArray(raw) ? raw.map((item) => String(item || '').trim()).filter(Boolean).slice(0, 20) : [];
+    const syncLocalHostedCount = (parentId: string): number => {
+      const count = db.challenges.filter((c) => c.parentMasterChallengeId === parentId).length;
+      const parent = db.challenges.find((c) => c.id === parentId);
+      if (parent) parent.hostedChallengesCount = count;
+      return count;
+    };
 
     const syncLocalSummary = (challengeId: string) => {
       const ch = db.challenges.find((c) => c.id === challengeId);
@@ -4769,7 +4964,7 @@ async function startServer() {
       const challengeId = String(body.challengeId || '').trim();
       const code = normCode(body.groupCode);
       const ch = db.challenges.find((c) => c.id === challengeId);
-      if (!ch || (!ch.isMasterChallenge && ch.challengeType !== 'MASTER')) {
+      if (!ch || !isMasterContainerDoc(ch)) {
         return res.status(404).json({ error: 'Master Challenge not found.' });
       }
       if (ch.status === 'INACTIVE') {
@@ -4836,6 +5031,8 @@ async function startServer() {
       const startMs = new Date(body.startDate).getTime();
       const endMs = new Date(body.endDate).getTime();
       const pointsReward = Number(body.pointsReward) || 50;
+      const coverImageUrl = normOptUrl(body.coverImageUrl);
+      const objectives = normObjectives(body.objectives);
       const rawGroups = Array.isArray(body.groups) ? body.groups : [];
       if (!title || !description || Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs || rawGroups.length === 0) {
         return res.status(400).json({ error: 'Valid Master Challenge details, dates, and at least one group are required.' });
@@ -4886,6 +5083,9 @@ async function startServer() {
         eligibilityRequirements: String(body.eligibilityRequirements || 'Registered members holding a valid Group ID'),
         eligibleCategories: Array.isArray(body.eligibleCategories) ? body.eligibleCategories : [],
         peerReviewEnabled: Boolean(body.peerReviewEnabled),
+        ...(coverImageUrl ? { coverImageUrl } : {}),
+        ...(objectives.length > 0 ? { objectives } : {}),
+        hostedChallengesCount: 0,
         isMasterChallenge: true,
         challengeType: 'MASTER',
         masterGroupsCount: createdGroups.length,
@@ -4904,8 +5104,9 @@ async function startServer() {
 
     if (action === 'update-master-challenge') {
       const challengeId = String(body.challengeId || '').trim();
-      const ch = db.challenges.find((c) => c.id === challengeId && (c.isMasterChallenge || c.challengeType === 'MASTER'));
+      const ch = db.challenges.find((c) => c.id === challengeId && isMasterContainerDoc(c));
       if (!ch) return res.status(404).json({ error: 'Master Challenge not found.' });
+      const prevTitle = ch.title;
       const startMs = body.startDate ? new Date(body.startDate).getTime() : (ch.startAtMs ?? new Date(ch.startDate).getTime());
       const endMs = body.endDate ? new Date(body.endDate).getTime() : (ch.endAtMs ?? new Date(ch.endDate).getTime());
       if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs) {
@@ -4922,6 +5123,8 @@ async function startServer() {
       if (Array.isArray(body.eligibleCategories)) ch.eligibleCategories = body.eligibleCategories;
       if (Array.isArray(body.rules)) ch.rules = body.rules;
       if (Array.isArray(body.requiredActions)) ch.requiredActions = body.requiredActions;
+      if (body.coverImageUrl !== undefined) ch.coverImageUrl = normOptUrl(body.coverImageUrl);
+      if (body.objectives !== undefined) ch.objectives = normObjectives(body.objectives);
       if (typeof body.peerReviewEnabled === 'boolean') {
         ch.peerReviewEnabled = body.peerReviewEnabled;
         db.submissions.forEach((sub) => {
@@ -4949,8 +5152,137 @@ async function startServer() {
           : Date.now() < startMs
           ? 'UPCOMING'
           : 'ACTIVE';
+
+      const shouldCloseChildren = ch.status === 'COMPLETED' || ch.status === 'INACTIVE';
+      db.challenges.forEach((child) => {
+        if (child.parentMasterChallengeId === challengeId) {
+          if (ch.title !== prevTitle) child.masterChallengeTitle = ch.title;
+          if (shouldCloseChildren && (child.status === 'ACTIVE' || child.status === 'UPCOMING')) {
+            child.status = ch.status;
+          }
+        }
+      });
+
       saveDatabase(db);
       return res.json({ success: true, challenge: ch });
+    }
+
+    if (action === 'create-hosted-challenge') {
+      const parentMasterChallengeId = String(body.parentMasterChallengeId || '').trim();
+      const parent = db.challenges.find((c) => c.id === parentMasterChallengeId);
+      if (!parent || !isMasterContainerDoc(parent)) {
+        return res.status(404).json({ error: 'Parent Master Challenge not found.' });
+      }
+      if (parent.status === 'INACTIVE' || parent.status === 'COMPLETED') {
+        return res.status(403).json({ error: 'Cannot add hosted challenges to a closed or inactive Master Challenge.' });
+      }
+      const title = String(body.title || '').trim();
+      const description = String(body.description || '').trim();
+      const startMs = body.startDate ? new Date(body.startDate).getTime() : Date.now();
+      const endMs = new Date(body.endDate).getTime();
+      const pointsReward = Number(body.pointsReward) || 25;
+      if (title.length < 3 || description.length < 5 || Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs) {
+        return res.status(400).json({ error: 'Valid hosted challenge title, description, and schedule are required.' });
+      }
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const childId = `mcc_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const child: DbSchema['challenges'][0] = {
+        id: childId,
+        title,
+        description,
+        startDate: new Date(startMs).toISOString(),
+        endDate: new Date(endMs).toISOString(),
+        startAtMs: startMs,
+        endAtMs: endMs,
+        rules: Array.isArray(body.rules) ? body.rules : [],
+        requiredActions: Array.isArray(body.requiredActions) && body.requiredActions.length > 0
+          ? body.requiredActions
+          : ['Submit verified photo or video evidence for this Master Challenge event'],
+        pointsReward: Math.round(pointsReward),
+        eligibilityRequirements: String(body.eligibilityRequirements || parent.eligibilityRequirements || 'Registered Master Challenge group members'),
+        eligibleCategories: Array.isArray(body.eligibleCategories) ? body.eligibleCategories : (parent.eligibleCategories || []),
+        peerReviewEnabled: typeof body.peerReviewEnabled === 'boolean' ? body.peerReviewEnabled : Boolean(parent.peerReviewEnabled),
+        isMasterChallenge: false,
+        challengeType: 'MASTER_CHILD',
+        parentMasterChallengeId,
+        masterChallengeId: parentMasterChallengeId,
+        masterChallengeTitle: parent.title,
+        status: nowMs >= endMs ? 'COMPLETED' : nowMs < startMs ? 'UPCOMING' : 'ACTIVE',
+        createdAt: nowIso,
+        createdBy: authUser.id,
+      };
+      db.challenges.unshift(child);
+      const hostedChallengesCount = syncLocalHostedCount(parentMasterChallengeId);
+      logAudit(authUser.id, authUser.email, 'MASTER_HOSTED_CHALLENGE_CREATED', `Created hosted child challenge "${title}" inside "${parent.title}"`, childId, 'CHALLENGE');
+      saveDatabase(db);
+      return res.json({ success: true, challenge: child, hostedChallengesCount });
+    }
+
+    if (action === 'update-hosted-challenge' || action === 'close-hosted-challenge') {
+      const challengeId = String(body.challengeId || '').trim();
+      const ch = db.challenges.find((c) => c.id === challengeId && isHostedChildDoc(c));
+      if (!ch) return res.status(404).json({ error: 'Hosted challenge not found.' });
+      if (action === 'close-hosted-challenge') {
+        ch.status = body.status === 'INACTIVE' ? 'INACTIVE' : 'COMPLETED';
+        saveDatabase(db);
+        return res.json({ success: true, challenge: ch });
+      }
+      const startMs = body.startDate ? new Date(body.startDate).getTime() : (ch.startAtMs ?? new Date(ch.startDate).getTime());
+      const endMs = body.endDate ? new Date(body.endDate).getTime() : (ch.endAtMs ?? new Date(ch.endDate).getTime());
+      if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs) {
+        return res.status(400).json({ error: 'Expiration must be after start date and time.' });
+      }
+      if (body.title) ch.title = String(body.title).trim();
+      if (body.description) ch.description = String(body.description).trim();
+      ch.startDate = new Date(startMs).toISOString();
+      ch.endDate = new Date(endMs).toISOString();
+      ch.startAtMs = startMs;
+      ch.endAtMs = endMs;
+      if (body.pointsReward !== undefined) ch.pointsReward = Math.round(Number(body.pointsReward));
+      if (body.eligibilityRequirements !== undefined) ch.eligibilityRequirements = String(body.eligibilityRequirements);
+      if (Array.isArray(body.eligibleCategories)) ch.eligibleCategories = body.eligibleCategories;
+      if (Array.isArray(body.rules)) ch.rules = body.rules;
+      if (Array.isArray(body.requiredActions)) ch.requiredActions = body.requiredActions;
+      if (typeof body.peerReviewEnabled === 'boolean') {
+        ch.peerReviewEnabled = body.peerReviewEnabled;
+        db.submissions.forEach((sub) => {
+          if (sub.challengeId === challengeId && sub.status === 'PENDING' && sub.peerReviewStatus !== 'OVERRIDDEN') {
+            const completed = Number(sub.peerReviewCompletedCount ?? (sub.peerReviewVotes?.length || 0));
+            sub.peerReviewEnabled = body.peerReviewEnabled;
+            sub.peerReviewStatus = body.peerReviewEnabled
+              ? completed >= 5
+                ? 'FINALIZED'
+                : completed >= 4
+                ? 'AWAITING_OBLIGATION'
+                : 'PENDING_REVIEWS'
+              : 'NOT_APPLICABLE';
+          }
+        });
+      }
+      ch.isMasterChallenge = false;
+      ch.challengeType = 'MASTER_CHILD';
+      ch.status =
+        body.status === 'INACTIVE'
+          ? 'INACTIVE'
+          : body.status === 'COMPLETED' || Date.now() >= endMs
+          ? 'COMPLETED'
+          : Date.now() < startMs
+          ? 'UPCOMING'
+          : 'ACTIVE';
+      saveDatabase(db);
+      return res.json({ success: true, challenge: ch });
+    }
+
+    if (action === 'delete-hosted-challenge') {
+      const challengeId = String(body.challengeId || '').trim();
+      const ch = db.challenges.find((c) => c.id === challengeId && isHostedChildDoc(c));
+      if (!ch) return res.status(404).json({ error: 'Hosted challenge not found.' });
+      const parentId = String(ch.parentMasterChallengeId || ch.masterChallengeId || '');
+      db.challenges = db.challenges.filter((c) => c.id !== challengeId);
+      const hostedChallengesCount = parentId ? syncLocalHostedCount(parentId) : 0;
+      saveDatabase(db);
+      return res.json({ success: true, hostedChallengesCount });
     }
 
     if (action === 'add-group') {
@@ -5022,7 +5354,7 @@ async function startServer() {
 
     if (action === 'delete-master-challenge') {
       const challengeId = String(body.challengeId || '').trim();
-      db.challenges = db.challenges.filter((c) => c.id !== challengeId);
+      db.challenges = db.challenges.filter((c) => c.id !== challengeId && c.parentMasterChallengeId !== challengeId);
       db.masterChallengeGroups = db.masterChallengeGroups.filter((g) => g.challengeId !== challengeId);
       db.masterChallengeRegistrations = db.masterChallengeRegistrations.filter((r) => r.challengeId !== challengeId);
       logAudit(authUser.id, authUser.email, 'MASTER_CHALLENGE_DELETED', `Deleted Master Challenge #${challengeId}`, challengeId, 'CHALLENGE');
@@ -5269,6 +5601,41 @@ async function startServer() {
     }
     res.json({ success: true, message: 'All notifications marked as read.' });
   });
+
+  // Role-Based System Health Diagnostics (ADMIN sanitized vs TOP_ADMIN full diagnostics)
+  const handleExpressSystemHealth = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    try {
+      if (hasServiceAccountCredentials()) {
+        const mod = await import('./api/admin/system-health.js');
+        await mod.default(req as any, res as any);
+        return;
+      }
+      const authUser = await getAuthUser(req);
+      if (!authUser) {
+        return res.status(401).json({ error: 'Valid authentication required.' });
+      }
+      const isTopAdminRole = authUser.role === 'TOP_ADMIN';
+      const isActiveAdminRole =
+        isTopAdminRole ||
+        (authUser.role === 'ADMIN' &&
+          (authUser as any).accountStatus !== 'SUSPENDED' &&
+          (authUser as any).accountStatus !== 'INACTIVE');
+      if (!isActiveAdminRole) {
+        return res.status(403).json({ error: 'Administrator clearance is required to view system health.' });
+      }
+      const mod = await import('./api/admin/system-health.js');
+      const payload = await mod.buildSystemHealthPayload({
+        role: isTopAdminRole ? 'TOP_ADMIN' : 'ADMIN',
+        localFallbackMode: true,
+      });
+      return res.json(payload);
+    } catch (err) {
+      return next(err);
+    }
+  };
+
+  app.get('/api/admin/system-health', handleExpressSystemHealth);
+  app.get('/api/system-health', handleExpressSystemHealth);
 
   // Health check
   app.get('/api/health', (req, res) => {

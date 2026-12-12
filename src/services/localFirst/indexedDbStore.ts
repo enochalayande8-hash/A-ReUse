@@ -510,6 +510,29 @@ export async function getEffectiveBudgetBytes(): Promise<number> {
   return DEFAULT_CACHE_BUDGET_BYTES;
 }
 
+export function isBudgetProtectedRecord(rec: StoredCacheRecord<any>): boolean {
+  if (!rec) return false;
+  const storeName = String(rec.store);
+  if (storeName === 'actionQueue' || storeName === 'meta' || storeName === 'diagnostics') {
+    return true;
+  }
+  if (rec.category === 'profileDisplay' && rec.priority === 'critical') {
+    return true;
+  }
+  if (rec.category === 'userProfile' && rec.priority === 'critical') {
+    return true;
+  }
+  if (rec.category === 'systemStats') {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Enforces origin cache storage budget strictly across `publicCache` and `userCache`.
+ * Unsynced `actionQueue` operations, `meta` checkpoints/bio states, and `diagnostics`
+ * live in separate stores and are NEVER subject to budget eviction.
+ */
 export async function enforceStorageBudget(customBudgetBytes?: number): Promise<number> {
   const budget = customBudgetBytes && customBudgetBytes > 0
     ? customBudgetBytes
@@ -546,8 +569,7 @@ export async function enforceStorageBudget(customBudgetBytes?: number): Promise<
 
     for (const candidate of candidates) {
       if (totalBytes <= budget * 0.85) break;
-      // Always protect active profile display snapshot unless explicitly cleared
-      if (candidate.category === 'profileDisplay' && candidate.priority === 'critical') {
+      if (isBudgetProtectedRecord(candidate)) {
         continue;
       }
       await deleteStoreRecord(candidate.store, candidate.key);

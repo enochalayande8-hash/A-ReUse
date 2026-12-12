@@ -1,26 +1,46 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { Challenge, MembershipCategory, ProofSubmission } from '../types';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import {
+  CachedSystemStatsSnapshot,
+  Challenge,
+  MembershipCategory,
+  ProofSubmission,
+  SystemHealthResponse,
+} from '../types';
 import { useAuth } from '../services/auth/AuthContext';
 import { auth } from '../services/firebase/firebaseConfig';
 import { api } from '../services/api';
 import {
   fetchAdminSubmissionsFromFirestore,
   reviewSubmissionInFirestore,
-  fetchSettingFromFirestore,
+  fetchImpactSettingsFromFirestore,
   fetchChallengesFromFirestore,
+  fetchPrizesFromFirestore,
+  fetchRegisteredUsersFromFirestore,
   saveChallengeToFirestore,
   updateChallengeDetailsInFirestore,
   renewChallengeInFirestore,
   createNotificationInFirestore,
+  getCurrentFirestoreServiceStatus,
 } from '../services/firebase/firestoreService';
+import {
+  getActionQueueCount,
+  getCachedCategory,
+  getSanitizedAdminHealthSummary,
+  getSyncStatusSnapshot,
+  isDeviceOnline,
+  registerReconnectHandler,
+  SanitizedAdminHealthSummary,
+  setCachedCategory,
+} from '../services/localFirst';
 import { EmptyState } from '../components/EmptyState';
 import { ImageModal } from '../components/ImageModal';
 import { FormattedDescription } from '../components/FormattedDescription';
 import { MEMBERSHIP_CATEGORIES } from '../utils/communityPolicy';
 import {
   computeSevenDayEndDate,
+  isAnyMasterScopeChallenge,
   isChallengeExpired,
-  isMasterChallenge,
+  isMasterHostedChildChallenge,
   getChallengeRemainingLabel,
   formatEligibleCategoriesLabel,
 } from '../utils/challengeUtils';
@@ -41,6 +61,7 @@ import {
   RefreshCw,
   ArrowRight,
   Pencil,
+  Activity,
 } from 'lucide-react';
 
 interface AdminReviewPageProps {
@@ -59,9 +80,12 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
   onChallengesUpdated,
 }) => {
   const { user, isAdmin } = useAuth();
-  const [adminTab, setAdminTab] = useState<'reviews' | 'challenges'>('reviews');
+  const [adminTab, setAdminTab] = useState<'reviews' | 'challenges' | 'health'>('reviews');
   const [allSubmissions, setAllSubmissions] = useState<ProofSubmission[]>([]);
   const [challengesList, setChallengesList] = useState<Challenge[]>(propChallenges);
+  const [sanitizedHealth, setSanitizedHealth] = useState<SanitizedAdminHealthSummary | null>(null);
+  const [serverHealth, setServerHealth] = useState<SystemHealthResponse | null>(null);
+  const [isLoadingHealth, setIsLoadingHealth] = useState(false);
   const [filter, setFilter] = useState<
     | 'ALL'
     | 'PENDING'
@@ -76,6 +100,7 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
   >('PENDING');
   const [isLoading, setIsLoading] = useState(true);
   const [defaultPersonalPoints, setDefaultPersonalPoints] = useState<number>(10);
+  const [adminStatsSnapshot, setAdminStatsSnapshot] = useState<CachedSystemStatsSnapshot | null>(null);
 
   // Reviewing modal / form state
   const [selectedSubmission, setSelectedSubmission] = useState<ProofSubmission | null>(null);
@@ -119,41 +144,61 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
   });
   const [isSavingChallengeEdit, setIsSavingChallengeEdit] = useState(false);
 
+  const challengesListRef = useRef<Challenge[]>(propChallenges);
+  challengesListRef.current = challengesList;
+
   useEffect(() => {
     setChallengesList(propChallenges);
   }, [propChallenges]);
 
-  const fetchSubmissions = useCallback(async () => {
+  const fetchSubmissions = useCallback(async (forceRefresh = false) => {
     setIsLoading(true);
     try {
+      const uid = user?.id || '';
+      let priorCachedStats: CachedSystemStatsSnapshot | null = null;
+      if (uid && isAdmin) {
+        const cachedStats = await getCachedCategory<CachedSystemStatsSnapshot>('systemStats', {
+          uid,
+          allowExpired: true,
+        }).catch(() => null);
+        if (cachedStats?.data?.stats) {
+          priorCachedStats = cachedStats.data;
+          setAdminStatsSnapshot((prev) =>
+            prev || {
+              ...cachedStats.data,
+              source: 'cache',
+              availability: isDeviceOnline() ? 'stale' : 'offline',
+            }
+          );
+        }
+      }
+
       const mergedMap = new Map<string, ProofSubmission>();
 
-      // Load default personal points formula (cached via Firestore settings TTL)
+      // Load default personal points formula from 12h IndexedDB cache before Firestore fallback
       const settingsRes = await api
         .getImpactSettings()
         .then((r) => r.settings)
         .catch(() => null);
-      if (settingsRes?.pointsPerApprovedAction) {
-        setDefaultPersonalPoints(Number(settingsRes.pointsPerApprovedAction) || 10);
-      } else {
-        const fsSettings = await fetchSettingFromFirestore<{ pointsPerApprovedAction?: number }>(
-          'impactSettings'
-        ).catch(() => null);
-        if (fsSettings?.pointsPerApprovedAction) {
-          setDefaultPersonalPoints(Number(fsSettings.pointsPerApprovedAction) || 10);
-        }
+      const resolvedImpact = settingsRes || (await fetchImpactSettingsFromFirestore(forceRefresh).catch(() => null));
+      if (resolvedImpact?.pointsPerApprovedAction) {
+        setDefaultPersonalPoints(Number(resolvedImpact.pointsPerApprovedAction) || 10);
       }
 
       // Fetch all submissions once from Firestore & API and filter client-side
+      let fsFailed = false;
       try {
-        const fsAll = await fetchAdminSubmissionsFromFirestore();
+        const fsAll = await fetchAdminSubmissionsFromFirestore('ALL', true, forceRefresh);
         (fsAll || []).forEach((s) => mergedMap.set(s.id, s));
       } catch (fsErr) {
+        fsFailed = true;
         console.warn('Direct Firestore fetch note:', fsErr);
       }
 
+      let apiSucceeded = false;
       try {
         const res = await api.getAdminSubmissions();
+        apiSucceeded = true;
         if (res && res.submissions) {
           res.submissions.forEach((s) => {
             if (!mergedMap.has(s.id)) {
@@ -168,14 +213,77 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
       const combined = Array.from(mergedMap.values()).sort(
         (a, b) => new Date(b.submittedAt || 0).getTime() - new Date(a.submittedAt || 0).getTime()
       );
-      setAllSubmissions(combined);
+      if (combined.length > 0 || !fsFailed || apiSucceeded) {
+        setAllSubmissions(combined);
+      }
+
+      if (uid && isAdmin) {
+        const [registeredUsers, prizesList] = await Promise.all([
+          fetchRegisteredUsersFromFirestore(false, forceRefresh).catch(() => []),
+          fetchPrizesFromFirestore(false, forceRefresh).catch(() => []),
+        ]);
+
+        if (combined.length > 0 || !fsFailed || apiSucceeded || registeredUsers.length > 0) {
+          const pendingCount = combined.filter((s) => s.status === 'PENDING').length;
+          const approvedSubs = combined.filter((s) => s.status === 'APPROVED');
+          const rejectedCount = combined.filter((s) => s.status === 'REJECTED').length;
+          const bagsFromSubmissions = approvedSubs.reduce((sum, s) => sum + (Number(s.bagsAvoided) || 0), 0);
+          const bagsFromUsers = registeredUsers.reduce((sum, u) => sum + (Number(u.verifiedBagsAvoided) || 0), 0);
+          const co2MinSubs = approvedSubs.reduce((sum, s) => sum + (Number(s.co2eGramsMin) || 0), 0);
+          const co2MaxSubs = approvedSubs.reduce((sum, s) => sum + (Number(s.co2eGramsMax) || 0), 0);
+          const co2MinUsers = registeredUsers.reduce((sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMin) || 0), 0);
+          const co2MaxUsers = registeredUsers.reduce((sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMax) || 0), 0);
+          const totalCo2MinGrams = Math.max(co2MinSubs, co2MinUsers);
+          const totalCo2MaxGrams = Math.max(co2MaxSubs, co2MaxUsers);
+          const base = priorCachedStats?.stats;
+
+          const nextSnapshot: CachedSystemStatsSnapshot = {
+            stats: {
+              registeredUsersCount: registeredUsers.length || base?.registeredUsersCount || 0,
+              pendingSubmissionsCount: pendingCount,
+              approvedSubmissionsCount: approvedSubs.length,
+              rejectedSubmissionsCount: rejectedCount,
+              totalVerifiedActions: Math.max(
+                approvedSubs.length,
+                registeredUsers.reduce((sum, u) => sum + (Number(u.verifiedActionsCount) || 0), 0),
+                base?.totalVerifiedActions || 0
+              ),
+              totalVerifiedBagsAvoided: Math.max(
+                bagsFromSubmissions,
+                bagsFromUsers,
+                base?.totalVerifiedBagsAvoided || 0
+              ),
+              totalCo2eAvoidedKgMin:
+                totalCo2MinGrams > 0
+                  ? Number((totalCo2MinGrams / 1000).toFixed(2))
+                  : base?.totalCo2eAvoidedKgMin || 0,
+              totalCo2eAvoidedKgMax:
+                totalCo2MaxGrams > 0
+                  ? Number((totalCo2MaxGrams / 1000).toFixed(2))
+                  : base?.totalCo2eAvoidedKgMax || 0,
+              activeChallengesCount:
+                challengesListRef.current.filter((c) => c.status === 'ACTIVE').length ||
+                base?.activeChallengesCount ||
+                0,
+              activePrizesCount:
+                prizesList.filter((p) => p.status === 'ACTIVE').length || base?.activePrizesCount || 0,
+            },
+            lastUpdatedAt: new Date().toISOString(),
+            source: fsFailed && !apiSucceeded ? 'cache' : 'live',
+            availability: fsFailed && !apiSucceeded ? 'stale' : 'fresh',
+          };
+          setAdminStatsSnapshot(nextSnapshot);
+          if (nextSnapshot.source === 'live') {
+            await setCachedCategory('systemStats', nextSnapshot, { uid }).catch(() => {});
+          }
+        }
+      }
     } catch (err) {
       console.error('Error fetching submissions for admin review:', err);
-      setAllSubmissions([]);
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [user?.id, isAdmin]);
 
   const { submissions, peerPendingSubmissionsCount, peerHeldObligationCount } = useMemo(() => {
     const challengeMap = new Map<string, Challenge>();
@@ -236,8 +344,45 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
   };
 
   useEffect(() => {
-    fetchSubmissions();
+    void fetchSubmissions(false);
   }, [fetchSubmissions]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    return registerReconnectHandler(() => {
+      void fetchSubmissions(true);
+    });
+  }, [isAdmin, fetchSubmissions]);
+
+  const loadSanitizedSystemHealth = useCallback(async () => {
+    if (!isAdmin) return;
+    setIsLoadingHealth(true);
+    try {
+      const syncSnap = getSyncStatusSnapshot();
+      const fsStatus = getCurrentFirestoreServiceStatus();
+      const pendingQueueCount = await getActionQueueCount(user?.id).catch(() => 0);
+      const localSummary = await getSanitizedAdminHealthSummary({
+        isOnline: syncSnap.isOnline,
+        quotaCircuitOpen: Boolean(syncSnap.quotaCircuitOpen || fsStatus?.isQuota),
+        pendingQueueCount,
+        lastSuccessfulSyncAt: syncSnap.lastSyncAt,
+      });
+      setSanitizedHealth(localSummary);
+
+      const remoteHealth = await api.getSystemHealth().catch(() => null);
+      if (remoteHealth) {
+        setServerHealth(remoteHealth);
+      }
+    } finally {
+      setIsLoadingHealth(false);
+    }
+  }, [isAdmin, user?.id]);
+
+  useEffect(() => {
+    if (adminTab === 'health' && isAdmin) {
+      void loadSanitizedSystemHealth();
+    }
+  }, [adminTab, isAdmin, loadSanitizedSystemHealth]);
 
   useEffect(() => {
     setImageLoadError(false);
@@ -542,7 +687,7 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
   };
 
   const handleOpenEditStandardChallenge = (c: Challenge) => {
-    if (isMasterChallenge(c)) return;
+    if (isAnyMasterScopeChallenge(c)) return;
     if (editingChallengeId === c.id) {
       setEditingChallengeId(null);
       return;
@@ -663,11 +808,17 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
             <span>Authorized Administrator Workspace</span>
           </div>
           <h1 className="text-2xl sm:text-3xl font-black text-[#2C1810] tracking-tight font-sans">
-            {adminTab === 'reviews' ? 'Action Proof Reviews' : 'Challenge Administration'}
+            {adminTab === 'reviews'
+              ? 'Action Proof Reviews'
+              : adminTab === 'health'
+              ? 'System Health Summary'
+              : 'Challenge Administration'}
           </h1>
           <p className="text-xs sm:text-sm text-[#795548] mt-1 max-w-2xl">
             {adminTab === 'reviews'
               ? 'Verify member submissions, inspect peer review consensus, and override outcomes when necessary. Challenge points remain locked to their configured reward.'
+              : adminTab === 'health'
+              ? 'High-level platform availability and sync readiness overview for active administrators.'
               : 'Create 7-day movement challenges, specify eligible membership categories, and renew past challenges.'}
           </p>
         </div>
@@ -697,6 +848,18 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
             >
               Challenges ({challengesList.length})
             </button>
+            <button
+              type="button"
+              onClick={() => setAdminTab('health')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1 ${
+                adminTab === 'health'
+                  ? 'bg-[#2C1810] text-[#D4AF37]'
+                  : 'text-[#795548] hover:text-[#2C1810]'
+              }`}
+            >
+              <Activity className="w-3.5 h-3.5" />
+              <span>System Health</span>
+            </button>
           </div>
         </div>
       </div>
@@ -715,6 +878,45 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
             <AlertCircle className="w-4 h-4 text-red-600 flex-shrink-0" />
           )}
           <span>{feedback.text}</span>
+        </div>
+      )}
+
+      {/* Admin Statistics Snapshot Bar (role-isolated userCache) */}
+      {adminStatsSnapshot && (
+        <div className="p-3.5 rounded-2xl bg-white border border-[#2C1810]/10 shadow-2xs flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-4 text-xs">
+            <span className="font-extrabold text-[#2C1810]">
+              Admin Snapshot:
+            </span>
+            <span className="text-[#5D4037]">
+              <strong className="text-[#2C1810]">{adminStatsSnapshot.stats.pendingSubmissionsCount}</strong> Pending
+            </span>
+            <span className="text-[#5D4037]">
+              <strong className="text-emerald-700">{adminStatsSnapshot.stats.approvedSubmissionsCount}</strong> Approved
+            </span>
+            <span className="text-[#5D4037]">
+              <strong className="text-[#2C1810]">{adminStatsSnapshot.stats.totalVerifiedBagsAvoided}</strong> Bags Avoided
+            </span>
+            <span className="text-[#5D4037]">
+              <strong className="text-[#2C1810]">{adminStatsSnapshot.stats.activeChallengesCount}</strong> Active Challenges
+            </span>
+          </div>
+          <div className="flex items-center gap-2 text-[11px]">
+            <span
+              className={`px-2 py-0.5 rounded-full font-bold border ${
+                adminStatsSnapshot.source === 'live' && adminStatsSnapshot.availability === 'fresh'
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  : 'bg-amber-50 text-amber-800 border-amber-200'
+              }`}
+            >
+              {adminStatsSnapshot.source === 'live' ? 'Live' : `Cached (${adminStatsSnapshot.availability})`}
+            </span>
+            {adminStatsSnapshot.lastUpdatedAt && Date.parse(adminStatsSnapshot.lastUpdatedAt) > 0 && (
+              <span className="text-[#8D6E63]">
+                Updated {new Date(adminStatsSnapshot.lastUpdatedAt).toLocaleTimeString()}
+              </span>
+            )}
+          </div>
         </div>
       )}
 
@@ -780,7 +982,91 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
         </div>
       )}
 
-      {adminTab === 'reviews' ? (
+      {adminTab === 'health' ? (
+        <div className="space-y-4 rounded-2xl bg-white border border-[#2C1810]/10 p-6 shadow-2xs">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#2C1810]/10 pb-4">
+            <div>
+              <h2 className="text-base font-extrabold text-[#2C1810]">
+                Platform Service Readiness (Admin View)
+              </h2>
+              <p className="text-xs text-[#795548]">
+                High-level availability summary. Detailed runtime diagnostics are restricted to Top Admin.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadSanitizedSystemHealth()}
+              disabled={isLoadingHealth}
+              className="px-3.5 py-1.5 rounded-xl bg-[#2C1810] text-[#D4AF37] text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingHealth ? 'animate-spin' : ''}`} />
+              <span>Check Health</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="p-4 rounded-xl bg-[#FDFBF7] border border-[#2C1810]/10">
+              <span className="text-[11px] font-bold uppercase text-[#8D6E63] block">Overall Status</span>
+              <span className="text-lg font-black text-[#2C1810] mt-1 block">
+                {serverHealth?.overallStatus || sanitizedHealth?.overallStatus || 'HEALTHY'}
+              </span>
+            </div>
+            <div className="p-4 rounded-xl bg-[#FDFBF7] border border-[#2C1810]/10">
+              <span className="text-[11px] font-bold uppercase text-[#8D6E63] block">Database Service</span>
+              <span className="text-lg font-black text-[#2C1810] mt-1 block capitalize">
+                {serverHealth?.services?.database ||
+                  (sanitizedHealth?.quotaCircuitOpen ? 'degraded' : 'operational')}
+              </span>
+            </div>
+            <div className="p-4 rounded-xl bg-[#FDFBF7] border border-[#2C1810]/10">
+              <span className="text-[11px] font-bold uppercase text-[#8D6E63] block">Connectivity</span>
+              <span className="text-lg font-black text-[#2C1810] mt-1 block">
+                {sanitizedHealth?.isOnline ?? true ? 'Online' : 'Offline Mode'}
+              </span>
+            </div>
+            <div className="p-4 rounded-xl bg-[#FDFBF7] border border-[#2C1810]/10">
+              <span className="text-[11px] font-bold uppercase text-[#8D6E63] block">Queued Sync Ops</span>
+              <span className="text-lg font-black text-[#2C1810] mt-1 block">
+                {sanitizedHealth?.pendingQueueCount ?? 0}
+              </span>
+            </div>
+          </div>
+
+          {serverHealth?.services && (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div className="p-3 rounded-xl bg-[#F7F4EE] border border-[#2C1810]/10">
+                <span className="text-[#795548] font-semibold">API Gateway:</span>{' '}
+                <strong className="text-[#2C1810] capitalize">{serverHealth.services.api}</strong>
+              </div>
+              <div className="p-3 rounded-xl bg-[#F7F4EE] border border-[#2C1810]/10">
+                <span className="text-[#795548] font-semibold">Media Storage:</span>{' '}
+                <strong className="text-[#2C1810] capitalize">{serverHealth.services.mediaStorage}</strong>
+              </div>
+              <div className="p-3 rounded-xl bg-[#F7F4EE] border border-[#2C1810]/10">
+                <span className="text-[#795548] font-semibold">Push Delivery:</span>{' '}
+                <strong className="text-[#2C1810] capitalize">{serverHealth.services.pushDelivery}</strong>
+              </div>
+            </div>
+          )}
+
+          {serverHealth?.notices && serverHealth.notices.length > 0 && (
+            <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+              {serverHealth.notices.map((n, idx) => (
+                <p key={idx}>• {n}</p>
+              ))}
+            </div>
+          )}
+
+          <p className="text-[11px] text-[#8D6E63]">
+            Evaluated: {new Date(serverHealth?.checkedAt || sanitizedHealth?.lastEvaluatedAt || Date.now()).toLocaleString()}
+            {sanitizedHealth?.lastSuccessfulSyncAt && (
+              <span className="ml-2">
+                • Last client sync: {new Date(sanitizedHealth.lastSuccessfulSyncAt).toLocaleString()}
+              </span>
+            )}
+          </p>
+        </div>
+      ) : adminTab === 'reviews' ? (
         <div className="space-y-5">
           {/* Status & Monitoring Filter Controls */}
           <div className="space-y-2">
@@ -802,7 +1088,7 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
               </div>
               <button
                 type="button"
-                onClick={fetchSubmissions}
+                onClick={() => void fetchSubmissions(true)}
                 className="px-3 py-1.5 rounded-xl bg-white border border-[#2C1810]/15 text-xs font-bold text-[#2C1810] flex items-center gap-1.5 cursor-pointer hover:bg-[#FDFBF7]"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
@@ -1510,7 +1796,8 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
               />
             ) : (
               activeChallenges.map((c) => {
-                const isMaster = isMasterChallenge(c);
+                const isMasterScope = isAnyMasterScopeChallenge(c);
+                const isHostedChild = isMasterHostedChildChallenge(c);
                 const isEditing = editingChallengeId === c.id;
                 return (
                   <div
@@ -1520,9 +1807,9 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-bold text-[#2C1810]">{c.title}</span>
-                        {isMaster && (
+                        {isMasterScope && (
                           <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#2C1810] text-[#D4AF37]">
-                            MASTER CHALLENGE
+                            {isHostedChild ? `MASTER EVENT • ${c.masterChallengeTitle || 'HOSTED'}` : 'MASTER CHALLENGE'}
                           </span>
                         )}
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
@@ -1533,7 +1820,7 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
                         <span className="text-xs font-bold text-[#8b6508]">
                           +{c.pointsReward} pts / trip
                         </span>
-                        {!isMaster ? (
+                        {!isMasterScope ? (
                           <button
                             type="button"
                             onClick={() => handleOpenEditStandardChallenge(c)}
@@ -1557,7 +1844,7 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
                     </div>
                     <FormattedDescription text={c.description} />
 
-                    {isEditing && !isMaster && (
+                    {isEditing && !isMasterScope && (
                       <div className="mt-3 p-4 rounded-xl bg-[#FDFBF7] border border-[#D4AF37]/50 space-y-3">
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-bold text-[#2C1810]">
@@ -1740,9 +2027,9 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
                   <div className="space-y-1 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-xs font-bold text-[#2C1810]">{c.title}</span>
-                      {(c.isMasterChallenge === true || c.challengeType === 'MASTER') && (
+                      {isAnyMasterScopeChallenge(c) && (
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#2C1810] text-[#D4AF37]">
-                          MASTER CHALLENGE
+                          {isMasterHostedChildChallenge(c) ? 'MASTER EVENT' : 'MASTER CHALLENGE'}
                         </span>
                       )}
                       <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-stone-200 text-stone-700">
@@ -1756,7 +2043,7 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
                       Eligible: {formatEligibleCategoriesLabel(c.eligibleCategories, c.eligibilityRequirements)} • Ended {new Date(c.endDate).toLocaleDateString()}
                     </p>
                   </div>
-                  {c.isMasterChallenge === true || c.challengeType === 'MASTER' ? (
+                  {isAnyMasterScopeChallenge(c) ? (
                     <span className="px-3 py-1.5 rounded-xl bg-stone-100 border border-[#2C1810]/10 text-[11px] font-bold text-[#5D4037] shrink-0">
                       Top Admin Schedule
                     </span>

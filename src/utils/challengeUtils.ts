@@ -17,8 +17,39 @@ export function computeSevenDayEndDate(startDate: string): string {
   return new Date(startMs + SEVEN_DAYS_MS).toISOString();
 }
 
-export function isMasterChallenge(challenge?: Pick<Challenge, 'isMasterChallenge' | 'challengeType'> | null): boolean {
-  return Boolean(challenge && (challenge.isMasterChallenge === true || challenge.challengeType === 'MASTER'));
+export function isMasterChallenge(
+  challenge?: Pick<Challenge, 'isMasterChallenge' | 'challengeType' | 'parentMasterChallengeId'> | null
+): boolean {
+  return Boolean(
+    challenge &&
+      !challenge.parentMasterChallengeId &&
+      challenge.challengeType !== 'MASTER_CHILD' &&
+      (challenge.isMasterChallenge === true || challenge.challengeType === 'MASTER')
+  );
+}
+
+export function isMasterHostedChildChallenge(
+  challenge?: Pick<Challenge, 'challengeType' | 'parentMasterChallengeId'> | null
+): boolean {
+  return Boolean(
+    challenge &&
+      (challenge.challengeType === 'MASTER_CHILD' || Boolean(challenge.parentMasterChallengeId))
+  );
+}
+
+export function isAnyMasterScopeChallenge(
+  challenge?: Pick<Challenge, 'isMasterChallenge' | 'challengeType' | 'parentMasterChallengeId'> | null
+): boolean {
+  return isMasterChallenge(challenge) || isMasterHostedChildChallenge(challenge);
+}
+
+export function getMasterContainerId(
+  challenge?: Pick<Challenge, 'id' | 'isMasterChallenge' | 'challengeType' | 'parentMasterChallengeId' | 'masterChallengeId'> | null
+): string {
+  if (!challenge) return '';
+  if (challenge.parentMasterChallengeId) return challenge.parentMasterChallengeId;
+  if (challenge.masterChallengeId) return challenge.masterChallengeId;
+  return isMasterChallenge(challenge) ? challenge.id : '';
 }
 
 export function getChallengeStartMs(challenge: Pick<Challenge, 'startDate' | 'createdAt' | 'startAtMs'>): number {
@@ -30,7 +61,7 @@ export function getChallengeStartMs(challenge: Pick<Challenge, 'startDate' | 'cr
 
 export function getChallengeExpirationMs(challenge: Challenge): number {
   const startMs = getChallengeStartMs(challenge);
-  if (isMasterChallenge(challenge)) {
+  if (isAnyMasterScopeChallenge(challenge)) {
     if (typeof challenge.endAtMs === 'number' && Number.isFinite(challenge.endAtMs) && challenge.endAtMs > startMs) {
       return challenge.endAtMs;
     }
@@ -60,6 +91,40 @@ export function isChallengeExpired(challenge: Challenge, nowMs: number = Date.no
 export function isChallengeActive(challenge: Challenge, nowMs: number = Date.now()): boolean {
   if (challenge.status === 'INACTIVE' || challenge.status === 'COMPLETED') return false;
   return !isChallengeUpcoming(challenge, nowMs) && !isChallengeExpired(challenge, nowMs);
+}
+
+export function canParticipateOrSubmitChallenge(
+  challenge: Challenge,
+  parentMasterChallenge?: Challenge | null,
+  nowMs: number = Date.now()
+): { allowed: boolean; reason?: string } {
+  if (challenge.status === 'INACTIVE') {
+    return { allowed: false, reason: 'This challenge is currently paused/inactive.' };
+  }
+  if (isChallengeUpcoming(challenge, nowMs)) {
+    return { allowed: false, reason: 'This challenge has not started yet.' };
+  }
+  if (isChallengeExpired(challenge, nowMs)) {
+    return { allowed: false, reason: 'This challenge has ended and is no longer accepting submissions.' };
+  }
+  if (isMasterHostedChildChallenge(challenge)) {
+    if (!parentMasterChallenge) {
+      return { allowed: false, reason: 'Parent Master Challenge is unavailable or no longer active.' };
+    }
+    if (parentMasterChallenge.status === 'INACTIVE') {
+      return { allowed: false, reason: 'The parent Master Challenge is currently paused/inactive.' };
+    }
+    if (isChallengeUpcoming(parentMasterChallenge, nowMs)) {
+      return { allowed: false, reason: 'The parent Master Challenge has not started yet.' };
+    }
+    if (isChallengeExpired(parentMasterChallenge, nowMs)) {
+      return {
+        allowed: false,
+        reason: 'The parent Master Challenge has ended, so hosted challenges are closed for new submissions.',
+      };
+    }
+  }
+  return { allowed: true };
 }
 
 export function isChallengeExpiringSoon(challenge: Challenge, nowMs: number = Date.now()): boolean {
@@ -156,7 +221,8 @@ export function getChallengeButtonState(
   challenge: Challenge | null | undefined,
   user: Pick<User, 'id' | 'verifiedActionsCount' | 'verifiedReusableBagUses'> | null | undefined,
   userSubmissions: ProofSubmission[] = [],
-  obligations: Record<string, { completed: number; required: number }> = {}
+  obligations: Record<string, { completed: number; required: number }> = {},
+  parentMasterChallenge?: Challenge | null
 ): ChallengeButtonState {
   if (!challenge) {
     return { label: 'Start Challenge', action: 'START', disabled: false };
@@ -168,6 +234,32 @@ export function getChallengeButtonState(
       disabled: true,
       helperText: 'This challenge is currently paused by administrators.',
     };
+  }
+  if (isMasterHostedChildChallenge(challenge) && parentMasterChallenge) {
+    if (parentMasterChallenge.status === 'INACTIVE') {
+      return {
+        label: 'Master Challenge Paused',
+        action: 'EXPIRED',
+        disabled: true,
+        helperText: 'The parent Master Challenge is currently paused.',
+      };
+    }
+    if (isChallengeUpcoming(parentMasterChallenge)) {
+      return {
+        label: 'Master Not Started',
+        action: 'EXPIRED',
+        disabled: true,
+        helperText: 'Participation opens when the parent Master Challenge begins.',
+      };
+    }
+    if (isChallengeExpired(parentMasterChallenge)) {
+      return {
+        label: 'Master Challenge Closed',
+        action: 'EXPIRED',
+        disabled: true,
+        helperText: 'The parent Master Challenge has ended.',
+      };
+    }
   }
   if (isChallengeUpcoming(challenge)) {
     return {

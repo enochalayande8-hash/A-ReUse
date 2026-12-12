@@ -323,31 +323,48 @@ export async function authenticateRequest(req: ApiRequest): Promise<Authenticate
 
   const cleanEmail = String(decoded.email || '').toLowerCase().trim();
   const claimsRole = typeof decoded.role === 'string' ? decoded.role.toUpperCase() : undefined;
+  const claimsAccountStatusRaw =
+    typeof decoded.accountStatus === 'string' ? decoded.accountStatus.toUpperCase().trim() : '';
+  const claimsAdminStatusRaw =
+    typeof decoded.adminStatus === 'string' ? decoded.adminStatus.toUpperCase().trim() : '';
+  const hasSyncedClaims =
+    typeof decoded.claimsVersion === 'number' &&
+    decoded.claimsVersion >= 1 &&
+    (claimsRole === 'TOP_ADMIN' || claimsRole === 'ADMIN' || claimsRole === 'REGISTERED_USER');
+
+  const claimAccountStatus: AccountStatus =
+    claimsAccountStatusRaw === 'SUSPENDED'
+      ? 'SUSPENDED'
+      : claimsAccountStatusRaw === 'INACTIVE'
+      ? 'INACTIVE'
+      : 'ACTIVE';
 
   let role: AppRole =
     isDesignatedTopAdminIdentity(decoded.uid, cleanEmail) || claimsRole === 'TOP_ADMIN'
       ? 'TOP_ADMIN'
-      : claimsRole === 'ADMIN'
+      : claimsRole === 'ADMIN' && claimsAdminStatusRaw !== 'INACTIVE' && claimAccountStatus === 'ACTIVE'
       ? 'ADMIN'
       : 'REGISTERED_USER';
-  let accountStatus: AccountStatus = 'ACTIVE';
+  let accountStatus: AccountStatus = role === 'TOP_ADMIN' ? 'ACTIVE' : claimAccountStatus;
   let fullName =
     String(decoded.name || (cleanEmail ? cleanEmail.split('@')[0] : 'Movement Member')).trim() ||
     'Movement Member';
 
-  const db = getAdminFirestore();
-  if (db && hasServiceAccountCredentials()) {
-    try {
-      const resolved = await lookupRoleAndStatusInFirestore(db, decoded.uid, cleanEmail, decoded);
-      role = resolved.role;
-      accountStatus = resolved.accountStatus;
-      fullName = resolved.fullName;
-    } catch (err) {
-      console.warn(
-        '[NotificationAuth] Firestore role lookup failed:',
-        sanitizeServerErrorReason(err)
-      );
-      throw new HttpAuthError(503, 'Unable to verify user authorization against database.');
+  if (!hasSyncedClaims) {
+    const db = getAdminFirestore();
+    if (db && hasServiceAccountCredentials()) {
+      try {
+        const resolved = await lookupRoleAndStatusInFirestore(db, decoded.uid, cleanEmail, decoded);
+        role = resolved.role;
+        accountStatus = resolved.accountStatus;
+        fullName = resolved.fullName;
+      } catch (err) {
+        console.warn(
+          '[NotificationAuth] Firestore role lookup failed:',
+          sanitizeServerErrorReason(err)
+        );
+        throw new HttpAuthError(503, 'Unable to verify user authorization against database.');
+      }
     }
   }
 
@@ -659,7 +676,11 @@ export async function verifyPushDispatchAuthorization(
         parseTimestampMs(ch.startDate) ??
         parseTimestampMs(ch.createdAt) ??
         Date.now();
-      const isMaster = ch.isMasterChallenge === true || ch.challengeType === 'MASTER';
+      const isMaster =
+        ch.isMasterChallenge === true ||
+        ch.challengeType === 'MASTER' ||
+        ch.challengeType === 'MASTER_CHILD' ||
+        Boolean(ch.parentMasterChallengeId);
       const customEndMs =
         (typeof ch.endAtMs === 'number' && Number.isFinite(ch.endAtMs) ? ch.endAtMs : null) ??
         parseTimestampMs(ch.endDate);
