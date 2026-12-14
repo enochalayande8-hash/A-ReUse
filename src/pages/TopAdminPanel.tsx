@@ -1546,11 +1546,16 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   const handleSaveImpactSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!impactSettings) return;
+    const normalizedSettings: ImpactSettings = {
+      ...impactSettings,
+      bagsInOneReusable: 1,
+    };
+    setImpactSettings(normalizedSettings);
     try {
-      await api.updateImpactSettings(impactSettings).catch(async (err) => {
+      await api.updateImpactSettings(normalizedSettings).catch(async (err) => {
         console.warn('Backend updateImpactSettings unavailable, saving to Firestore:', err);
       });
-      await saveSettingToFirestore('impactSettings', impactSettings);
+      await saveSettingToFirestore('impactSettings', normalizedSettings);
       showMsg('success', 'Impact calculation settings updated. All verified figures recalculated.');
       loadAllAdminData();
     } catch (err: any) {
@@ -4640,19 +4645,17 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-bold text-[#2C1810] uppercase mb-1">
-                Plastic Bags Avoided per Reusable Bag Use
+                Plastic Bags Avoided per Verified Trip
               </label>
               <input
                 type="number"
                 min={1}
-                max={50}
-                value={impactSettings.bagsInOneReusable}
-                onChange={(e) =>
-                  setImpactSettings({ ...impactSettings, bagsInOneReusable: parseInt(e.target.value) || 10 })
-                }
-                className="w-full px-3 py-2 rounded-xl bg-[#FDFBF7] border border-[#2C1810]/20 text-xs text-[#2C1810] font-bold"
+                max={1}
+                readOnly
+                value={1}
+                className="w-full px-3 py-2 rounded-xl bg-[#FDFBF7] border border-[#2C1810]/20 text-xs text-[#2C1810] font-bold opacity-80 cursor-not-allowed"
               />
-              <p className="text-[11px] text-[#8D6E63] mt-1">Average grocery trip eliminates reusable factor of disposable plastic bags.</p>
+              <p className="text-[11px] text-[#8D6E63] mt-1">Fixed rule: each verified reusable bag trip equals 1 plastic bag avoided.</p>
             </div>
 
             <div>

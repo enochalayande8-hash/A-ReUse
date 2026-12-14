@@ -361,7 +361,7 @@ export interface Prize {
 }
 
 export interface ImpactSettings {
-  bagsInOneReusable: number; // default: 10
+  bagsInOneReusable: number; // fixed: 1 (each trip equals 1 bag avoided)
   co2eMinGramsPerBag: number; // default: 15
   co2eMaxGramsPerBag: number; // default: 33
   pointsPerApprovedAction: number; // default: 10

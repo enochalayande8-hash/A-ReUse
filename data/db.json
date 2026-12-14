@@ -38,7 +38,7 @@
   "auditLogs": [],
   "communityPosts": [],
   "impactSettings": {
-    "bagsInOneReusable": 10,
+    "bagsInOneReusable": 1,
     "co2eMinGramsPerBag": 15,
     "co2eMaxGramsPerBag": 33,
     "pointsPerApprovedAction": 10,

@@ -65,6 +65,11 @@ import {
   sanitizeSocialLinks,
 } from '../../utils/profileUtils';
 import {
+  BAGS_AVOIDED_PER_TRIP,
+  calculateBagsAvoidedForSubmission,
+  normalizeImpactSettings,
+} from '../../utils/impactUtils';
+import {
   classifyFirestoreError,
   clearFirestoreServiceStatus,
   FirestoreOperationError,
@@ -380,19 +385,12 @@ export function isGenericDisplayName(name?: string | null, email?: string | null
 }
 
 export async function fetchImpactSettingsFromFirestore(bypassCache = false): Promise<ImpactSettings> {
-  const defaults: ImpactSettings = {
-    bagsInOneReusable: 10,
-    co2eMinGramsPerBag: 15,
-    co2eMaxGramsPerBag: 33,
-    pointsPerApprovedAction: 10,
-    updatedAt: '',
-    updatedBy: 'SYSTEM',
-  };
+  const defaults: ImpactSettings = normalizeImpactSettings();
   if (!db) return defaults;
   try {
     const cached = await getCachedCategory<ImpactSettings>('impactSettings', { allowExpired: true });
     if (cached && cached.freshness === 'fresh' && !bypassCache) {
-      return cached.data;
+      return normalizeImpactSettings(cached.data);
     }
     if (cached && isDeviceOnline()) {
       const [checkpoint, versions] = await Promise.all([
@@ -407,7 +405,7 @@ export async function fetchImpactSettingsFromFirestore(bypassCache = false): Pro
         await touchCachedCategoryFreshness('impactSettings');
         await commitSyncCheckpoint('impactSettings', { itemCount: 1 });
         recordStaticVersionSkip();
-        return cached.data;
+        return normalizeImpactSettings(cached.data);
       }
     }
 
@@ -426,14 +424,7 @@ export async function fetchImpactSettingsFromFirestore(bypassCache = false): Pro
           const primaryData = primarySnap?.exists() ? (primarySnap.data() as Partial<ImpactSettings>) : {};
           const legacyData = legacySnap?.exists() ? (legacySnap.data() as Partial<ImpactSettings>) : {};
           const merged = { ...legacyData, ...primaryData };
-          const result: ImpactSettings = {
-            bagsInOneReusable: Number(merged.bagsInOneReusable) || defaults.bagsInOneReusable,
-            co2eMinGramsPerBag: Number(merged.co2eMinGramsPerBag) || defaults.co2eMinGramsPerBag,
-            co2eMaxGramsPerBag: Number(merged.co2eMaxGramsPerBag) || defaults.co2eMaxGramsPerBag,
-            pointsPerApprovedAction: Number(merged.pointsPerApprovedAction) || defaults.pointsPerApprovedAction,
-            updatedAt: merged.updatedAt || defaults.updatedAt,
-            updatedBy: merged.updatedBy || defaults.updatedBy,
-          };
+          const result: ImpactSettings = normalizeImpactSettings(merged);
           const versions = await fetchCatalogVersionsFromFirestore();
           await commitSyncCheckpoint('impactSettings', {
             versionTag:
@@ -453,7 +444,7 @@ export async function fetchImpactSettingsFromFirestore(bypassCache = false): Pro
         }
       },
     });
-    return res.data;
+    return normalizeImpactSettings(res.data);
   } catch (err) {
     warnFirestore('fetchImpactSettings error', err);
     return defaults;
@@ -1160,14 +1151,7 @@ export async function reconcileUserStatsFromFirestore(
     const [settings, challengesList, postsSnap, adminSnap] = await Promise.all([
       approvedSubs.length > 0
         ? fetchImpactSettingsFromFirestore()
-        : Promise.resolve({
-            bagsInOneReusable: 10,
-            co2eMinGramsPerBag: 15,
-            co2eMaxGramsPerBag: 33,
-            pointsPerApprovedAction: 10,
-            updatedAt: '',
-            updatedBy: 'SYSTEM',
-          }),
+        : Promise.resolve(normalizeImpactSettings()),
       approvedSubs.length > 0
         ? fetchChallengesFromFirestore().catch(() => [] as Challenge[])
         : Promise.resolve([] as Challenge[]),
@@ -1208,7 +1192,7 @@ export async function reconcileUserStatsFromFirestore(
       const bags = Number(
         s.bagsAvoided ??
           s.bagsCountCredited ??
-          (s.actionType === 'USED_REUSABLE_BAG' ? settings.bagsInOneReusable : 1)
+          BAGS_AVOIDED_PER_TRIP
       );
       const reusable = Number(
         s.reusableUsesCredited ?? (s.actionType === 'USED_REUSABLE_BAG' ? 1 : 0)
@@ -1396,7 +1380,7 @@ export async function reconcileAllUsersFromSubmissionsInFirestore(): Promise<num
         const bags = Number(
           s.bagsAvoided ??
             s.bagsCountCredited ??
-            (s.actionType === 'USED_REUSABLE_BAG' ? settings.bagsInOneReusable : 1)
+            BAGS_AVOIDED_PER_TRIP
         );
         const reusable = Number(
           s.reusableUsesCredited ?? (s.actionType === 'USED_REUSABLE_BAG' ? 1 : 0)
@@ -2897,7 +2881,11 @@ export async function saveSettingToFirestore(key: string, data: any): Promise<vo
   if (!db || !key) return;
   try {
     const nowIso = new Date().toISOString();
-    const payload = stripOversizedDataUrls({ ...(data || {}), updatedAt: nowIso });
+    const rawPayload =
+      key === 'impactSettings' || key === 'impact'
+        ? normalizeImpactSettings({ ...(data || {}), updatedAt: nowIso })
+        : { ...(data || {}), updatedAt: nowIso };
+    const payload = stripOversizedDataUrls(rawPayload);
     const sRef = doc(db, 'settings', key);
     await setDoc(sRef, payload, { merge: true });
     for (const k of Array.from(fsValueCache.keys())) {
@@ -3279,7 +3267,6 @@ export async function reviewSubmissionInFirestore(
 
   try {
     const settings = await fetchImpactSettingsFromFirestore();
-    const bagsPerReusable = settings.bagsInOneReusable;
     const co2eMinPerBag = settings.co2eMinGramsPerBag;
     const co2eMaxPerBag = settings.co2eMaxGramsPerBag;
     const personalDefaultPoints = settings.pointsPerApprovedAction;
@@ -3408,11 +3395,7 @@ export async function reviewSubmissionInFirestore(
       const wasPreviouslyRejected = currentSub.status === 'REJECTED' || (currentSub.deductedPoints || 0) > 0;
 
       const isApproving = reviewData.status === 'APPROVED';
-      const targetBags = isApproving
-        ? currentSub.actionType === 'USED_REUSABLE_BAG'
-          ? bagsPerReusable
-          : 1
-        : 0;
+      const targetBags = calculateBagsAvoidedForSubmission(isApproving);
       const targetReusable = isApproving && currentSub.actionType === 'USED_REUSABLE_BAG' ? 1 : 0;
       const targetCo2Min = targetBags * co2eMinPerBag;
       const targetCo2Max = targetBags * co2eMaxPerBag;
@@ -4253,7 +4236,6 @@ export async function submitPeerReviewInFirestore(
     fetchImpactSettingsFromFirestore(),
   ]);
 
-  const bagsPerReusable = settings.bagsInOneReusable;
   const co2eMinPerBag = settings.co2eMinGramsPerBag;
   const co2eMaxPerBag = settings.co2eMaxGramsPerBag;
   const personalDefaultPoints = settings.pointsPerApprovedAction || 10;
@@ -4391,11 +4373,7 @@ export async function submitPeerReviewInFirestore(
       const earnedPoints = isApproved ? personalDefaultPoints : 0;
       calculatedPeerPoints = earnedPoints;
 
-      const targetBags = isApproved
-        ? currentSub.actionType === 'USED_REUSABLE_BAG'
-          ? bagsPerReusable
-          : 1
-        : 0;
+      const targetBags = calculateBagsAvoidedForSubmission(isApproved);
       const targetReusable = isApproved && currentSub.actionType === 'USED_REUSABLE_BAG' ? 1 : 0;
       const targetActions = isApproved ? 1 : 0;
       const targetCo2Min = targetBags * co2eMinPerBag;
@@ -4478,12 +4456,7 @@ export async function submitPeerReviewInFirestore(
       calculatedPeerPoints = Number(((approvalCount / completedCount) * originalPoints).toFixed(2));
 
       if (submitterObligationCount >= 5) {
-        const targetBags =
-          calculatedPeerPoints > 0
-            ? currentSub.actionType === 'USED_REUSABLE_BAG'
-              ? bagsPerReusable
-              : 1
-            : 0;
+        const targetBags = calculateBagsAvoidedForSubmission(calculatedPeerPoints > 0);
         const targetReusable = calculatedPeerPoints > 0 && currentSub.actionType === 'USED_REUSABLE_BAG' ? 1 : 0;
         const targetActions = calculatedPeerPoints > 0 ? 1 : 0;
         const targetCo2Min = targetBags * co2eMinPerBag;
@@ -4616,7 +4589,7 @@ export async function submitPeerReviewInFirestore(
         const earned = Number(heldSub.calculatedPeerPoints || 0);
         const alreadyCredited = Number(heldSub.creditedPoints || 0);
         const delta = Number((earned - alreadyCredited).toFixed(2));
-        const tBags = earned > 0 ? (heldSub.actionType === 'USED_REUSABLE_BAG' ? bagsPerReusable : 1) : 0;
+        const tBags = calculateBagsAvoidedForSubmission(earned > 0);
         const tReusable = earned > 0 && heldSub.actionType === 'USED_REUSABLE_BAG' ? 1 : 0;
         const tActions = earned > 0 ? 1 : 0;
         const tCo2Min = tBags * co2eMinPerBag;

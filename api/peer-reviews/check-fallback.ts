@@ -341,7 +341,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       getChallengesCached(),
     ]);
 
-    const bagsPerReusable = Number(settings?.bagsInOneReusable) || 10;
+    const bagsPerTrip = 1;
     const co2eMinPerBag = Number(settings?.co2eMinGramsPerBag) || 15;
     const co2eMaxPerBag = Number(settings?.co2eMaxGramsPerBag) || 33;
 
@@ -516,12 +516,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
 
               const prevCredited = Number(subData.creditedPoints || 0);
               const delta = Number((earned - prevCredited).toFixed(2));
-              const tBags =
-                earned > 0
-                  ? subData.actionType === 'USED_REUSABLE_BAG'
-                    ? bagsPerReusable
-                    : 1
-                  : 0;
+              const tBags = earned > 0 ? bagsPerTrip : 0;
               const tReusable =
                 earned > 0 && subData.actionType === 'USED_REUSABLE_BAG' ? 1 : 0;
               const tActions = earned > 0 ? 1 : 0;
@@ -726,12 +721,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
 
         const prevCredited = Number(current.creditedPoints || 0);
         const delta = Number((calculated - prevCredited).toFixed(2));
-        const tBags =
-          calculated > 0
-            ? current.actionType === 'USED_REUSABLE_BAG'
-              ? bagsPerReusable
-              : 1
-            : 0;
+        const tBags = calculated > 0 ? bagsPerTrip : 0;
         const tReusable =
           calculated > 0 && current.actionType === 'USED_REUSABLE_BAG' ? 1 : 0;
         const tActions = calculated > 0 ? 1 : 0;

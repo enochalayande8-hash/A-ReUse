@@ -14,6 +14,11 @@ import {
   normalizeProfilePrivacy,
   sanitizeSocialLinks,
 } from './src/utils/profileUtils.js';
+import {
+  BAGS_AVOIDED_PER_TRIP,
+  calculateBagsAvoidedForSubmission,
+  normalizeImpactSettings,
+} from './src/utils/impactUtils.js';
 
 dotenv.config();
 
@@ -289,7 +294,7 @@ function verifyPassword(password: string, hash: string, salt: string): boolean {
 
 // Seed default configurations (NOT demo user data!)
 const DEFAULT_IMPACT_SETTINGS = {
-  bagsInOneReusable: 10,
+  bagsInOneReusable: BAGS_AVOIDED_PER_TRIP,
   co2eMinGramsPerBag: 15,
   co2eMaxGramsPerBag: 33,
   pointsPerApprovedAction: 10,
@@ -667,8 +672,8 @@ function loadDatabase(): DbSchema {
   if (fs.existsSync(DB_FILE)) {
     try {
       const data = JSON.parse(fs.readFileSync(DB_FILE, 'utf-8'));
-      // Ensure defaults for settings
-      if (!data.impactSettings) data.impactSettings = { ...DEFAULT_IMPACT_SETTINGS };
+      // Ensure defaults for settings and enforce 1 bag avoided per trip
+      data.impactSettings = normalizeImpactSettings(data.impactSettings || DEFAULT_IMPACT_SETTINGS);
       if (!data.orgProfile) {
         data.orgProfile = { ...DEFAULT_ORG_PROFILE };
       } else {
@@ -2448,8 +2453,7 @@ async function startServer() {
       db.users.push(targetUser);
     }
 
-    const settings = db.impactSettings;
-    const bagsPerReusable = settings.bagsInOneReusable || 10;
+    const settings = normalizeImpactSettings(db.impactSettings);
     const co2eMinPerBag = settings.co2eMinGramsPerBag || 15;
     const co2eMaxPerBag = settings.co2eMaxGramsPerBag || 33;
     const personalPoints = settings.pointsPerApprovedAction || 10;
@@ -2485,7 +2489,7 @@ async function startServer() {
     const isApproving = status === 'APPROVED';
     const wasPreviouslyRejected = submission.status === 'REJECTED' || (submission.deductedPoints || 0) > 0;
 
-    const targetBags = isApproving ? (submission.actionType === 'USED_REUSABLE_BAG' ? bagsPerReusable : 1) : 0;
+    const targetBags = calculateBagsAvoidedForSubmission(isApproving);
     const targetReusable = isApproving && submission.actionType === 'USED_REUSABLE_BAG' ? 1 : 0;
     const targetActions = isApproving ? 1 : 0;
     const targetCo2Min = targetBags * co2eMinPerBag;
@@ -2904,8 +2908,7 @@ async function startServer() {
       if (!db.peerReviews) db.peerReviews = [];
       db.peerReviews.push(newVote);
 
-      const settings = db.impactSettings;
-      const bagsPerReusable = settings.bagsInOneReusable || 10;
+      const settings = normalizeImpactSettings(db.impactSettings);
       const co2eMinPerBag = settings.co2eMinGramsPerBag || 15;
       const co2eMaxPerBag = settings.co2eMaxGramsPerBag || 33;
       const personalPoints = settings.pointsPerApprovedAction || 10;
@@ -2931,7 +2934,7 @@ async function startServer() {
         const prevCredited = Number(sub.creditedPoints || 0);
         const delta = Number((earned - prevCredited).toFixed(2));
 
-        const targetBags = earned > 0 ? (sub.actionType === 'USED_REUSABLE_BAG' ? bagsPerReusable : 1) : 0;
+        const targetBags = calculateBagsAvoidedForSubmission(earned > 0);
         const targetReusable = earned > 0 && sub.actionType === 'USED_REUSABLE_BAG' ? 1 : 0;
         const targetActions = earned > 0 ? 1 : 0;
         const targetCo2Min = targetBags * co2eMinPerBag;
@@ -3503,23 +3506,20 @@ async function startServer() {
 
   // Public: Get current impact settings
   app.get(['/api/config/impact', '/api/impact-settings'], (req, res) => {
-    res.json({ settings: db.impactSettings });
+    res.json({ settings: normalizeImpactSettings(db.impactSettings) });
   });
 
   // TOP ADMIN: Update impact settings
   app.put('/api/admin/config/impact', requireTopAdmin, (req, res) => {
     try {
       const admin = (req as any).user as DbSchema['users'][0];
-      const { bagsInOneReusable, co2eMinGramsPerBag, co2eMaxGramsPerBag, pointsPerApprovedAction } = req.body;
+      const { co2eMinGramsPerBag, co2eMaxGramsPerBag, pointsPerApprovedAction } = req.body;
 
-      const numBags = Number(bagsInOneReusable);
+      const numBags = BAGS_AVOIDED_PER_TRIP;
       const numMin = Number(co2eMinGramsPerBag);
       const numMax = Number(co2eMaxGramsPerBag);
       const numPoints = Number(pointsPerApprovedAction);
 
-      if (isNaN(numBags) || numBags < 1) {
-        return res.status(400).json({ error: 'Bags in one reusable must be a positive number (minimum 1).' });
-      }
       if (isNaN(numMin) || numMin < 1 || isNaN(numMax) || numMax < numMin) {
         return res.status(400).json({ error: 'CO2e range must be valid positive numbers with min <= max.' });
       }
@@ -3540,7 +3540,7 @@ async function startServer() {
         admin.id,
         admin.email,
         'SETTINGS_UPDATED',
-        `Changed impact parameters: Bags/Reusable = ${numBags}, CO2e = ${numMin}-${numMax}g, Points/Action = ${numPoints}`,
+        `Changed impact parameters: Bags/Trip = ${numBags}, CO2e = ${numMin}-${numMax}g, Points/Action = ${numPoints}`,
         'CONFIG',
         'SETTINGS'
       );
