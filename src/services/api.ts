@@ -1171,4 +1171,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ action: 'recover-users' }),
     }),
+
+  restoreRankingData: () =>
+    request<{
+      success: boolean;
+      repairedUsersCount: number;
+      totalUsersRanked: number;
+      rankings: RankingsResponse;
+      savedToFirestore: boolean;
+    }>('/api/admin/system-health', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'restore-rankings' }),
+    }),
 };

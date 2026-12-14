@@ -20,7 +20,7 @@ import {
   calculateBagsAvoidedForSubmission,
   normalizeImpactSettings,
 } from './src/utils/impactUtils.js';
-import { assignCompetitionRanks } from './src/utils/rankingUtils.js';
+import { assignCompetitionRanks, normalizeComparableScore } from './src/utils/rankingUtils.js';
 
 dotenv.config();
 
@@ -3987,7 +3987,12 @@ async function startServer() {
     const verifiedUsers = assignCompetitionRanks(
       db.users
         .filter(u => (u.verifiedPoints || 0) > 0 || (u.verifiedActionsCount || 0) > 0)
-        .sort((a, b) => (b.verifiedPoints || 0) - (a.verifiedPoints || 0))
+        .sort(
+          (a, b) =>
+            normalizeComparableScore(b.verifiedPoints) -
+              normalizeComparableScore(a.verifiedPoints) ||
+            (b.verifiedActionsCount || 0) - (a.verifiedActionsCount || 0)
+        )
         .map((u) => ({
           userId: u.id,
           userName: u.fullName,
@@ -4007,7 +4012,7 @@ async function startServer() {
       (e, position) => ({ ...e, position })
     );
 
-    res.json({ leaderboard: verifiedUsers });
+    res.json({ leaderboard: verifiedUsers, localFallbackMode: true, source: 'LOCAL_STORE' });
   });
 
   // Multi-Category Rankings (Global, Standard Challenges, Master Challenges + Participant Counts)
@@ -4029,7 +4034,12 @@ async function startServer() {
     const globalLeaderboard = assignCompetitionRanks(
       db.users
         .filter((u) => (u.verifiedPoints || 0) > 0 || (u.verifiedActionsCount || 0) > 0)
-        .sort((a, b) => (b.verifiedPoints || 0) - (a.verifiedPoints || 0))
+        .sort(
+          (a, b) =>
+            normalizeComparableScore(b.verifiedPoints) -
+              normalizeComparableScore(a.verifiedPoints) ||
+            (b.verifiedActionsCount || 0) - (a.verifiedActionsCount || 0)
+        )
         .map((u) => ({
           userId: u.id,
           userName: u.fullName,
@@ -4220,7 +4230,13 @@ async function startServer() {
       const sorted = assignCompetitionRanks(
         Array.from(byUser.values())
           .filter((e) => e.challengePoints > 0 || e.approvedActionsCount > 0)
-          .sort((a, b) => b.challengePoints - a.challengePoints || b.approvedActionsCount - a.approvedActionsCount),
+          .sort(
+            (a, b) =>
+              normalizeComparableScore(b.challengePoints) -
+                normalizeComparableScore(a.challengePoints) ||
+              b.approvedActionsCount - a.approvedActionsCount ||
+              b.bagsAvoided - a.bagsAvoided
+          ),
         (e) => e.challengePoints || 0,
         (e, position) => ({ ...e, position })
       );
@@ -4235,7 +4251,13 @@ async function startServer() {
       masterChallengeLeaderboards[containerId] = assignCompetitionRanks(
         Array.from(byUser.values())
           .filter((e) => e.challengePoints > 0 || e.approvedActionsCount > 0)
-          .sort((a, b) => b.challengePoints - a.challengePoints || b.approvedActionsCount - a.approvedActionsCount),
+          .sort(
+            (a, b) =>
+              normalizeComparableScore(b.challengePoints) -
+                normalizeComparableScore(a.challengePoints) ||
+              b.approvedActionsCount - a.approvedActionsCount ||
+              b.bagsAvoided - a.bagsAvoided
+          ),
         (e) => e.challengePoints || 0,
         (e, position) => ({ ...e, position })
       );
@@ -4246,7 +4268,7 @@ async function startServer() {
         Array.from(byGroup.values())
           .sort(
             (a, b) =>
-              b.totalPoints - a.totalPoints ||
+              normalizeComparableScore(b.totalPoints) - normalizeComparableScore(a.totalPoints) ||
               b.approvedSubmissionsCount - a.approvedSubmissionsCount ||
               b.bagsAvoided - a.bagsAvoided ||
               a.groupName.localeCompare(b.groupName)
@@ -4278,6 +4300,8 @@ async function startServer() {
       masterGroupScoreboards,
       participantCounts,
       generatedAt: new Date().toISOString(),
+      localFallbackMode: true,
+      source: 'LOCAL_STORE',
     });
   });
 

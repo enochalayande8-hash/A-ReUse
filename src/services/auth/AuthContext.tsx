@@ -76,6 +76,7 @@ import {
   readLocalBioState,
   readLocalBioStateSync,
   recordDiagnosticEvent,
+  recordFirestoreReadOrigin,
   recordLocalBioChange,
   resolveAuthoritativeBio,
   setCachedCategory,
@@ -254,7 +255,7 @@ async function resolveUserSession(
   const effectiveExtraFields = extraFields || pendingSignup?.extraFields;
 
   // Deduplicate concurrent session resolutions for the same UID when no new onboarding fields are supplied
-  if (!bypassCache && !effectiveExtraFields && !effectiveFullName && !inMemoryFallbackUser && fbUser?.uid) {
+  if (!bypassCache && !effectiveExtraFields && !effectiveFullName && fbUser?.uid) {
     const existingFlight = inFlightSessionByUid.get(fbUser.uid);
     if (existingFlight) {
       return existingFlight;
@@ -280,7 +281,7 @@ async function resolveUserSession(
     let sessionServiceError: FirestoreServiceErrorState | null = getCurrentFirestoreServiceStatus();
 
     const canReuseCachedSession =
-      !bypassCache && !effectiveExtraFields && !effectiveFullName && !inMemoryFallbackUser;
+      !bypassCache && !effectiveExtraFields && !effectiveFullName;
 
     const [cachedProfileRes, cachedAdminCheckRes, localBioState, queuedProfileUpdates] =
       await Promise.all([
@@ -694,7 +695,7 @@ async function resolveUserSession(
     };
   };
 
-  if (!bypassCache && fbUser?.uid && !effectiveExtraFields && !effectiveFullName && !inMemoryFallbackUser) {
+  if (!bypassCache && fbUser?.uid && !effectiveExtraFields && !effectiveFullName) {
     const promise = runResolution().finally(() => {
       inFlightSessionByUid.delete(fbUser.uid);
     });
@@ -724,6 +725,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [firestoreEpoch, setFirestoreEpoch] = useState<number>(() => getFirestoreInstanceEpoch());
   const latestUserRef = useRef<User | null>(null);
   latestUserRef.current = user;
+  const refreshInFlightRef = useRef<Promise<void> | null>(null);
+  const lastBypassRefreshAtRef = useRef<number>(0);
 
   const transitionAccountSession = useCallback(
     async (
@@ -1018,8 +1021,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // Real-time synchronization of profile fields, stats, terms, and administrative status
   useEffect(() => {
-    if (!user || !db) return;
-    const isOwner = isDesignatedTopAdmin(user.email, auth?.currentUser?.uid || user.id || (user as any).firebaseUid);
+    if (!user || !db || isOptimisticSession) return;
+    const resolvedEmail = latestUserRef.current?.email || auth?.currentUser?.email || '';
+    const isOwner = isDesignatedTopAdmin(resolvedEmail, auth?.currentUser?.uid || user.id || (user as any).firebaseUid);
     const userId = auth?.currentUser?.uid || user.id || (user as any).firebaseUid;
     if (!userId) return;
 
@@ -1034,9 +1038,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             if (!isListenerActive) return;
             const currentUid = getActiveSessionUid();
             if (currentUid && currentUid !== userId) return;
-            if (!snap.metadata?.fromCache && getCurrentFirestoreServiceStatus()) {
-              clearFirestoreServiceStatus();
-              setProfileReadDegraded(false);
+            if (!snap.metadata?.fromCache) {
+              recordFirestoreReadOrigin('AuthContext.userListener', snap.exists() ? 1 : 0, true);
+              if (getCurrentFirestoreServiceStatus()) {
+                clearFirestoreServiceStatus();
+                setProfileReadDegraded(false);
+              }
             }
             if (snap.exists()) {
               const data = snap.data();
@@ -1187,7 +1194,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       isListenerActive = false;
       if (unsubUser) unsubUser();
     };
-  }, [user?.id, user?.email, firestoreEpoch]);
+  }, [user?.id, isOptimisticSession, firestoreEpoch]);
 
   const login = async (email: string, password: string) => {
     setIsLoading(true);
@@ -1626,46 +1633,65 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const refreshUser = useCallback(async (bypassCache = false) => {
-    if (auth?.currentUser) {
-      if (bypassCache) {
-        reconciledSessionUidSet.delete(auth.currentUser.uid);
-        invalidateFirestoreCache('userDoc_' + auth.currentUser.uid);
-        await Promise.all([
-          markCategoryStale('userProfile', { uid: auth.currentUser.uid }),
-          markCategoryStale('adminCheck', { uid: auth.currentUser.uid }),
-        ]).catch(() => {});
+    if (refreshInFlightRef.current) {
+      return refreshInFlightRef.current;
+    }
+    const now = Date.now();
+    if (bypassCache && now - lastBypassRefreshAtRef.current < 1500) {
+      return;
+    }
+
+    const run = async () => {
+      if (auth?.currentUser) {
+        if (bypassCache) {
+          lastBypassRefreshAtRef.current = Date.now();
+          reconciledSessionUidSet.delete(auth.currentUser.uid);
+          invalidateFirestoreCache('userDoc_' + auth.currentUser.uid);
+          await Promise.all([
+            markCategoryStale('userProfile', { uid: auth.currentUser.uid }),
+            markCategoryStale('adminCheck', { uid: auth.currentUser.uid }),
+          ]).catch(() => {});
+        }
+        try {
+          const session = await resolveUserSession(
+            auth.currentUser,
+            undefined,
+            undefined,
+            latestUserRef.current,
+            bypassCache
+          );
+          setIsOptimisticSession(false);
+          persistActiveDisplayProfileHint(session.user);
+          setUser(session.user);
+          setServiceError(session.serviceError);
+          setProfileReadDegraded(session.profileReadFailed);
+          setIsReturningMember(session.isReturningMember);
+          setAgreementSkipped(hasSkippedAgreementInSession(session.user.id || session.user.firebaseUid));
+          return;
+        } catch (err) {
+          setServiceError(reportFirestoreError(err, 'refreshUser'));
+          setProfileReadDegraded(true);
+          return;
+        }
       }
+      if (!getStoredToken()) return;
       try {
-        const session = await resolveUserSession(
-          auth.currentUser,
-          undefined,
-          undefined,
-          latestUserRef.current,
-          bypassCache
-        );
+        const res = await api.getMe();
         setIsOptimisticSession(false);
-        persistActiveDisplayProfileHint(session.user);
-        setUser(session.user);
-        setServiceError(session.serviceError);
-        setProfileReadDegraded(session.profileReadFailed);
-        setIsReturningMember(session.isReturningMember);
-        setAgreementSkipped(hasSkippedAgreementInSession(session.user.id || session.user.firebaseUid));
-        return;
-      } catch (err) {
-        setServiceError(reportFirestoreError(err, 'refreshUser'));
-        setProfileReadDegraded(true);
-        return;
+        persistActiveDisplayProfileHint(res.user);
+        setUser(res.user);
+      } catch {
+        // ignore
       }
-    }
-    if (!getStoredToken()) return;
-    try {
-      const res = await api.getMe();
-      setIsOptimisticSession(false);
-      persistActiveDisplayProfileHint(res.user);
-      setUser(res.user);
-    } catch {
-      // ignore
-    }
+    };
+
+    const promise = run().finally(() => {
+      if (refreshInFlightRef.current === promise) {
+        refreshInFlightRef.current = null;
+      }
+    });
+    refreshInFlightRef.current = promise;
+    return promise;
   }, []);
 
   const clearServiceError = useCallback(() => {

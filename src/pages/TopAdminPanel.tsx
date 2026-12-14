@@ -15,6 +15,7 @@ import {
   MembershipCategory,
   DEFAULT_ORGANIZATION_PROFILE,
   MasterChallengeGroup,
+  RankingsResponse,
 } from '../types';
 import { useAuth } from '../services/auth/AuthContext';
 import { api } from '../services/api';
@@ -109,6 +110,7 @@ import {
   fetchMasterChallengeGroupsFromFirestore,
   syncChallengePeerReviewModeInFirestore,
   fetchImpactSettingsFromFirestore,
+  restoreRankingsDataInFirestore,
   getCurrentFirestoreServiceStatus,
   isQuotaCircuitOpen,
 } from '../services/firebase/firestoreService';
@@ -136,6 +138,7 @@ interface TopAdminPanelProps {
   prizes: Prize[];
   pendingPeerReviewsCount?: number;
   onNavigateToPeerReview?: () => void;
+  onRankingsRestored?: (rankings: RankingsResponse) => void;
   onRefreshData: () => void;
 }
 
@@ -145,6 +148,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   prizes,
   pendingPeerReviewsCount = 0,
   onNavigateToPeerReview,
+  onRankingsRestored,
   onRefreshData,
 }) => {
   const { user, isTopAdmin } = useAuth();
@@ -174,6 +178,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   const [admins, setAdmins] = useState<AdminUserRecord[]>([]);
   const [registeredUsers, setRegisteredUsers] = useState<User[]>([]);
   const [isRecoveringUsers, setIsRecoveringUsers] = useState(false);
+  const [isRestoringRankings, setIsRestoringRankings] = useState(false);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [impactSettings, setImpactSettings] = useState<ImpactSettings | null>(null);
   const [orgProfile, setOrgProfile] = useState<OrganizationProfile>(DEFAULT_ORGANIZATION_PROFILE);
@@ -377,6 +382,40 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       }
     } finally {
       setIsRecoveringUsers(false);
+    }
+  };
+
+  const handleRestoreRankingData = async () => {
+    if (!isTopAdmin || isRestoringRankings) return;
+    setIsRestoringRankings(true);
+    try {
+      const apiRes = await api.restoreRankingData().catch(() => null);
+      if (apiRes?.success && apiRes?.rankings) {
+        await setCachedCategory('rankings', apiRes.rankings).catch(() => {});
+        onRankingsRestored?.(apiRes.rankings);
+        onRefreshData();
+        void loadAllAdminData(true);
+        showMsg(
+          'success',
+          `Ranking data restored cleanly (${apiRes.totalUsersRanked} ranked members, ${apiRes.repairedUsersCount} account stat(s) repaired, saved to database).`
+        );
+        return;
+      }
+
+      const fsRes = await restoreRankingsDataInFirestore({ isTopAdmin: true });
+      onRankingsRestored?.(fsRes.rankings);
+      onRefreshData();
+      void loadAllAdminData(true);
+      showMsg(
+        'success',
+        `Ranking data restored cleanly (${fsRes.totalUsersRanked} ranked members, ${fsRes.repairedUsersCount} account stat(s) repaired${
+          fsRes.savedToFirestore ? ', snapshot saved to Firestore' : ''
+        }).`
+      );
+    } catch (err: any) {
+      showMsg('error', err?.message || 'Unable to restore ranking data right now.');
+    } finally {
+      setIsRestoringRankings(false);
     }
   };
 
@@ -5242,6 +5281,15 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                onClick={() => void handleRestoreRankingData()}
+                disabled={isRestoringRankings}
+                className="px-3 py-1.5 rounded-xl bg-[#D4AF37] text-[#2C1810] hover:bg-[#c9a32f] text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Trophy className={`w-3.5 h-3.5 ${isRestoringRankings ? 'animate-pulse' : ''}`} />
+                <span>{isRestoringRankings ? 'Restoring Rankings...' : 'Restore Ranking Data'}</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => void handleRecoverUserAccounts(false)}
                 disabled={isRecoveringUsers}
                 className="px-3 py-1.5 rounded-xl bg-[#2C1810] text-[#D4AF37] hover:bg-[#3E2723] text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
@@ -5370,15 +5418,26 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                 Server runtime readiness, Firestore connectivity/quota health, Cloudinary status, startup timings, and sync error telemetry (all credentials &amp; PII redacted).
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => void loadTopAdminHealthDiagnostics()}
-              disabled={isLoadingHealth}
-              className="px-3.5 py-2 rounded-xl bg-[#2C1810] text-[#D4AF37] hover:bg-[#3E2723] text-xs font-bold flex items-center gap-2 cursor-pointer disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingHealth ? 'animate-spin' : ''}`} />
-              <span>Run Diagnostics Refresh</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleRestoreRankingData()}
+                disabled={isRestoringRankings}
+                className="px-3.5 py-2 rounded-xl bg-[#D4AF37] text-[#2C1810] hover:bg-[#c9a32f] text-xs font-bold flex items-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                <Trophy className={`w-3.5 h-3.5 ${isRestoringRankings ? 'animate-pulse' : ''}`} />
+                <span>{isRestoringRankings ? 'Restoring Rankings...' : 'Restore Ranking Data'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void loadTopAdminHealthDiagnostics()}
+                disabled={isLoadingHealth}
+                className="px-3.5 py-2 rounded-xl bg-[#2C1810] text-[#D4AF37] hover:bg-[#3E2723] text-xs font-bold flex items-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingHealth ? 'animate-spin' : ''}`} />
+                <span>Run Diagnostics Refresh</span>
+              </button>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">

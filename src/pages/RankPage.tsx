@@ -16,8 +16,12 @@ import {
   isMasterChallenge,
   isMasterHostedChildChallenge,
 } from '../utils/challengeUtils';
-import { assignCompetitionRanks } from '../utils/rankingUtils';
-import { TrendingUp, Sparkles, Award, KeyRound, Clock, Users } from 'lucide-react';
+import {
+  sortAndRankChallengeLeaderboard,
+  sortAndRankGlobalLeaderboard,
+  sortAndRankMasterGroupScoreboard,
+} from '../utils/rankingUtils';
+import { TrendingUp, Sparkles, Award, KeyRound, Clock, Users, RotateCcw } from 'lucide-react';
 
 interface RankPageProps {
   leaderboard?: LeaderboardEntry[];
@@ -29,6 +33,7 @@ interface RankPageProps {
   isRankingsStale?: boolean;
   rankingsUpdatedAt?: string;
   onNavigateToProof: () => void;
+  onRestoreRankings?: () => Promise<void> | void;
 }
 
 type RankCategory = 'GLOBAL' | 'CHALLENGE' | 'MASTER';
@@ -43,24 +48,32 @@ export const RankPage: React.FC<RankPageProps> = ({
   isRankingsStale = false,
   rankingsUpdatedAt,
   onNavigateToProof,
+  onRestoreRankings,
 }) => {
-  const { user } = useAuth();
+  const { user, isTopAdmin } = useAuth();
   const [category, setCategory] = useState<RankCategory>('GLOBAL');
   const [selectedUser, setSelectedUser] = useState<{ id: string; user?: Partial<User> } | null>(null);
+  const [isRestoring, setIsRestoring] = useState(false);
+  const [restoreFeedback, setRestoreFeedback] = useState<string | null>(null);
 
-  const safeLeaderboard = useMemo(() => {
-    const raw = Array.isArray(leaderboard) ? leaderboard : [];
-    const sorted = [...raw].sort(
-      (a, b) =>
-        (Number(b.verifiedPoints) || 0) - (Number(a.verifiedPoints) || 0) ||
-        (Number(b.verifiedActionsCount) || 0) - (Number(a.verifiedActionsCount) || 0)
-    );
-    return assignCompetitionRanks(
-      sorted,
-      (e) => e.verifiedPoints || 0,
-      (e, position) => ({ ...e, position })
-    );
-  }, [leaderboard]);
+  const handleTriggerRestore = async () => {
+    if (!onRestoreRankings || isRestoring) return;
+    setIsRestoring(true);
+    setRestoreFeedback(null);
+    try {
+      await onRestoreRankings();
+      setRestoreFeedback('Ranking data restored from verified submissions.');
+    } catch (err: any) {
+      setRestoreFeedback(err?.message || 'Unable to restore rankings right now.');
+    } finally {
+      setIsRestoring(false);
+    }
+  };
+
+  const safeLeaderboard = useMemo(
+    () => sortAndRankGlobalLeaderboard(Array.isArray(leaderboard) ? leaderboard : []),
+    [leaderboard]
+  );
   const safeChallenges = Array.isArray(challenges) ? challenges : [];
 
   const ordinaryChallenges = useMemo(
@@ -116,45 +129,21 @@ export const RankPage: React.FC<RankPageProps> = ({
 
   const activeChallengeEntries: ChallengeLeaderboardEntry[] = useMemo(() => {
     const raw = selectedChallengeId ? challengeLeaderboards[selectedChallengeId] || [] : [];
-    const sorted = [...raw].sort(
-      (a, b) =>
-        (Number(b.challengePoints) || 0) - (Number(a.challengePoints) || 0) ||
-        (Number(b.approvedActionsCount) || 0) - (Number(a.approvedActionsCount) || 0)
-    );
-    return assignCompetitionRanks(
-      sorted,
-      (e) => e.challengePoints || 0,
-      (e, position) => ({ ...e, position })
-    );
+    return sortAndRankChallengeLeaderboard(raw);
   }, [selectedChallengeId, challengeLeaderboards]);
 
   const activeMasterEntries: ChallengeLeaderboardEntry[] = useMemo(() => {
-    const raw = selectedMasterChallengeId ? masterChallengeLeaderboards[selectedMasterChallengeId] || [] : [];
-    const sorted = [...raw].sort(
-      (a, b) =>
-        (Number(b.challengePoints) || 0) - (Number(a.challengePoints) || 0) ||
-        (Number(b.approvedActionsCount) || 0) - (Number(a.approvedActionsCount) || 0)
-    );
-    return assignCompetitionRanks(
-      sorted,
-      (e) => e.challengePoints || 0,
-      (e, position) => ({ ...e, position })
-    );
+    const raw = selectedMasterChallengeId
+      ? masterChallengeLeaderboards[selectedMasterChallengeId] || []
+      : [];
+    return sortAndRankChallengeLeaderboard(raw);
   }, [selectedMasterChallengeId, masterChallengeLeaderboards]);
 
   const activeMasterGroupScoreboard: MasterGroupScoreboardEntry[] = useMemo(() => {
-    const raw = selectedMasterChallengeId ? masterGroupScoreboards[selectedMasterChallengeId] || [] : [];
-    const sorted = [...raw].sort(
-      (a, b) =>
-        (Number(b.totalPoints) || 0) - (Number(a.totalPoints) || 0) ||
-        (Number(b.approvedSubmissionsCount) || 0) - (Number(a.approvedSubmissionsCount) || 0) ||
-        (Number(b.bagsAvoided) || 0) - (Number(a.bagsAvoided) || 0)
-    );
-    return assignCompetitionRanks(
-      sorted,
-      (g) => g.totalPoints || 0,
-      (g, rank) => ({ ...g, rank })
-    );
+    const raw = selectedMasterChallengeId
+      ? masterGroupScoreboards[selectedMasterChallengeId] || []
+      : [];
+    return sortAndRankMasterGroupScoreboard(raw);
   }, [selectedMasterChallengeId, masterGroupScoreboards]);
 
   const handleOpenUserProfile = (
@@ -323,19 +312,56 @@ export const RankPage: React.FC<RankPageProps> = ({
                 <Clock className="w-3.5 h-3.5 text-[#8b6508] shrink-0" />
                 <span>Showing cached standings — live rankings could not refresh right now.</span>
               </span>
-              {rankingsUpdatedAt && !Number.isNaN(Date.parse(rankingsUpdatedAt)) && (
-                <span className="text-[11px] text-[#78675e]">
-                  Last updated:{' '}
-                  {new Date(rankingsUpdatedAt).toLocaleString([], {
-                    month: 'short',
-                    day: 'numeric',
-                    hour: '2-digit',
-                    minute: '2-digit',
-                  })}
-                </span>
-              )}
+              <div className="flex items-center gap-2 flex-wrap">
+                {rankingsUpdatedAt && !Number.isNaN(Date.parse(rankingsUpdatedAt)) && (
+                  <span className="text-[11px] text-[#78675e]">
+                    Last updated:{' '}
+                    {new Date(rankingsUpdatedAt).toLocaleString([], {
+                      month: 'short',
+                      day: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </span>
+                )}
+                {isTopAdmin && onRestoreRankings && (
+                  <button
+                    type="button"
+                    onClick={() => void handleTriggerRestore()}
+                    disabled={isRestoring}
+                    className="px-2.5 py-1 rounded-lg bg-[#40281d] text-[#f4df9e] hover:bg-[#523325] text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  >
+                    <RotateCcw className={`w-3 h-3 ${isRestoring ? 'animate-spin' : ''}`} />
+                    <span>{isRestoring ? 'Restoring...' : 'Restore Ranking Data'}</span>
+                  </button>
+                )}
+              </div>
             </div>
           )}
+
+        {isTopAdmin &&
+          onRestoreRankings &&
+          !isRankingsStale &&
+          (isDataUnavailable || safeLeaderboard.length === 0) && (
+            <div className="mt-3 px-3.5 py-2.5 rounded-xl bg-[#f4df9e]/45 border border-[#e8ce82] text-xs text-[#40281d] flex items-center justify-between gap-2 flex-wrap">
+              <span className="font-semibold">Top Admin Recovery: Rebuild rankings from verified submissions.</span>
+              <button
+                type="button"
+                onClick={() => void handleTriggerRestore()}
+                disabled={isRestoring}
+                className="px-3 py-1.5 rounded-lg bg-[#40281d] text-[#f4df9e] hover:bg-[#523325] text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <RotateCcw className={`w-3 h-3 ${isRestoring ? 'animate-spin' : ''}`} />
+                <span>{isRestoring ? 'Restoring...' : 'Restore Ranking Data'}</span>
+              </button>
+            </div>
+          )}
+
+        {restoreFeedback && (
+          <div className="mt-2 px-3 py-2 rounded-xl bg-[#fbf7ed] border border-[#e8ce82] text-xs font-semibold text-[#40281d]">
+            {restoreFeedback}
+          </div>
+        )}
 
         {/* 3 Ranking Category Switcher */}
         <div className="grid grid-cols-3 gap-2 mt-4">

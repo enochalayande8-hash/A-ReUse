@@ -590,6 +590,8 @@ export interface RankingsResponse {
   stale?: boolean;
   staleReason?: 'QUOTA_EXCEEDED' | 'UNAVAILABLE' | 'SNAPSHOT';
   snapshotSavedAt?: string;
+  localFallbackMode?: boolean;
+  source?: string;
 }
 
 export interface SystemStats {

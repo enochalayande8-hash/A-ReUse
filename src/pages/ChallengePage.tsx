@@ -37,6 +37,7 @@ import {
   formatEligibleCategoriesLabel,
   getChallengeButtonState,
 } from '../utils/challengeUtils';
+import { sortAndRankMasterGroupScoreboard } from '../utils/rankingUtils';
 import { getDailyEnvironmentalFact } from '../utils/environmentalEducation';
 import {
   computeReviewerAvailabilityWaitInfo,
@@ -254,9 +255,12 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
           return getChallengeStartMs(a) - getChallengeStartMs(b);
         })
     : [];
-  const selectedMasterGroupScoreboard = isSelectedMasterContainer && selectedChallenge
-    ? masterGroupScoreboards[selectedChallenge.id] || []
-    : [];
+  const selectedMasterGroupScoreboard = useMemo(() => {
+    if (!isSelectedMasterContainer || !selectedChallenge) return [];
+    return sortAndRankMasterGroupScoreboard(
+      masterGroupScoreboards[selectedChallenge.id] || []
+    );
+  }, [isSelectedMasterContainer, selectedChallenge, masterGroupScoreboards]);
   const selectedChallengeCta = getChallengeButtonState(
     selectedChallenge,
     user,

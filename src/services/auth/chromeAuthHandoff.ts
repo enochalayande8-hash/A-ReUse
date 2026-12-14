@@ -3,6 +3,7 @@ import { db } from '../firebase/firebaseConfig';
 import { registerActiveFirestoreListener } from './sessionIsolation';
 import { User } from '../../types';
 import { setStoredToken } from '../api';
+import { recordFirestoreReadOrigin, recordFirestoreWriteOrigin } from '../localFirst';
 
 export interface HandoffPayload {
   handoffId: string;
@@ -36,6 +37,7 @@ export async function startChromeGoogleAuthHandoff(): Promise<{
         status: 'PENDING',
         createdAt: now,
       });
+      recordFirestoreWriteOrigin('chromeAuthHandoff', 1);
     } catch (err) {
       console.warn('[ChromeAuthHandoff] Error creating handoff record:', err);
     }
@@ -81,7 +83,9 @@ export function listenForHandoffCompletion(
       });
 
       // Cleanup handoff document after successful consumption
-      deleteDoc(hRef).catch(() => {});
+      deleteDoc(hRef)
+        .then(() => recordFirestoreWriteOrigin('chromeAuthHandoff_cleanup', 1))
+        .catch(() => {});
     }
   };
 
@@ -90,6 +94,9 @@ export function listenForHandoffCompletion(
     onSnapshot(
       hRef,
       (snap) => {
+        if (!snap.metadata?.fromCache) {
+          recordFirestoreReadOrigin('chromeAuthHandoff_listener', snap.exists() ? 1 : 0, true);
+        }
         if (snap.exists()) {
           checkData(snap.data());
         }
@@ -106,6 +113,7 @@ export function listenForHandoffCompletion(
     if (isHandled) return;
     try {
       const snap = await getDoc(hRef);
+      recordFirestoreReadOrigin('chromeAuthHandoff_poll', snap.exists() ? 1 : 0, true);
       if (snap.exists()) {
         checkData(snap.data());
       }
@@ -132,6 +140,7 @@ export function listenForHandoffCompletion(
     }
     try {
       const snap = await getDoc(hRef);
+      recordFirestoreReadOrigin('chromeAuthHandoff_poll', snap.exists() ? 1 : 0, true);
       if (snap.exists()) {
         checkData(snap.data());
       }

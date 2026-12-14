@@ -84,6 +84,7 @@ export interface BatchResolveOptions<T> {
    * or custom transport wrappers. Defaults to Firestore `where(documentId(), 'in', chunk)`.
    */
   fetchChunk?: (chunkIds: string[]) => Promise<Array<{ id: string; data: T | null }>>;
+  onNetworkChunkFetched?: (info: { chunkSize: number; returnedDocsCount: number }) => void;
 }
 
 /**
@@ -267,9 +268,21 @@ export class FirestoreReadThroughCache {
         | Promise<Array<{ id: string; data: T | null }>>
         | undefined;
       if (!flight) {
-        flight = fetchChunkFn(chunk).finally(() => {
-          this.inFlight.delete(flightKey);
-        });
+        flight = fetchChunkFn(chunk)
+          .then((rows) => {
+            try {
+              options?.onNetworkChunkFetched?.({
+                chunkSize: chunk.length,
+                returnedDocsCount: rows.filter((r) => r.data !== null).length,
+              });
+            } catch {
+              // ignore diagnostics errors
+            }
+            return rows;
+          })
+          .finally(() => {
+            this.inFlight.delete(flightKey);
+          });
         this.inFlight.set(flightKey, flight);
       }
 

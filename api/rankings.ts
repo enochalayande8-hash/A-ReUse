@@ -12,7 +12,11 @@ import {
   type ApiResponse,
 } from './_lib/notificationAuth.js';
 
-import { assignCompetitionRanks } from './_lib/rankingTieUtils.js';
+import {
+  assignCompetitionRanks,
+  normalizeComparableScore,
+  normalizeRankingsBoardsPayload,
+} from './_lib/rankingTieUtils.js';
 
 export const RANKINGS_CACHE_TTL_MS = 30 * 60 * 1000;
 export const RANKINGS_FRESH_COOLDOWN_MS = 5 * 60 * 1000;
@@ -22,7 +26,7 @@ const RANKINGS_SNAPSHOT_DOC_ID = 'rankingsSnapshot';
 const MAX_SNAPSHOT_BYTES = 700_000;
 const PAGE_BATCH_SIZE = 1000;
 const MAX_USER_DOCS_SCAN = 3000;
-const MAX_SUBMISSION_DOCS_SCAN = 4500;
+const MAX_SUBMISSION_DOCS_SCAN = 6000;
 const MAX_REG_DOCS_SCAN = 3000;
 
 let cachedRankingsPayload: Record<string, unknown> | null = null;
@@ -93,6 +97,13 @@ function isMasterChallengeDoc(data: Record<string, any>): boolean {
   if (!data) return false;
   if (data.challengeType === 'MASTER_CHILD' || data.parentMasterChallengeId) return false;
   return data.isMasterChallenge === true || data.challengeType === 'MASTER';
+}
+
+function sanitizeRankingAvatarUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.startsWith('data:') || trimmed.length > 1024) return undefined;
+  return trimmed;
 }
 
 function classifyAdminFirestoreError(err: unknown): 'QUOTA_EXCEEDED' | 'UNAVAILABLE' | 'UNKNOWN' {
@@ -213,14 +224,14 @@ async function readPersistentRankingsSnapshot(
       : Date.parse(String(data.generatedAt || '')) || 0;
   if (!computedAtMs) return null;
 
-  const payload: Record<string, unknown> = {
+  const payload: Record<string, unknown> = normalizeRankingsBoardsPayload({
     globalLeaderboard: data.globalLeaderboard,
     challengeLeaderboards: data.challengeLeaderboards || {},
     masterChallengeLeaderboards: data.masterChallengeLeaderboards || {},
     masterGroupScoreboards: data.masterGroupScoreboards || {},
     participantCounts: data.participantCounts || {},
     generatedAt: data.generatedAt || new Date(computedAtMs).toISOString(),
-  };
+  });
   const contentDigest =
     typeof data.contentDigest === 'string' && data.contentDigest
       ? data.contentDigest
@@ -327,80 +338,95 @@ async function computeRankingsPayload(): Promise<Record<string, unknown>> {
     throw new Error('UNAVAILABLE');
   }
 
-  // Optimized projection scan with bounded pagination (never silently drops >1000/1500 records)
-  const [userDocs, challengesSnap, challengeSubDocs, masterRegDocs, masterGroupsSnap] = await Promise.all([
-    fetchBoundedCollectionPages(
+  // Optimized projection scan with bounded pagination across ALL submissions (challenge + personal)
+  const [userDocs, challengesSnap, allSubDocs, masterRegDocs, masterGroupsSnap, impactSnap] =
+    await Promise.all([
+      fetchBoundedCollectionPages(
+        db
+          .collection('users')
+          .select(
+            'fullName',
+            'verifiedPoints',
+            'verifiedActionsCount',
+            'verifiedBagsAvoided',
+            'profileImageUrl',
+            'avatarUrl',
+            'bio',
+            'membershipCategory',
+            'firebaseUid'
+          ),
+        MAX_USER_DOCS_SCAN
+      ),
       db
-        .collection('users')
+        .collection('challenges')
         .select(
-          'fullName',
-          'verifiedPoints',
-          'verifiedActionsCount',
-          'verifiedBagsAvoided',
-          'profileImageUrl',
-          'avatarUrl',
-          'bio',
-          'membershipCategory',
-          'firebaseUid'
-        ),
-      MAX_USER_DOCS_SCAN
-    ),
-    db
-      .collection('challenges')
-      .select('isMasterChallenge', 'challengeType', 'parentMasterChallengeId', 'masterChallengeId')
-      .limit(500)
-      .get(),
-    fetchBoundedCollectionPages(
-      db
-        .collection('submissions')
-        .where('challengeId', '>', '')
-        .select(
-          'challengeId',
-          'userId',
-          'status',
-          'creditedPoints',
-          'pointsAwarded',
-          'bagsCountCredited',
-          'bagsAvoided',
-          'actionCredited',
-          'userName',
-          'userProfileImageUrl',
-          'masterContainerId',
+          'isMasterChallenge',
+          'challengeType',
           'parentMasterChallengeId',
-          'masterGroupId',
-          'masterGroupName'
-        ),
-      MAX_SUBMISSION_DOCS_SCAN
-    ),
-    fetchBoundedCollectionPages(
+          'masterChallengeId',
+          'pointsReward'
+        )
+        .limit(500)
+        .get(),
+      fetchBoundedCollectionPages(
+        db
+          .collection('submissions')
+          .select(
+            'submissionCategory',
+            'challengeId',
+            'userId',
+            'status',
+            'creditedPoints',
+            'pointsAwarded',
+            'calculatedPeerPoints',
+            'originalChallengePoints',
+            'bagsCountCredited',
+            'bagsAvoided',
+            'actionCredited',
+            'userName',
+            'userProfileImageUrl',
+            'userMembershipCategory',
+            'masterContainerId',
+            'parentMasterChallengeId',
+            'masterGroupId',
+            'masterGroupName'
+          ),
+        MAX_SUBMISSION_DOCS_SCAN
+      ),
+      fetchBoundedCollectionPages(
+        db
+          .collection('masterChallengeRegistrations')
+          .select('challengeId', 'userId', 'groupRecordId', 'groupName'),
+        MAX_REG_DOCS_SCAN
+      ),
       db
-        .collection('masterChallengeRegistrations')
-        .select('challengeId', 'userId', 'groupRecordId', 'groupName'),
-      MAX_REG_DOCS_SCAN
-    ),
-    db
-      .collection('masterChallengeGroups')
-      .select('challengeId', 'groupName', 'status')
-      .limit(500)
-      .get(),
-  ]);
+        .collection('masterChallengeGroups')
+        .select('challengeId', 'groupName', 'status')
+        .limit(500)
+        .get(),
+      db.collection('settings').doc('impactSettings').get().catch(() => null),
+    ]);
 
   const totalDocsRead =
     userDocs.length +
     challengesSnap.docs.length +
-    challengeSubDocs.length +
+    allSubDocs.length +
     masterRegDocs.length +
-    masterGroupsSnap.docs.length;
+    masterGroupsSnap.docs.length +
+    1;
   console.info(
-    `[RankingsAPI] Computed full rankings scan: users=${userDocs.length}, challenges=${challengesSnap.docs.length}, submissions=${challengeSubDocs.length}, registrations=${masterRegDocs.length}, groups=${masterGroupsSnap.docs.length}, totalDocsRead=${totalDocsRead}`
+    `[RankingsAPI] Computed full rankings scan: users=${userDocs.length}, challenges=${challengesSnap.docs.length}, submissions=${allSubDocs.length}, registrations=${masterRegDocs.length}, groups=${masterGroupsSnap.docs.length}, totalDocsRead=${totalDocsRead}`
   );
 
   return computeRankingsPayloadFromCollections({
     users: userDocs.map((d) => ({ id: d.id, ...(d.data() || {}) })),
     challenges: challengesSnap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) })),
-    submissions: challengeSubDocs.map((d) => ({ id: d.id, ...(d.data() || {}) })),
+    submissions: allSubDocs.map((d) => ({ id: d.id, ...(d.data() || {}) })),
     registrations: masterRegDocs.map((d) => ({ id: d.id, ...(d.data() || {}) })),
     groups: masterGroupsSnap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) })),
+    impactSettings: (impactSnap?.exists ? impactSnap.data() : undefined) as
+      | { pointsPerApprovedAction?: number }
+      | undefined,
   });
 }
 
@@ -410,7 +436,9 @@ export function computeRankingsPayloadFromCollections(input: {
   submissions: Array<Record<string, any> & { id?: string }>;
   registrations: Array<Record<string, any> & { id?: string }>;
   groups: Array<Record<string, any> & { id: string }>;
+  impactSettings?: { pointsPerApprovedAction?: number };
 }) {
+  const defaultPersonalPoints = Number(input.impactSettings?.pointsPerApprovedAction) || 10;
   const userByAnyId = new Map<string, { id: string; data: Record<string, any> }>();
   const userRecords: Array<{ id: string; data: Record<string, any> }> = [];
   input.users.forEach((data) => {
@@ -422,31 +450,11 @@ export function computeRankingsPayloadFromCollections(input: {
     }
   });
 
-  const globalLeaderboardSorted = userRecords
-    .filter(({ data }) => (Number(data.verifiedPoints) || 0) > 0 || (Number(data.verifiedActionsCount) || 0) > 0)
-    .sort(
-      (a, b) =>
-        (Number(b.data.verifiedPoints) || 0) - (Number(a.data.verifiedPoints) || 0) ||
-        (Number(b.data.verifiedActionsCount) || 0) - (Number(a.data.verifiedActionsCount) || 0)
-    )
-    .map(({ id, data }, idx) => ({
-      userId: id,
-      userName: String(data.fullName || 'Movement Member'),
-      position: idx + 1,
-      verifiedPoints: Number(data.verifiedPoints) || 0,
-      verifiedActionsCount: Number(data.verifiedActionsCount) || 0,
-      verifiedBagsAvoided: Number(data.verifiedBagsAvoided) || 0,
-      profileImageUrl: data.profileImageUrl || data.avatarUrl,
-      bio: data.bio || '',
-      membershipCategory: data.membershipCategory,
-    }));
-  const globalLeaderboard = assignCompetitionRanks(
-    globalLeaderboardSorted,
-    (entry) => entry.verifiedPoints,
-    (entry, position) => ({ ...entry, position })
-  );
-
   const challenges: Array<Record<string, any> & { id: string }> = input.challenges;
+  const challengePointsById = new Map<string, number>();
+  challenges.forEach((c) => {
+    challengePointsById.set(c.id, Number(c.pointsReward) || 15);
+  });
 
   const masterChallengesById = new Set<string>();
   const childToContainerId = new Map<string, string>();
@@ -579,40 +587,86 @@ export function computeRankingsPayloadFromCollections(input: {
         challengePoints: Number(pts.toFixed(2)),
         approvedActionsCount: 1,
         bagsAvoided: bags,
-        profileImageUrl: uData.profileImageUrl || uData.avatarUrl || sub.userProfileImageUrl,
+        profileImageUrl: sanitizeRankingAvatarUrl(
+          uData.profileImageUrl || uData.avatarUrl || sub.userProfileImageUrl
+        ),
         bio: uData.bio || '',
-        membershipCategory: uData.membershipCategory,
+        membershipCategory: uData.membershipCategory || sub.userMembershipCategory,
         ...(groupId ? { masterGroupId: groupId } : {}),
         ...(groupName ? { masterGroupName: groupName } : {}),
       });
     }
   };
 
+  const approvedGlobalTotalsByUid = new Map<
+    string,
+    {
+      points: number;
+      actionsCount: number;
+      bagsAvoided: number;
+      userName?: string;
+      profileImageUrl?: string;
+      membershipCategory?: string;
+    }
+  >();
+
   input.submissions.forEach((sub) => {
     const cid = String(sub.challengeId || '').trim();
     const rawUid = String(sub.userId || '').trim();
-    if (!cid || !rawUid) return;
+    if (!rawUid) return;
     const canonicalUser = userByAnyId.get(rawUid);
     const canonicalUid = canonicalUser?.id || rawUid;
-    const containerId =
-      String(sub.masterContainerId || sub.parentMasterChallengeId || '').trim() ||
-      childToContainerId.get(cid) ||
-      (masterChallengesById.has(cid) ? cid : '');
+    const containerId = cid
+      ? String(sub.masterContainerId || sub.parentMasterChallengeId || '').trim() ||
+        childToContainerId.get(cid) ||
+        (masterChallengesById.has(cid) ? cid : '')
+      : '';
 
-    if (!participantSets.has(cid)) participantSets.set(cid, new Set<string>());
-    if (sub.status !== 'REJECTED') {
-      participantSets.get(cid)!.add(canonicalUid);
-      if (containerId) {
-        if (!participantSets.has(containerId)) participantSets.set(containerId, new Set<string>());
-        participantSets.get(containerId)!.add(canonicalUid);
+    if (cid) {
+      if (!participantSets.has(cid)) participantSets.set(cid, new Set<string>());
+      if (sub.status !== 'REJECTED') {
+        participantSets.get(cid)!.add(canonicalUid);
+        if (containerId) {
+          if (!participantSets.has(containerId)) participantSets.set(containerId, new Set<string>());
+          participantSets.get(containerId)!.add(canonicalUid);
+        }
       }
     }
 
     if (sub.status !== 'APPROVED') return;
 
-    const pts = Number(sub.creditedPoints ?? sub.pointsAwarded ?? 0);
+    const isChallengeSub = sub.submissionCategory === 'CHALLENGE' || Boolean(cid);
+    const pts = Number(
+      sub.creditedPoints ??
+        sub.pointsAwarded ??
+        sub.calculatedPeerPoints ??
+        (isChallengeSub
+          ? sub.originalChallengePoints ?? challengePointsById.get(cid) ?? 15
+          : defaultPersonalPoints)
+    );
     const bags = Number(sub.bagsCountCredited ?? sub.bagsAvoided ?? 0);
     if (pts <= 0 && (sub.actionCredited ?? 1) <= 0) return;
+
+    const globalAgg = approvedGlobalTotalsByUid.get(canonicalUid) || {
+      points: 0,
+      actionsCount: 0,
+      bagsAvoided: 0,
+      userName: typeof sub.userName === 'string' && sub.userName.trim() ? sub.userName.trim() : undefined,
+      profileImageUrl: sanitizeRankingAvatarUrl(sub.userProfileImageUrl),
+      membershipCategory: sub.userMembershipCategory,
+    };
+    globalAgg.points = Number((globalAgg.points + pts).toFixed(2));
+    globalAgg.actionsCount += 1;
+    globalAgg.bagsAvoided += bags;
+    if (!globalAgg.userName && typeof sub.userName === 'string' && sub.userName.trim()) {
+      globalAgg.userName = sub.userName.trim();
+    }
+    if (!globalAgg.profileImageUrl) {
+      globalAgg.profileImageUrl = sanitizeRankingAvatarUrl(sub.userProfileImageUrl);
+    }
+    approvedGlobalTotalsByUid.set(canonicalUid, globalAgg);
+
+    if (!cid) return;
 
     const regMeta = masterRegLookup.get(`${containerId || cid}::${canonicalUid}`);
     const groupName = sub.masterGroupName || regMeta?.groupName;
@@ -654,12 +708,66 @@ export function computeRankingsPayloadFromCollections(input: {
     }
   });
 
+  const globalEntriesMap = new Map<string, any>();
+  userRecords.forEach(({ id, data }) => {
+    const agg = approvedGlobalTotalsByUid.get(id);
+    const effectivePoints = normalizeComparableScore(
+      Math.max(Number(data.verifiedPoints) || 0, agg?.points || 0)
+    );
+    const effectiveActions = Math.max(Number(data.verifiedActionsCount) || 0, agg?.actionsCount || 0);
+    const effectiveBags = Math.max(Number(data.verifiedBagsAvoided) || 0, agg?.bagsAvoided || 0);
+    if (effectivePoints <= 0 && effectiveActions <= 0) return;
+
+    globalEntriesMap.set(id, {
+      userId: id,
+      userName: String(data.fullName || agg?.userName || 'Movement Member'),
+      position: 0,
+      verifiedPoints: effectivePoints,
+      verifiedActionsCount: effectiveActions,
+      verifiedBagsAvoided: effectiveBags,
+      profileImageUrl: sanitizeRankingAvatarUrl(
+        data.profileImageUrl || data.avatarUrl || agg?.profileImageUrl
+      ),
+      bio: data.bio || '',
+      membershipCategory: data.membershipCategory || agg?.membershipCategory,
+    });
+  });
+
+  approvedGlobalTotalsByUid.forEach((agg, uid) => {
+    if (globalEntriesMap.has(uid)) return;
+    const effectivePoints = normalizeComparableScore(agg.points);
+    if (effectivePoints <= 0 && agg.actionsCount <= 0) return;
+    globalEntriesMap.set(uid, {
+      userId: uid,
+      userName: agg.userName || 'Movement Member',
+      position: 0,
+      verifiedPoints: effectivePoints,
+      verifiedActionsCount: agg.actionsCount,
+      verifiedBagsAvoided: agg.bagsAvoided,
+      profileImageUrl: agg.profileImageUrl,
+      bio: '',
+      membershipCategory: agg.membershipCategory,
+    });
+  });
+
+  const globalLeaderboardSorted = Array.from(globalEntriesMap.values()).sort(
+    (a, b) =>
+      normalizeComparableScore(b.verifiedPoints) - normalizeComparableScore(a.verifiedPoints) ||
+      (Number(b.verifiedActionsCount) || 0) - (Number(a.verifiedActionsCount) || 0)
+  );
+  const globalLeaderboard = assignCompetitionRanks(
+    globalLeaderboardSorted,
+    (entry) => entry.verifiedPoints,
+    (entry, position) => ({ ...entry, position })
+  );
+
   groupedScores.forEach((byUser, cid) => {
     const sortedBase = Array.from(byUser.values())
       .filter((entry) => entry.challengePoints > 0 || entry.approvedActionsCount > 0)
       .sort(
         (a, b) =>
-          b.challengePoints - a.challengePoints ||
+          normalizeComparableScore(b.challengePoints) -
+            normalizeComparableScore(a.challengePoints) ||
           b.approvedActionsCount - a.approvedActionsCount ||
           b.bagsAvoided - a.bagsAvoided
       );
@@ -681,7 +789,8 @@ export function computeRankingsPayloadFromCollections(input: {
       .filter((entry) => entry.challengePoints > 0 || entry.approvedActionsCount > 0)
       .sort(
         (a, b) =>
-          b.challengePoints - a.challengePoints ||
+          normalizeComparableScore(b.challengePoints) -
+            normalizeComparableScore(a.challengePoints) ||
           b.approvedActionsCount - a.approvedActionsCount ||
           b.bagsAvoided - a.bagsAvoided
       );
@@ -697,19 +806,19 @@ export function computeRankingsPayloadFromCollections(input: {
     const sortedGroups = Array.from(byGroup.values())
       .sort(
         (a, b) =>
-          b.totalPoints - a.totalPoints ||
+          normalizeComparableScore(b.totalPoints) - normalizeComparableScore(a.totalPoints) ||
           b.approvedSubmissionsCount - a.approvedSubmissionsCount ||
           b.bagsAvoided - a.bagsAvoided ||
           a.groupName.localeCompare(b.groupName)
       )
-      .map((g, idx) => ({
+      .map((g) => ({
         groupRecordId: g.groupRecordId,
         groupName: g.groupName,
         totalPoints: Number(g.totalPoints.toFixed(2)),
         approvedSubmissionsCount: g.approvedSubmissionsCount,
         participatingMembersCount: g.memberIds.size,
         bagsAvoided: g.bagsAvoided,
-        rank: idx + 1,
+        rank: 0,
         status: g.status,
       }));
     const rankedGroups = assignCompetitionRanks(
