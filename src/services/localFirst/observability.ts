@@ -19,11 +19,14 @@ export interface LocalFirstDiagnosticsSnapshot {
   tombstonesRemoved: number;
   staticVersionSkips: number;
   firestoreReadDocsEstimated: number;
+  firestoreWriteDocsEstimated: number;
   offlineOps: number;
   pendingQueueCount: number;
   storageBytesUsed: number;
   storageBudgetBytes: number;
   firestoreRequestsBySection: Record<string, number>;
+  firestoreReadsByOrigin: Record<string, { requests: number; docs: number }>;
+  firestoreWritesByOrigin: Record<string, { requests: number; docs: number }>;
   apiRequestsBySection: Record<string, number>;
   freshnessByCategory: Record<string, CategoryFreshnessEntry>;
   lastUpdatedAt: string;
@@ -44,11 +47,14 @@ const state: LocalFirstDiagnosticsSnapshot = {
   tombstonesRemoved: 0,
   staticVersionSkips: 0,
   firestoreReadDocsEstimated: 0,
+  firestoreWriteDocsEstimated: 0,
   offlineOps: 0,
   pendingQueueCount: 0,
   storageBytesUsed: 0,
   storageBudgetBytes: DEFAULT_STORAGE_BUDGET_BYTES,
   firestoreRequestsBySection: {},
+  firestoreReadsByOrigin: {},
+  firestoreWritesByOrigin: {},
   apiRequestsBySection: {},
   freshnessByCategory: {},
   lastUpdatedAt: new Date().toISOString(),
@@ -97,14 +103,59 @@ export function recordDeduplicatedRequest(): void {
 export function recordFirestoreRequest(section: string): void {
   const key = (section || 'unknown').trim() || 'unknown';
   state.firestoreRequestsBySection[key] = (state.firestoreRequestsBySection[key] || 0) + 1;
+  const current = state.firestoreReadsByOrigin[key] || { requests: 0, docs: 0 };
+  state.firestoreReadsByOrigin[key] = {
+    requests: current.requests + 1,
+    docs: current.docs,
+  };
   emit();
 }
 
-export function recordFirestoreReadDocs(count: number): void {
+export function recordFirestoreReadDocs(count: number, origin?: string): void {
   if (typeof count === 'number' && Number.isFinite(count) && count > 0) {
-    state.firestoreReadDocsEstimated += Math.floor(count);
+    const whole = Math.floor(count);
+    state.firestoreReadDocsEstimated += whole;
+    if (origin && origin.trim()) {
+      const key = origin.trim();
+      const current = state.firestoreReadsByOrigin[key] || { requests: 0, docs: 0 };
+      state.firestoreReadsByOrigin[key] = {
+        requests: current.requests,
+        docs: current.docs + whole,
+      };
+    }
     emit();
   }
+}
+
+export function recordFirestoreReadOrigin(origin: string, docsCount: number, incrementRequest = true): void {
+  const key = (origin || 'unknown').trim() || 'unknown';
+  const current = state.firestoreReadsByOrigin[key] || { requests: 0, docs: 0 };
+  const whole = typeof docsCount === 'number' && Number.isFinite(docsCount) && docsCount > 0 ? Math.floor(docsCount) : 0;
+  state.firestoreReadsByOrigin[key] = {
+    requests: current.requests + (incrementRequest ? 1 : 0),
+    docs: current.docs + whole,
+  };
+  if (incrementRequest) {
+    state.firestoreRequestsBySection[key] = (state.firestoreRequestsBySection[key] || 0) + 1;
+  }
+  if (whole > 0) {
+    state.firestoreReadDocsEstimated += whole;
+  }
+  emit();
+}
+
+export function recordFirestoreWriteOrigin(origin: string, docsCount = 1, incrementRequest = true): void {
+  const key = (origin || 'unknown').trim() || 'unknown';
+  const current = state.firestoreWritesByOrigin[key] || { requests: 0, docs: 0 };
+  const whole = typeof docsCount === 'number' && Number.isFinite(docsCount) && docsCount > 0 ? Math.floor(docsCount) : 0;
+  state.firestoreWritesByOrigin[key] = {
+    requests: current.requests + (incrementRequest ? 1 : 0),
+    docs: current.docs + whole,
+  };
+  if (whole > 0) {
+    state.firestoreWriteDocsEstimated += whole;
+  }
+  emit();
 }
 
 export function recordIncrementalSync(stats: {
@@ -177,6 +228,12 @@ export function getLocalFirstDiagnostics(): LocalFirstDiagnosticsSnapshot {
   return {
     ...state,
     firestoreRequestsBySection: { ...state.firestoreRequestsBySection },
+    firestoreReadsByOrigin: Object.fromEntries(
+      Object.entries(state.firestoreReadsByOrigin).map(([k, v]) => [k, { ...v }])
+    ),
+    firestoreWritesByOrigin: Object.fromEntries(
+      Object.entries(state.firestoreWritesByOrigin).map(([k, v]) => [k, { ...v }])
+    ),
     apiRequestsBySection: { ...state.apiRequestsBySection },
     freshnessByCategory: Object.fromEntries(
       Object.entries(state.freshnessByCategory).map(([k, v]) => [k, { ...v }])
@@ -197,10 +254,13 @@ export function resetLocalFirstDiagnostics(): void {
   state.tombstonesRemoved = 0;
   state.staticVersionSkips = 0;
   state.firestoreReadDocsEstimated = 0;
+  state.firestoreWriteDocsEstimated = 0;
   state.offlineOps = 0;
   state.pendingQueueCount = 0;
   state.storageBytesUsed = 0;
   state.firestoreRequestsBySection = {};
+  state.firestoreReadsByOrigin = {};
+  state.firestoreWritesByOrigin = {};
   state.apiRequestsBySection = {};
   state.freshnessByCategory = {};
   emit();

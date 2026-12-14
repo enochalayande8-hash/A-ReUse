@@ -16,6 +16,7 @@ import {
   isMasterChallenge,
   isMasterHostedChildChallenge,
 } from '../utils/challengeUtils';
+import { assignCompetitionRanks } from '../utils/rankingUtils';
 import { TrendingUp, Sparkles, Award, KeyRound, Clock, Users } from 'lucide-react';
 
 interface RankPageProps {
@@ -47,7 +48,19 @@ export const RankPage: React.FC<RankPageProps> = ({
   const [category, setCategory] = useState<RankCategory>('GLOBAL');
   const [selectedUser, setSelectedUser] = useState<{ id: string; user?: Partial<User> } | null>(null);
 
-  const safeLeaderboard = Array.isArray(leaderboard) ? leaderboard : [];
+  const safeLeaderboard = useMemo(() => {
+    const raw = Array.isArray(leaderboard) ? leaderboard : [];
+    const sorted = [...raw].sort(
+      (a, b) =>
+        (Number(b.verifiedPoints) || 0) - (Number(a.verifiedPoints) || 0) ||
+        (Number(b.verifiedActionsCount) || 0) - (Number(a.verifiedActionsCount) || 0)
+    );
+    return assignCompetitionRanks(
+      sorted,
+      (e) => e.verifiedPoints || 0,
+      (e, position) => ({ ...e, position })
+    );
+  }, [leaderboard]);
   const safeChallenges = Array.isArray(challenges) ? challenges : [];
 
   const ordinaryChallenges = useMemo(
@@ -101,17 +114,48 @@ export const RankPage: React.FC<RankPageProps> = ({
     }
   }, [masterChallenges, selectedMasterChallengeId]);
 
-  const activeChallengeEntries: ChallengeLeaderboardEntry[] = selectedChallengeId
-    ? challengeLeaderboards[selectedChallengeId] || []
-    : [];
+  const activeChallengeEntries: ChallengeLeaderboardEntry[] = useMemo(() => {
+    const raw = selectedChallengeId ? challengeLeaderboards[selectedChallengeId] || [] : [];
+    const sorted = [...raw].sort(
+      (a, b) =>
+        (Number(b.challengePoints) || 0) - (Number(a.challengePoints) || 0) ||
+        (Number(b.approvedActionsCount) || 0) - (Number(a.approvedActionsCount) || 0)
+    );
+    return assignCompetitionRanks(
+      sorted,
+      (e) => e.challengePoints || 0,
+      (e, position) => ({ ...e, position })
+    );
+  }, [selectedChallengeId, challengeLeaderboards]);
 
-  const activeMasterEntries: ChallengeLeaderboardEntry[] = selectedMasterChallengeId
-    ? masterChallengeLeaderboards[selectedMasterChallengeId] || []
-    : [];
+  const activeMasterEntries: ChallengeLeaderboardEntry[] = useMemo(() => {
+    const raw = selectedMasterChallengeId ? masterChallengeLeaderboards[selectedMasterChallengeId] || [] : [];
+    const sorted = [...raw].sort(
+      (a, b) =>
+        (Number(b.challengePoints) || 0) - (Number(a.challengePoints) || 0) ||
+        (Number(b.approvedActionsCount) || 0) - (Number(a.approvedActionsCount) || 0)
+    );
+    return assignCompetitionRanks(
+      sorted,
+      (e) => e.challengePoints || 0,
+      (e, position) => ({ ...e, position })
+    );
+  }, [selectedMasterChallengeId, masterChallengeLeaderboards]);
 
-  const activeMasterGroupScoreboard: MasterGroupScoreboardEntry[] = selectedMasterChallengeId
-    ? masterGroupScoreboards[selectedMasterChallengeId] || []
-    : [];
+  const activeMasterGroupScoreboard: MasterGroupScoreboardEntry[] = useMemo(() => {
+    const raw = selectedMasterChallengeId ? masterGroupScoreboards[selectedMasterChallengeId] || [] : [];
+    const sorted = [...raw].sort(
+      (a, b) =>
+        (Number(b.totalPoints) || 0) - (Number(a.totalPoints) || 0) ||
+        (Number(b.approvedSubmissionsCount) || 0) - (Number(a.approvedSubmissionsCount) || 0) ||
+        (Number(b.bagsAvoided) || 0) - (Number(a.bagsAvoided) || 0)
+    );
+    return assignCompetitionRanks(
+      sorted,
+      (g) => g.totalPoints || 0,
+      (g, rank) => ({ ...g, rank })
+    );
+  }, [selectedMasterChallengeId, masterGroupScoreboards]);
 
   const handleOpenUserProfile = (
     entry: LeaderboardEntry | ChallengeLeaderboardEntry,

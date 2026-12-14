@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Challenge,
   Prize,
@@ -45,6 +45,7 @@ import {
 } from '../utils/peerReviewUtils';
 import { PeerReviewMonitoringPanel } from '../components/PeerReviewMonitoringPanel';
 import { readSafeJson, writeSafeJson } from '../services/firebase/safeStorage';
+import { formatAccountCreatedDate, parseValidIsoTimestamp } from '../utils/dateUtils';
 import {
   ShieldAlert,
   Award,
@@ -125,10 +126,12 @@ import {
   registerReconnectHandler,
   removePrizeFromLocalCache,
   setCachedCategory,
+  shouldFetchCategory,
   TopAdminFullDiagnosticsReport,
 } from '../services/localFirst';
 
 interface TopAdminPanelProps {
+  isActive?: boolean;
   challenges: Challenge[];
   prizes: Prize[];
   pendingPeerReviewsCount?: number;
@@ -137,6 +140,7 @@ interface TopAdminPanelProps {
 }
 
 export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
+  isActive = true,
   challenges,
   prizes,
   pendingPeerReviewsCount = 0,
@@ -144,6 +148,8 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   onRefreshData,
 }) => {
   const { user, isTopAdmin } = useAuth();
+  const hasLoadedInitialRef = useRef<string>('');
+  const autoRecoveryTriggeredRef = useRef<boolean>(false);
 
   const [activeTab, setActiveTab] = useState<
     | 'stats'
@@ -167,6 +173,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   const [isLoadingHealth, setIsLoadingHealth] = useState(false);
   const [admins, setAdmins] = useState<AdminUserRecord[]>([]);
   const [registeredUsers, setRegisteredUsers] = useState<User[]>([]);
+  const [isRecoveringUsers, setIsRecoveringUsers] = useState(false);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [impactSettings, setImpactSettings] = useState<ImpactSettings | null>(null);
   const [orgProfile, setOrgProfile] = useState<OrganizationProfile>(DEFAULT_ORGANIZATION_PROFILE);
@@ -342,15 +349,54 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   // New admin email state
   const [newAdminEmail, setNewAdminEmail] = useState('');
 
+  const handleRecoverUserAccounts = async (isAuto = false) => {
+    if (!isTopAdmin || isRecoveringUsers) return;
+    setIsRecoveringUsers(true);
+    try {
+      const res = await api.recoverUserAccounts();
+      if (Array.isArray(res?.recoveredUsers) && res.recoveredUsers.length > 0) {
+        setRegisteredUsers(res.recoveredUsers);
+        await setCachedCategory('registeredUsers', res.recoveredUsers).catch(() => {});
+      }
+      if (typeof window !== 'undefined') {
+        try {
+          window.localStorage.setItem('areuse_user_recovery_done_v2', '1');
+        } catch {
+          // ignore storage write errors
+        }
+      }
+      if (!isAuto) {
+        showMsg(
+          'success',
+          `Recovered ${res.emailsRecoveredCount} missing emails and ${res.datesRecoveredCount} original creation dates across ${res.updatedCount} accounts.`
+        );
+      }
+    } catch (err: any) {
+      if (!isAuto) {
+        showMsg('error', err?.message || 'Unable to recover account creation dates & emails.');
+      }
+    } finally {
+      setIsRecoveringUsers(false);
+    }
+  };
+
   const loadAllAdminData = async (forceRefresh = false) => {
     if (!isTopAdmin || !user?.id) return;
     setIsLoading(true);
     try {
-      // 1. Hydrate prior cached systemStats snapshot immediately so metrics never flash 0
-      const cachedStatsEntry = await getCachedCategory<CachedSystemStatsSnapshot>('systemStats', {
-        uid: user.id,
-        allowExpired: true,
-      }).catch(() => null);
+      // 1. Hydrate prior cached systemStats & registeredUsers immediately so metrics never flash 0
+      const [cachedStatsEntry, cachedUsersEntry] = await Promise.all([
+        getCachedCategory<CachedSystemStatsSnapshot>('systemStats', {
+          uid: user.id,
+          allowExpired: true,
+        }).catch(() => null),
+        getCachedCategory<User[]>('registeredUsers', {
+          allowExpired: true,
+        }).catch(() => null),
+      ]);
+      if (cachedUsersEntry?.data?.length) {
+        setRegisteredUsers((prev) => (prev.length > 0 ? prev : cachedUsersEntry.data));
+      }
       if (cachedStatsEntry?.data?.stats) {
         const hydratedMeta: CachedSystemStatsSnapshot = {
           ...cachedStatsEntry.data,
@@ -365,22 +411,27 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         return;
       }
 
+      const [shouldFetchImpact, shouldFetchOrg] = await Promise.all([
+        shouldFetchCategory('impactSettings', { force: forceRefresh }),
+        shouldFetchCategory('orgProfile', { force: forceRefresh }),
+      ]);
+
       const [statsRes, adminsRes, usersRes, auditRes, impactRes, orgRes, payRes] = await Promise.all([
         api.getSystemStats().catch(() => ({ stats: null })),
         api.getAdmins().catch(() => ({ admins: [] })),
         api.getRegisteredUsers().catch(() => ({ users: [] })),
         api.getAuditLogs().catch(() => ({ auditLogs: [] })),
-        api.getImpactSettings().catch(() => ({ settings: null })),
-        api.getOrgProfile().catch(() => ({ profile: null })),
+        shouldFetchImpact ? api.getImpactSettings().catch(() => ({ settings: null })) : Promise.resolve({ settings: null }),
+        shouldFetchOrg ? api.getOrgProfile().catch(() => ({ profile: null })) : Promise.resolve({ profile: null }),
         api.getAdminPaymentSettings().catch(() => ({ settings: null })),
       ]);
 
       const resolvedStats = statsRes.stats;
 
-      // Resolve admins list from API and Firestore
+      // Resolve admins list from API and cached Firestore reader
       let resolvedAdmins = adminsRes.admins || [];
       if (resolvedAdmins.length === 0) {
-        resolvedAdmins = await fetchAdminsFromFirestore().catch(() => []);
+        resolvedAdmins = await fetchAdminsFromFirestore(forceRefresh).catch(() => []);
       }
       if (resolvedAdmins.length > 0) {
         setAdmins(resolvedAdmins);
@@ -398,6 +449,18 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       const resolvedUsers = Array.from(userMap.values());
       if (resolvedUsers.length > 0 || !fsUsersFetchFailed) {
         setRegisteredUsers(resolvedUsers);
+        const alreadyRecovered =
+          typeof window !== 'undefined' &&
+          window.localStorage.getItem('areuse_user_recovery_done_v2') === '1';
+        if (!alreadyRecovered && !autoRecoveryTriggeredRef.current && resolvedUsers.length > 0) {
+          const needsRecovery = resolvedUsers.some(
+            (u) => !u.email?.trim() || parseValidIsoTimestamp(u.createdAt) === null
+          );
+          if (needsRecovery) {
+            autoRecoveryTriggeredRef.current = true;
+            void handleRecoverUserAccounts(true);
+          }
+        }
       }
 
       if (auditRes.auditLogs) setAuditLogs(auditRes.auditLogs);
@@ -408,8 +471,10 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         if (fsImpact) setImpactSettings(fsImpact);
       }
 
-      // Resolve organization profile: prioritize Firestore (consistent with App.tsx) and fall back to API/defaults
-      const fsOrg = await fetchOrgProfileFromFirestore(false, forceRefresh).catch(() => null);
+      // Resolve organization profile: prioritize cache/Firestore (consistent with App.tsx) and fall back to API/defaults
+      const fsOrg = shouldFetchOrg
+        ? await fetchOrgProfileFromFirestore(false, forceRefresh).catch(() => null)
+        : (await getCachedCategory<OrganizationProfile>('orgProfile', { allowExpired: true }).catch(() => null))?.data || null;
       const resolvedOrg = fsOrg || orgRes.profile || DEFAULT_ORGANIZATION_PROFILE;
       setOrgProfile({
         ...DEFAULT_ORGANIZATION_PROFILE,
@@ -572,15 +637,24 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   };
 
   useEffect(() => {
+    if (!isTopAdmin || !user?.id) {
+      hasLoadedInitialRef.current = '';
+      return;
+    }
+    if (!isActive) return;
+    if (hasLoadedInitialRef.current === user.id) return;
+    hasLoadedInitialRef.current = user.id;
     void loadAllAdminData(false);
-  }, [isTopAdmin, user?.id]);
+  }, [isActive, isTopAdmin, user?.id]);
 
   useEffect(() => {
     if (!isTopAdmin) return;
     return registerReconnectHandler(() => {
-      void loadAllAdminData(true);
+      if (isActive) {
+        void loadAllAdminData(false);
+      }
     });
-  }, [isTopAdmin, user?.id]);
+  }, [isTopAdmin, isActive, user?.id]);
 
   const loadTopAdminHealthDiagnostics = async () => {
     if (!isTopAdmin || !user?.id) return;
@@ -615,7 +689,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   }, [activeTab, isTopAdmin, user?.id]);
 
   useEffect(() => {
-    if (!isTopAdmin || activeTab !== 'submissions' || !isDeviceOnline()) return;
+    if (!isActive || !isTopAdmin || activeTab !== 'submissions' || !isDeviceOnline()) return;
     const saved = readSafeJson<{ checkedAt?: number }>('areuse_admin_fallback_sweep_v1');
     const lastCheckedAt = typeof saved?.checkedAt === 'number' ? saved.checkedAt : 0;
     if (Date.now() - lastCheckedAt < 15 * 60 * 1000) return;
@@ -636,7 +710,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         }
       })
       .catch(() => {});
-  }, [isTopAdmin, activeTab]);
+  }, [isActive, isTopAdmin, activeTab]);
 
   const peerMonitoringSummary = useMemo(
     () => buildAdminPeerReviewMonitoringSummary(submissions, challenges, serverNowTick),
@@ -5156,7 +5230,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       {/* Tab 8: Member Roster */}
       {activeTab === 'users' && (
         <div className="rounded-2xl bg-white border border-[#2C1810]/10 overflow-hidden">
-          <div className="p-4 border-b border-[#2C1810]/10 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5">
+          <div className="p-4 border-b border-[#2C1810]/10 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
             <div>
               <h3 className="text-xs font-bold uppercase text-[#2C1810]">
                 Registered Movement Accounts ({registeredUsers.length})
@@ -5165,7 +5239,18 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                 Swipe left or right on the table to view emails and account details.
               </p>
             </div>
-            <span className="text-[11px] text-[#8D6E63]">No simulated members. Only verified accounts.</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleRecoverUserAccounts(false)}
+                disabled={isRecoveringUsers}
+                className="px-3 py-1.5 rounded-xl bg-[#2C1810] text-[#D4AF37] hover:bg-[#3E2723] text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <RotateCcw className={`w-3.5 h-3.5 ${isRecoveringUsers ? 'animate-spin' : ''}`} />
+                <span>{isRecoveringUsers ? 'Recovering...' : 'Recover Dates & Emails'}</span>
+              </button>
+              <span className="text-[11px] text-[#8D6E63]">No simulated members. Only verified accounts.</span>
+            </div>
           </div>
 
           <div className="w-full overflow-x-auto touch-pan-x overscroll-x-contain">
@@ -5194,7 +5279,9 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                       <td className="px-4 sm:px-6 py-3 whitespace-nowrap">
                         <MembershipBadgeIcon category={u.membershipCategory} showLabel size="sm" />
                       </td>
-                      <td className="px-4 sm:px-6 py-3 text-[#5D4037] whitespace-nowrap select-all">{u.email}</td>
+                      <td className="px-4 sm:px-6 py-3 text-[#5D4037] whitespace-nowrap select-all">
+                        {u.email || <span className="text-[#8D6E63]">—</span>}
+                      </td>
                       <td className="px-4 sm:px-6 py-3 whitespace-nowrap">
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#F7F4EE] text-[#2C1810]">
                           {u.role}
@@ -5202,7 +5289,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                       </td>
                       <td className="px-4 sm:px-6 py-3 font-bold text-[#D4AF37] tabular-nums whitespace-nowrap">{u.verifiedPoints || 0}</td>
                       <td className="px-4 sm:px-6 py-3 text-[#8D6E63] tabular-nums whitespace-nowrap">
-                        {new Date(u.createdAt).toLocaleDateString()}
+                        {formatAccountCreatedDate(u.createdAt)}
                       </td>
                     </tr>
                   ))
@@ -5423,6 +5510,104 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                       No recent quota or synchronization errors recorded.
                     </p>
                   )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {localFirstMetrics && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="p-4 rounded-2xl bg-white border border-[#2C1810]/10 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#2C1810]">
+                    Firestore Read Attribution by Client Function
+                  </h3>
+                  <span className="text-[11px] text-[#795548]">
+                    Session Est: {localFirstMetrics.firestoreReadDocsEstimated} docs • {localFirstMetrics.cacheHits} cache hits
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#795548] leading-relaxed">
+                  Aggregate Firebase Console read totals combine client queries and server-side{' '}
+                  <code>/api/rankings</code> Admin SDK scans and cannot identify a single user retroactively. This
+                  Top Admin profiler attributes live client Firestore reads per function; automatic{' '}
+                  <code>/api/rankings</code> full scans are throttled by a 10-minute cooldown and return{' '}
+                  <code>X-Rankings-Source</code>.
+                </p>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-[11px]">
+                    <thead className="bg-[#F7F4EE] text-[#5D4037] uppercase font-bold text-[10px]">
+                      <tr>
+                        <th className="px-3 py-2">Origin Function / Query</th>
+                        <th className="px-3 py-2 text-right">Requests</th>
+                        <th className="px-3 py-2 text-right">Est. Docs Read</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#2C1810]/5">
+                      {Object.entries(localFirstMetrics.firestoreReadsByOrigin || {}).length === 0 ? (
+                        <tr>
+                          <td colSpan={3} className="px-3 py-4 text-center text-[#8D6E63]">
+                            No client Firestore reads recorded in this session yet.
+                          </td>
+                        </tr>
+                      ) : (
+                        Object.entries(localFirstMetrics.firestoreReadsByOrigin || {})
+                          .sort((a, b) => (b[1].docs - a[1].docs) || (b[1].requests - a[1].requests))
+                          .map(([origin, stat]) => (
+                            <tr key={origin}>
+                              <td className="px-3 py-1.5 font-mono text-[#2C1810]">{origin}</td>
+                              <td className="px-3 py-1.5 text-right tabular-nums text-[#5D4037]">{stat.requests}</td>
+                              <td className="px-3 py-1.5 text-right tabular-nums font-bold text-[#2C1810]">{stat.docs}</td>
+                            </tr>
+                          ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-white border border-[#2C1810]/10 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#2C1810]">
+                    Firestore Write Attribution by Client Function
+                  </h3>
+                  <span className="text-[11px] text-[#795548]">
+                    Session Est: {localFirstMetrics.firestoreWriteDocsEstimated} write ops
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#795548] leading-relaxed">
+                  Tracks live client Firestore write operations per function. Startup push token syncs, unchanged{' '}
+                  <code>settings/rankingsSnapshot</code> recomputes, idle 15-minute badge syncs, and non-admin
+                  challenge expiration sweeps are deduplicated to prevent write spikes.
+                </p>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-[11px]">
+                    <thead className="bg-[#F7F4EE] text-[#5D4037] uppercase font-bold text-[10px]">
+                      <tr>
+                        <th className="px-3 py-2">Write Origin</th>
+                        <th className="px-3 py-2 text-right">Requests</th>
+                        <th className="px-3 py-2 text-right">Est. Docs Written</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#2C1810]/5">
+                      {Object.entries(localFirstMetrics.firestoreWritesByOrigin || {}).length === 0 ? (
+                        <tr>
+                          <td colSpan={3} className="px-3 py-4 text-center text-[#8D6E63]">
+                            No client Firestore writes recorded in this session yet.
+                          </td>
+                        </tr>
+                      ) : (
+                        Object.entries(localFirstMetrics.firestoreWritesByOrigin || {})
+                          .sort((a, b) => (b[1].docs - a[1].docs) || (b[1].requests - a[1].requests))
+                          .map(([origin, stat]) => (
+                            <tr key={origin}>
+                              <td className="px-3 py-1.5 font-mono text-[#2C1810]">{origin}</td>
+                              <td className="px-3 py-1.5 text-right tabular-nums text-[#5D4037]">{stat.requests}</td>
+                              <td className="px-3 py-1.5 text-right tabular-nums font-bold text-[#2C1810]">{stat.docs}</td>
+                            </tr>
+                          ))
+                      )}
+                    </tbody>
+                  </table>
                 </div>
               </div>
             </div>

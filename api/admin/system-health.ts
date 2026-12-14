@@ -19,6 +19,10 @@ import {
   readJsonBody,
   sendJson,
 } from '../_lib/notificationAuth.js';
+import {
+  recoverUserAccountRecords,
+  type AuthUserEvidence,
+} from '../_lib/userRecovery.js';
 
 export async function buildSystemHealthPayload(options: {
   role: 'ADMIN' | 'TOP_ADMIN';
@@ -172,27 +176,97 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
 
     if ((req.method || 'GET').toUpperCase() === 'POST') {
       if (!isTopAdminCaller(caller)) {
-        sendJson(res, 403, { error: 'Only Top Admin can synchronize user custom claims.' });
+        sendJson(res, 403, { error: 'Only Top Admin can perform system health maintenance actions.' });
         return;
       }
       const body = await readJsonBody<{ action?: string; uid?: string; email?: string }>(req);
-      if (body.action !== 'sync-custom-claim') {
-        sendJson(res, 400, { error: 'Unsupported system health action.' });
-        return;
-      }
       const adminAuth = getAdminAuth();
       const db = hasServiceAccountCredentials() ? getAdminFirestore() : null;
-      if (!adminAuth || !db) {
-        sendJson(res, 503, { error: 'Firebase Admin SDK credentials are required to sync custom claims.' });
+
+      if (body.action === 'sync-custom-claim') {
+        if (!adminAuth || !db) {
+          sendJson(res, 503, { error: 'Firebase Admin SDK credentials are required to sync custom claims.' });
+          return;
+        }
+        const outcome = await syncUserCustomClaimFromDatabase({
+          auth: adminAuth,
+          db,
+          uid: typeof body.uid === 'string' ? body.uid : undefined,
+          email: typeof body.email === 'string' ? body.email : undefined,
+        });
+        sendJson(res, 200, { success: true, ...outcome });
         return;
       }
-      const outcome = await syncUserCustomClaimFromDatabase({
-        auth: adminAuth,
-        db,
-        uid: typeof body.uid === 'string' ? body.uid : undefined,
-        email: typeof body.email === 'string' ? body.email : undefined,
-      });
-      sendJson(res, 200, { success: true, ...outcome });
+
+      if (body.action === 'recover-users') {
+        if (!adminAuth || !db) {
+          sendJson(res, 503, { error: 'Firebase Admin SDK credentials are required to recover user metadata.' });
+          return;
+        }
+
+        // 1. Collect all Firebase Auth users (holds original immutable creationTime & email; 0 Firestore reads)
+        const authUsers: AuthUserEvidence[] = [];
+        let pageToken: string | undefined = undefined;
+        let authPages = 0;
+        do {
+          const listRes = await adminAuth.listUsers(1000, pageToken);
+          for (const rec of listRes.users || []) {
+            authUsers.push({
+              uid: rec.uid,
+              email: rec.email || null,
+              creationTime: rec.metadata?.creationTime || null,
+              displayName: rec.displayName || null,
+            });
+          }
+          pageToken = listRes.pageToken;
+          authPages += 1;
+        } while (pageToken && authPages < 5);
+
+        // 2. Load Firestore users, admins, and historical activity timestamps once
+        const [usersSnap, adminsSnap, subsSnap, postsSnap] = await Promise.all([
+          db.collection('users').limit(1000).get(),
+          db.collection('admins').limit(200).get(),
+          db
+            .collection('submissions')
+            .select('userId', 'userEmail', 'submittedAt')
+            .limit(2000)
+            .get(),
+          db
+            .collection('communityPosts')
+            .select('userId', 'createdAt')
+            .limit(1000)
+            .get(),
+        ]);
+
+        const recovery = recoverUserAccountRecords({
+          users: usersSnap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) })),
+          authUsers,
+          admins: adminsSnap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) })),
+          submissions: subsSnap.docs.map((d) => d.data() || {}),
+          communityPosts: postsSnap.docs.map((d) => d.data() || {}),
+        });
+
+        // 3. Apply updates in Firestore batches
+        for (let i = 0; i < recovery.patches.length; i += 400) {
+          const chunk = recovery.patches.slice(i, i + 400);
+          const batch = db.batch();
+          for (const patch of chunk) {
+            batch.update(db.collection('users').doc(patch.docId), patch.updates);
+          }
+          await batch.commit();
+        }
+
+        sendJson(res, 200, {
+          success: true,
+          updatedCount: recovery.patches.length,
+          emailsRecoveredCount: recovery.emailsRecoveredCount,
+          datesRecoveredCount: recovery.datesRecoveredCount,
+          recoveredUsers: recovery.recoveredUsers,
+        });
+        return;
+      }
+
+      sendJson(res, 400, { error: 'Unsupported system health action.' });
       return;
     }
 

@@ -306,10 +306,30 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
         if (lastQueueLoadAtRef.current > 0 && now - lastQueueLoadAtRef.current < 10_000) {
           return;
         }
-        if (
-          lastQueueLoadAtRef.current > 0 &&
-          !(await shouldFetchCategory('peerQueueItems', { uid: user.id }))
-        ) {
+        const shouldFetchQueue = await shouldFetchCategory('peerQueueItems', { uid: user.id });
+        if (!shouldFetchQueue) {
+          if (lastQueueLoadAtRef.current === 0) {
+            const [cachedPeer, cachedObligations] = await Promise.all([
+              getCachedCategory<PeerReviewQueueItem[]>('peerQueueItems', {
+                uid: user.id,
+                allowExpired: true,
+              }).catch(() => null),
+              getCachedCategory<Record<string, { completed: number; required: number; challengeTitle: string }>>(
+                'peerObligations',
+                {
+                  uid: user.id,
+                  allowExpired: true,
+                }
+              ).catch(() => null),
+            ]);
+            if (Array.isArray(cachedPeer?.data)) {
+              setQueueItems(cachedPeer.data);
+            }
+            if (cachedObligations?.data) {
+              setObligations(cachedObligations.data);
+            }
+            lastQueueLoadAtRef.current = Date.now();
+          }
           return;
         }
       }
@@ -695,7 +715,10 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
         });
         await loadPeerReviewQueue(true);
         await refreshUser();
-        void api.syncBadges({ force: true }).catch(() => {});
+        if (user?.id) {
+          void markCategoryStale('badgeStats', { uid: user.id }).catch(() => {});
+        }
+        void api.syncBadges({ force: false }).catch(() => {});
         onChallengeDataUpdated?.();
       }
     } catch (err: any) {

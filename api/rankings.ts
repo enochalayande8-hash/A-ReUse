@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   getAdminFirestore,
   hasServiceAccountCredentials,
@@ -11,9 +12,12 @@ import {
   type ApiResponse,
 } from './_lib/notificationAuth.js';
 
+import { assignCompetitionRanks } from './_lib/rankingTieUtils.js';
+
 export const RANKINGS_CACHE_TTL_MS = 30 * 60 * 1000;
 export const RANKINGS_FRESH_COOLDOWN_MS = 5 * 60 * 1000;
 export const RANKINGS_ADMIN_FRESH_COOLDOWN_MS = 2 * 60 * 1000;
+export const RANKINGS_AUTO_FRESH_COOLDOWN_MS = 10 * 60 * 1000;
 const RANKINGS_SNAPSHOT_DOC_ID = 'rankingsSnapshot';
 const MAX_SNAPSHOT_BYTES = 700_000;
 const PAGE_BATCH_SIZE = 1000;
@@ -25,17 +29,59 @@ let cachedRankingsPayload: Record<string, unknown> | null = null;
 let cachedRankingsExpiresAt = 0;
 let cachedRankingsComputedAt = 0;
 let cachedRankingsOrigin: 'COMPUTED' | 'SNAPSHOT' | null = null;
+let cachedSnapshotDigest: string | null = null;
+let cachedSnapshotSavedAtMs = 0;
 let inFlightRankingsPromise: Promise<Record<string, unknown>> | null = null;
+
+export const RANKINGS_SNAPSHOT_HEARTBEAT_MS = 15 * 60 * 1000;
+
+export function computeRankingsContentDigest(payload: Record<string, unknown>): string {
+  const stableBody = {
+    globalLeaderboard: payload.globalLeaderboard ?? [],
+    challengeLeaderboards: payload.challengeLeaderboards ?? {},
+    masterChallengeLeaderboards: payload.masterChallengeLeaderboards ?? {},
+    masterGroupScoreboards: payload.masterGroupScoreboards ?? {},
+    participantCounts: payload.participantCounts ?? {},
+  };
+  return createHash('sha256').update(JSON.stringify(stableBody)).digest('hex');
+}
+
+export function decideSnapshotWriteAction(params: {
+  nextDigest: string;
+  previousDigest: string | null;
+  nowMs: number;
+  lastSavedAtMs: number;
+  heartbeatIntervalMs?: number;
+}): 'SKIP' | 'TOUCH_META' | 'FULL_WRITE' {
+  const {
+    nextDigest,
+    previousDigest,
+    nowMs,
+    lastSavedAtMs,
+    heartbeatIntervalMs = RANKINGS_SNAPSHOT_HEARTBEAT_MS,
+  } = params;
+  if (previousDigest && nextDigest === previousDigest) {
+    if (lastSavedAtMs > 0 && nowMs - lastSavedAtMs < heartbeatIntervalMs) {
+      return 'SKIP';
+    }
+    return 'TOUCH_META';
+  }
+  return 'FULL_WRITE';
+}
 
 export function canServeRankingsWithinCooldown(params: {
   ageMs: number;
   forceFresh: boolean;
   isAdminCaller?: boolean;
+  manualBypass?: boolean;
 }): boolean {
-  const { ageMs, forceFresh, isAdminCaller = false } = params;
+  const { ageMs, forceFresh, isAdminCaller = false, manualBypass = true } = params;
   if (!Number.isFinite(ageMs) || ageMs < 0) return false;
   if (!forceFresh) {
     return ageMs < RANKINGS_CACHE_TTL_MS;
+  }
+  if (!manualBypass) {
+    return ageMs < RANKINGS_AUTO_FRESH_COOLDOWN_MS;
   }
   const threshold = isAdminCaller
     ? RANKINGS_ADMIN_FRESH_COOLDOWN_MS
@@ -89,6 +135,7 @@ function sendCachedRankingsJson(
   res: ApiResponse,
   payload: Record<string, unknown>,
   bypassCdnCache: boolean,
+  sourceHeader: 'MEMORY' | 'SNAPSHOT' | 'COMPUTED' = 'MEMORY',
   staleMeta?: {
     stale: true;
     staleReason: 'QUOTA_EXCEEDED' | 'UNAVAILABLE' | 'SNAPSHOT';
@@ -106,6 +153,7 @@ function sendCachedRankingsJson(
 
   res.statusCode = 200;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('X-Rankings-Source', sourceHeader);
   res.setHeader(
     'Cache-Control',
     bypassCdnCache || staleMeta
@@ -154,7 +202,7 @@ async function fetchBoundedCollectionPages(
 
 async function readPersistentRankingsSnapshot(
   db: NonNullable<ReturnType<typeof getAdminFirestore>>
-): Promise<{ payload: Record<string, unknown>; computedAtMs: number } | null> {
+): Promise<{ payload: Record<string, unknown>; computedAtMs: number; contentDigest: string } | null> {
   const snap = await db.collection('settings').doc(RANKINGS_SNAPSHOT_DOC_ID).get();
   if (!snap.exists) return null;
   const data = snap.data() as Record<string, any> | undefined;
@@ -165,16 +213,25 @@ async function readPersistentRankingsSnapshot(
       : Date.parse(String(data.generatedAt || '')) || 0;
   if (!computedAtMs) return null;
 
+  const payload: Record<string, unknown> = {
+    globalLeaderboard: data.globalLeaderboard,
+    challengeLeaderboards: data.challengeLeaderboards || {},
+    masterChallengeLeaderboards: data.masterChallengeLeaderboards || {},
+    masterGroupScoreboards: data.masterGroupScoreboards || {},
+    participantCounts: data.participantCounts || {},
+    generatedAt: data.generatedAt || new Date(computedAtMs).toISOString(),
+  };
+  const contentDigest =
+    typeof data.contentDigest === 'string' && data.contentDigest
+      ? data.contentDigest
+      : computeRankingsContentDigest(payload);
+  cachedSnapshotDigest = contentDigest;
+  cachedSnapshotSavedAtMs = computedAtMs;
+
   return {
     computedAtMs,
-    payload: {
-      globalLeaderboard: data.globalLeaderboard,
-      challengeLeaderboards: data.challengeLeaderboards || {},
-      masterChallengeLeaderboards: data.masterChallengeLeaderboards || {},
-      masterGroupScoreboards: data.masterGroupScoreboards || {},
-      participantCounts: data.participantCounts || {},
-      generatedAt: data.generatedAt || new Date(computedAtMs).toISOString(),
-    },
+    payload,
+    contentDigest,
   };
 }
 
@@ -195,8 +252,47 @@ async function writePersistentRankingsSnapshot(
   computedAtMs: number
 ): Promise<void> {
   try {
+    const snapshotRef = db.collection('settings').doc(RANKINGS_SNAPSHOT_DOC_ID);
+    const nextDigest = computeRankingsContentDigest(payload);
+
+    if (!cachedSnapshotDigest) {
+      const existingMeta = await db
+        .collection('settings')
+        .where('__name__', '==', RANKINGS_SNAPSHOT_DOC_ID)
+        .select('contentDigest', 'computedAtMs')
+        .limit(1)
+        .get()
+        .catch(() => null);
+      const docData = existingMeta?.docs?.[0]?.data() as Record<string, any> | undefined;
+      if (docData?.contentDigest) {
+        cachedSnapshotDigest = String(docData.contentDigest);
+        cachedSnapshotSavedAtMs = Number(docData.computedAtMs || 0);
+      }
+    }
+
+    const action = decideSnapshotWriteAction({
+      nextDigest,
+      previousDigest: cachedSnapshotDigest,
+      nowMs: computedAtMs,
+      lastSavedAtMs: cachedSnapshotSavedAtMs,
+    });
+
+    if (action === 'SKIP') {
+      return;
+    }
+
+    if (action === 'TOUCH_META') {
+      await snapshotRef.update({
+        computedAtMs,
+        updatedAt: new Date(computedAtMs).toISOString(),
+      });
+      cachedSnapshotSavedAtMs = computedAtMs;
+      return;
+    }
+
     let record: Record<string, any> = {
       ...payload,
+      contentDigest: nextDigest,
       computedAtMs,
       updatedAt: new Date(computedAtMs).toISOString(),
     };
@@ -217,7 +313,9 @@ async function writePersistentRankingsSnapshot(
         return;
       }
     }
-    await db.collection('settings').doc(RANKINGS_SNAPSHOT_DOC_ID).set(record);
+    await snapshotRef.set(record);
+    cachedSnapshotDigest = nextDigest;
+    cachedSnapshotSavedAtMs = computedAtMs;
   } catch (err) {
     console.warn('[RankingsAPI] Snapshot write note:', sanitizeServerErrorReason(err));
   }
@@ -287,6 +385,16 @@ async function computeRankingsPayload(): Promise<Record<string, unknown>> {
       .get(),
   ]);
 
+  const totalDocsRead =
+    userDocs.length +
+    challengesSnap.docs.length +
+    challengeSubDocs.length +
+    masterRegDocs.length +
+    masterGroupsSnap.docs.length;
+  console.info(
+    `[RankingsAPI] Computed full rankings scan: users=${userDocs.length}, challenges=${challengesSnap.docs.length}, submissions=${challengeSubDocs.length}, registrations=${masterRegDocs.length}, groups=${masterGroupsSnap.docs.length}, totalDocsRead=${totalDocsRead}`
+  );
+
   return computeRankingsPayloadFromCollections({
     users: userDocs.map((d) => ({ id: d.id, ...(d.data() || {}) })),
     challenges: challengesSnap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) })),
@@ -314,7 +422,7 @@ export function computeRankingsPayloadFromCollections(input: {
     }
   });
 
-  const globalLeaderboard = userRecords
+  const globalLeaderboardSorted = userRecords
     .filter(({ data }) => (Number(data.verifiedPoints) || 0) > 0 || (Number(data.verifiedActionsCount) || 0) > 0)
     .sort(
       (a, b) =>
@@ -332,6 +440,11 @@ export function computeRankingsPayloadFromCollections(input: {
       bio: data.bio || '',
       membershipCategory: data.membershipCategory,
     }));
+  const globalLeaderboard = assignCompetitionRanks(
+    globalLeaderboardSorted,
+    (entry) => entry.verifiedPoints,
+    (entry, position) => ({ ...entry, position })
+  );
 
   const challenges: Array<Record<string, any> & { id: string }> = input.challenges;
 
@@ -542,15 +655,19 @@ export function computeRankingsPayloadFromCollections(input: {
   });
 
   groupedScores.forEach((byUser, cid) => {
-    const sorted = Array.from(byUser.values())
+    const sortedBase = Array.from(byUser.values())
       .filter((entry) => entry.challengePoints > 0 || entry.approvedActionsCount > 0)
       .sort(
         (a, b) =>
           b.challengePoints - a.challengePoints ||
           b.approvedActionsCount - a.approvedActionsCount ||
           b.bagsAvoided - a.bagsAvoided
-      )
-      .map((entry, idx) => ({ ...entry, position: idx + 1 }));
+      );
+    const sorted = assignCompetitionRanks(
+      sortedBase,
+      (entry) => entry.challengePoints,
+      (entry, position) => ({ ...entry, position })
+    );
 
     if (masterChallengesById.has(cid)) {
       masterChallengeLeaderboards[cid] = sorted;
@@ -560,20 +677,24 @@ export function computeRankingsPayloadFromCollections(input: {
   });
 
   masterRollupScores.forEach((byUser, containerId) => {
-    const sorted = Array.from(byUser.values())
+    const sortedBase = Array.from(byUser.values())
       .filter((entry) => entry.challengePoints > 0 || entry.approvedActionsCount > 0)
       .sort(
         (a, b) =>
           b.challengePoints - a.challengePoints ||
           b.approvedActionsCount - a.approvedActionsCount ||
           b.bagsAvoided - a.bagsAvoided
-      )
-      .map((entry, idx) => ({ ...entry, position: idx + 1 }));
+      );
+    const sorted = assignCompetitionRanks(
+      sortedBase,
+      (entry) => entry.challengePoints,
+      (entry, position) => ({ ...entry, position })
+    );
     masterChallengeLeaderboards[containerId] = sorted;
   });
 
   groupAggregateByContainer.forEach((byGroup, containerId) => {
-    const rankedGroups = Array.from(byGroup.values())
+    const sortedGroups = Array.from(byGroup.values())
       .sort(
         (a, b) =>
           b.totalPoints - a.totalPoints ||
@@ -591,6 +712,11 @@ export function computeRankingsPayloadFromCollections(input: {
         rank: idx + 1,
         status: g.status,
       }));
+    const rankedGroups = assignCompetitionRanks(
+      sortedGroups,
+      (g) => g.totalPoints,
+      (g, rank) => ({ ...g, rank })
+    );
     masterGroupScoreboards[containerId] = rankedGroups;
   });
 
@@ -621,26 +747,45 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
 
     const requestUrl = new URL(req.url || '/api/rankings', 'http://localhost');
     const forceFresh = requestUrl.searchParams.get('fresh') === '1';
+    const manualBypass = requestUrl.searchParams.get('manual') === '1';
     const now = Date.now();
 
     if (cachedRankingsPayload) {
       const memAgeMs = now - cachedRankingsComputedAt;
       if (!forceFresh && cachedRankingsExpiresAt > now) {
-        sendCachedRankingsJson(res, cachedRankingsPayload, false);
+        sendCachedRankingsJson(res, cachedRankingsPayload, false, 'MEMORY');
         return;
       }
-      if (forceFresh && memAgeMs < RANKINGS_FRESH_COOLDOWN_MS) {
-        const allowAdminBypass =
-          memAgeMs >= RANKINGS_ADMIN_FRESH_COOLDOWN_MS && (await isVerifiedAdminRequest(req));
-        if (!allowAdminBypass) {
-          sendCachedRankingsJson(res, cachedRankingsPayload, true);
-          return;
+      if (forceFresh) {
+        const withinNonAdminOrAutoCooldown = canServeRankingsWithinCooldown({
+          ageMs: memAgeMs,
+          forceFresh: true,
+          isAdminCaller: false,
+          manualBypass,
+        });
+        if (withinNonAdminOrAutoCooldown) {
+          const allowAdminManualBypass =
+            manualBypass &&
+            !canServeRankingsWithinCooldown({
+              ageMs: memAgeMs,
+              forceFresh: true,
+              isAdminCaller: true,
+              manualBypass: true,
+            }) &&
+            (await isVerifiedAdminRequest(req));
+          if (!allowAdminManualBypass) {
+            sendCachedRankingsJson(res, cachedRankingsPayload, true, 'MEMORY');
+            return;
+          }
         }
       }
     }
 
     // Cold serverless instances read the single materialized snapshot doc first (1 read vs full scan)
-    if (!cachedRankingsPayload || (forceFresh && now - cachedRankingsComputedAt >= RANKINGS_ADMIN_FRESH_COOLDOWN_MS)) {
+    const minCooldownMs = manualBypass
+      ? RANKINGS_ADMIN_FRESH_COOLDOWN_MS
+      : RANKINGS_AUTO_FRESH_COOLDOWN_MS;
+    if (!cachedRankingsPayload || (forceFresh && now - cachedRankingsComputedAt >= minCooldownMs)) {
       const snapshot = await readPersistentRankingsSnapshot(db);
       if (snapshot) {
         const ageMs = now - snapshot.computedAtMs;
@@ -648,10 +793,17 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
           ageMs,
           forceFresh,
           isAdminCaller: false,
+          manualBypass,
         });
         const isAdminBypassAllowed =
           forceFresh &&
-          !canServeRankingsWithinCooldown({ ageMs, forceFresh: true, isAdminCaller: true }) &&
+          manualBypass &&
+          !canServeRankingsWithinCooldown({
+            ageMs,
+            forceFresh: true,
+            isAdminCaller: true,
+            manualBypass: true,
+          }) &&
           (await isVerifiedAdminRequest(req));
         const canServeSnapshot = canServeWithoutAdmin && !isAdminBypassAllowed;
 
@@ -661,7 +813,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         cachedRankingsOrigin = 'SNAPSHOT';
 
         if (canServeSnapshot) {
-          sendCachedRankingsJson(res, snapshot.payload, forceFresh);
+          sendCachedRankingsJson(res, snapshot.payload, forceFresh, 'SNAPSHOT');
           return;
         }
       }
@@ -687,13 +839,13 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
     }
 
     const payload = await inFlightRankingsPromise;
-    sendCachedRankingsJson(res, payload, forceFresh);
+    sendCachedRankingsJson(res, payload, forceFresh, 'COMPUTED');
   } catch (err: any) {
     const kind = classifyAdminFirestoreError(err);
     const reason = sanitizeServerErrorReason(err);
     if (cachedRankingsPayload) {
       console.warn(`[RankingsAPI] Serving stale ${cachedRankingsOrigin || 'CACHED'} rankings (${kind}):`, reason);
-      sendCachedRankingsJson(res, cachedRankingsPayload, true, {
+      sendCachedRankingsJson(res, cachedRankingsPayload, true, 'SNAPSHOT', {
         stale: true,
         staleReason: kind === 'UNKNOWN' ? 'SNAPSHOT' : kind,
         ...(cachedRankingsComputedAt > 0

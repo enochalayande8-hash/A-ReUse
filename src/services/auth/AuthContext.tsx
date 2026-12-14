@@ -5,6 +5,7 @@ import {
   CURRENT_TERMS_VERSION,
   evaluateReturningMemberEligibility,
 } from '../../utils/communityPolicy';
+import { pickEarliestValidIsoDate, toValidIsoTimestamp } from '../../utils/dateUtils';
 import { api, getStoredToken, setStoredToken } from '../api';
 import {
   auth,
@@ -446,7 +447,7 @@ async function resolveUserSession(
 
     const isPrivilegedAdmin = resolvedRole === 'TOP_ADMIN' || resolvedRole === 'ADMIN';
 
-    const bestInitialName =
+    const bestInitialName = (
       [effectiveFullName, existingUser?.fullName, cachedOnboarding?.fullName, fbUser.displayName].find(
         (n) => n && !isGenericDisplayName(n, cleanEmail)
       ) ||
@@ -454,7 +455,8 @@ async function resolveUserSession(
       cachedOnboarding?.fullName ||
       fbUser.displayName ||
       cleanEmail.split('@')[0] ||
-      'Movement Member';
+      'Movement Member'
+    ).trim();
 
     const resolvedMembershipCategory =
       effectiveExtraFields?.membershipCategory ||
@@ -524,7 +526,12 @@ async function resolveUserSession(
       ...(existingUser?.pushNotificationsEnabled !== undefined
         ? { pushNotificationsEnabled: existingUser.pushNotificationsEnabled }
         : {}),
-      createdAt: existingUser?.createdAt || new Date().toISOString(),
+      createdAt:
+        pickEarliestValidIsoDate([
+          existingUser?.createdAt,
+          toValidIsoTimestamp(fbUser?.metadata?.creationTime),
+          cachedProfileRes?.data?.createdAt,
+        ]) || new Date().toISOString(),
       verifiedActionsCount: existingUser?.verifiedActionsCount || 0,
       verifiedPoints: existingUser?.verifiedPoints || 0,
       verifiedReusableBagUses: existingUser?.verifiedReusableBagUses || 0,
@@ -570,7 +577,7 @@ async function resolveUserSession(
         !existingUser.role ||
         isGenericDisplayName(existingUser.fullName, cleanEmail) ||
         Boolean(effectiveExtraFields && (!existingUser.membershipCategory || existingUser.termsAccepted !== true)) ||
-        resolvedUser.fullName !== existingUser.fullName ||
+        (resolvedUser.fullName || '').trim() !== (existingUser.fullName || '').trim() ||
         (resolvedUser.verifiedPoints || 0) > (existingUser.verifiedPoints || 0);
 
       if (needsSaveUser && isSessionCurrent(capturedEpoch, fbUser?.uid)) {

@@ -24,6 +24,7 @@ import {
   processSingleQueuedAction,
   readConnectDraft,
   removeQueuedAction,
+  sanitizeUsersForPublicDirectory,
   saveConnectDraft,
   setCachedCategory,
   shouldFetchCategory,
@@ -269,7 +270,7 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
       allowExpired: true,
     }).catch(() => null);
     if (cachedUsers?.data && cachedUsers.data.length > 0) {
-      setGamechangers(cachedUsers.data);
+      setGamechangers(sanitizeUsersForPublicDirectory(cachedUsers.data));
       if (!(await shouldFetchCategory('registeredUsers'))) {
         return;
       }
@@ -300,7 +301,7 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({
       }
 
       if (list.length > 0 || !cachedUsers?.data?.length) {
-        setGamechangers(list);
+        setGamechangers(sanitizeUsersForPublicDirectory(list));
       }
     } catch (err) {
       console.warn('[ConnectPage] Error loading gamechangers:', err);

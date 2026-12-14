@@ -790,8 +790,14 @@ export const api = {
   getLeaderboard: () =>
     request<{ leaderboard: LeaderboardEntry[] }>('/api/rank'),
 
-  getRankings: (fresh = false) =>
-    request<RankingsResponse>(fresh ? '/api/rankings?fresh=1' : '/api/rankings'),
+  getRankings: (fresh = false, manual = false) =>
+    request<RankingsResponse>(
+      fresh
+        ? manual
+          ? '/api/rankings?fresh=1&manual=1'
+          : '/api/rankings?fresh=1'
+        : '/api/rankings'
+    ),
 
   getCommunityPosts: () =>
     request<{ posts: CommunityPost[] }>('/api/community/posts'),
@@ -1152,5 +1158,17 @@ export const api = {
     }>('/api/admin/system-health', {
       method: 'POST',
       body: JSON.stringify({ action: 'sync-custom-claim', ...payload }),
+    }),
+
+  recoverUserAccounts: () =>
+    request<{
+      success: boolean;
+      updatedCount: number;
+      emailsRecoveredCount: number;
+      datesRecoveredCount: number;
+      recoveredUsers: User[];
+    }>('/api/admin/system-health', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'recover-users' }),
     }),
 };

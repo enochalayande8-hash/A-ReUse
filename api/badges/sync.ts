@@ -16,6 +16,75 @@ import { dispatchVerifiedNotificationPush } from '../_lib/notificationPush.js';
 import { evaluateMissingBadges } from '../_lib/badgeEvaluator.js';
 
 const BADGE_SYNC_COOLDOWN_MS = 15 * 60 * 1000;
+const BADGE_SYNC_MEMORY_TTL_MS = 10 * 60 * 1000;
+const badgeSyncMemoByUid = new Map<string, { atMs: number; payload: Record<string, any> }>();
+
+export function computeBadgeSyncUserPatch(params: {
+  userData: Record<string, any>;
+  mergedBadges: any[];
+  newlyUnlockedCount: number;
+  peerReviewCount: number;
+  communityPostsCount: number;
+  streakCount: number;
+  lastVerifiedActionDate?: string;
+  nowIso: string;
+}): {
+  needsUserUpdate: boolean;
+  updatePayload: Record<string, any> | null;
+  nextStatsSig: string;
+} {
+  const {
+    userData,
+    mergedBadges,
+    newlyUnlockedCount,
+    peerReviewCount,
+    communityPostsCount,
+    streakCount,
+    lastVerifiedActionDate,
+    nowIso,
+  } = params;
+
+  const currentBadgesList = Array.isArray(userData.earnedBadges) ? userData.earnedBadges : [];
+  const currentBadgesCount = currentBadgesList.length;
+  const currentStreak = Number(userData.streakCount || 0);
+  const nextStatsSig = `${Number(userData.verifiedActionsCount || 0)}|${Number(
+    userData.verifiedBagsAvoided || 0
+  )}|${Number(userData.verifiedPoints || 0)}|${mergedBadges.length}`;
+
+  const badgesChanged = newlyUnlockedCount > 0 || mergedBadges.length !== currentBadgesCount;
+  const dateChanged = Boolean(lastVerifiedActionDate && lastVerifiedActionDate !== userData.lastVerifiedActionDate);
+  const needsUserUpdate =
+    badgesChanged ||
+    streakCount !== currentStreak ||
+    dateChanged ||
+    userData.lastBadgeSyncSig !== nextStatsSig ||
+    Number(userData.cachedPeerReviewCount) !== peerReviewCount ||
+    Number(userData.cachedCommunityPostsCount) !== communityPostsCount;
+
+  if (!needsUserUpdate) {
+    return {
+      needsUserUpdate: false,
+      updatePayload: null,
+      nextStatsSig,
+    };
+  }
+
+  const updatePayload: Record<string, any> = {
+    ...(badgesChanged ? { earnedBadges: mergedBadges } : {}),
+    streakCount,
+    lastBadgeSyncAt: nowIso,
+    lastBadgeSyncSig: nextStatsSig,
+    cachedPeerReviewCount: peerReviewCount,
+    cachedCommunityPostsCount: communityPostsCount,
+    ...(dateChanged && lastVerifiedActionDate ? { lastVerifiedActionDate } : {}),
+  };
+
+  return {
+    needsUserUpdate: true,
+    updatePayload,
+    nextStatsSig,
+  };
+}
 
 export default async function handler(req: ApiRequest, res: ApiResponse): Promise<void> {
   if (!allowMethods(req, res, ['POST'])) return;
@@ -24,6 +93,18 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
     const caller = await authenticateRequest(req);
     const body = await readJsonBody<{ force?: boolean }>(req).catch(() => ({ force: false }));
     const forceSync = Boolean(body?.force);
+
+    if (!forceSync) {
+      const mem = badgeSyncMemoByUid.get(caller.uid);
+      if (mem && Date.now() - mem.atMs < BADGE_SYNC_MEMORY_TTL_MS) {
+        sendJson(res, 200, {
+          ...mem.payload,
+          cached: true,
+        });
+        return;
+      }
+    }
+
     const db = getAdminFirestore();
     if (!db || !hasServiceAccountCredentials()) {
       sendJson(res, 503, { error: 'Badge synchronization service is temporarily unavailable.' });
@@ -52,7 +133,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       typeof userData.cachedCommunityPostsCount === 'number';
 
     if (withinCooldown) {
-      sendJson(res, 200, {
+      const cachedResponse = {
         success: true,
         earnedBadges: currentBadgesList,
         newlyUnlocked: [],
@@ -60,7 +141,9 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         communityPostsCount: Number(userData.cachedCommunityPostsCount || 0),
         streakCount: Number(userData.streakCount || userData.verifiedActionsCount || 0),
         cached: true,
-      });
+      };
+      badgeSyncMemoByUid.set(caller.uid, { atMs: Date.now(), payload: cachedResponse });
+      sendJson(res, 200, cachedResponse);
       return;
     }
 
@@ -100,31 +183,18 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       nowIso
     );
 
-    const currentStreak = Number(userData.streakCount || 0);
-    const currentBadgesCount = currentBadgesList.length;
-    const nextStatsSig = `${Number(userData.verifiedActionsCount || 0)}|${Number(
-      userData.verifiedBagsAvoided || 0
-    )}|${Number(userData.verifiedPoints || 0)}|${mergedBadges.length}`;
-    const needsUserUpdate =
-      newlyUnlocked.length > 0 ||
-      mergedBadges.length !== currentBadgesCount ||
-      streakCount !== currentStreak ||
-      Boolean(lastVerifiedActionDate && lastVerifiedActionDate !== userData.lastVerifiedActionDate) ||
-      userData.lastBadgeSyncSig !== nextStatsSig ||
-      Number(userData.cachedPeerReviewCount) !== peerReviewCount ||
-      Number(userData.cachedCommunityPostsCount) !== communityPostsCount ||
-      Date.now() - lastSyncMs >= BADGE_SYNC_COOLDOWN_MS;
+    const { needsUserUpdate, updatePayload } = computeBadgeSyncUserPatch({
+      userData,
+      mergedBadges,
+      newlyUnlockedCount: newlyUnlocked.length,
+      peerReviewCount,
+      communityPostsCount,
+      streakCount,
+      lastVerifiedActionDate,
+      nowIso,
+    });
 
-    if (needsUserUpdate) {
-      const updatePayload: Record<string, any> = {
-        earnedBadges: mergedBadges,
-        streakCount,
-        lastBadgeSyncAt: nowIso,
-        lastBadgeSyncSig: nextStatsSig,
-        cachedPeerReviewCount: peerReviewCount,
-        cachedCommunityPostsCount: communityPostsCount,
-        ...(lastVerifiedActionDate ? { lastVerifiedActionDate } : {}),
-      };
+    if (needsUserUpdate && updatePayload) {
       await userRef.update(updatePayload);
     }
 
@@ -171,14 +241,16 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       }
     }
 
-    sendJson(res, 200, {
+    const responsePayload = {
       success: true,
       earnedBadges: mergedBadges,
       newlyUnlocked,
       peerReviewCount,
       communityPostsCount,
       streakCount,
-    });
+    };
+    badgeSyncMemoByUid.set(caller.uid, { atMs: Date.now(), payload: responsePayload });
+    sendJson(res, 200, responsePayload);
   } catch (err: any) {
     if (err instanceof HttpAuthError) {
       sendJson(res, err.statusCode, { error: err.message });

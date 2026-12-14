@@ -8,6 +8,7 @@ import {
 } from 'firebase/messaging';
 import { doc, setDoc, arrayUnion, arrayRemove, serverTimestamp, deleteDoc } from 'firebase/firestore';
 import { app, db } from './firebaseConfig';
+import { recordFirestoreWriteOrigin } from '../localFirst/observability';
 
 export type PushPermissionStatus = 'granted' | 'denied' | 'default' | 'unsupported';
 
@@ -21,6 +22,8 @@ export type PushRegistrationState =
   | 'SERVER_UNAVAILABLE';
 
 const FCM_TOKEN_STORAGE_KEY = 'agm_fcm_token';
+const FCM_SYNC_META_STORAGE_KEY = 'agm_fcm_synced_meta_v1';
+const PUSH_SYNC_META_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const SW_SCRIPT_PATH = '/firebase-messaging-sw.js';
 const SW_READY_TIMEOUT_MS = 8000;
 
@@ -133,6 +136,65 @@ const setCachedFcmToken = (token: string | null) => {
       localStorage.setItem(FCM_TOKEN_STORAGE_KEY, token);
     } else {
       localStorage.removeItem(FCM_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage limits
+  }
+};
+
+type PersistedPushSyncMap = Record<string, { token: string; syncedAtMs: number }>;
+
+const readPersistedPushSyncMap = (): PersistedPushSyncMap => {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(FCM_SYNC_META_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as PersistedPushSyncMap) : {};
+  } catch {
+    return {};
+  }
+};
+
+const writePersistedPushSyncMap = (next: PersistedPushSyncMap): void => {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(FCM_SYNC_META_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage limits
+  }
+};
+
+export const isPushTokenSyncedRecently = (userId: string, token: string): boolean => {
+  if (!userId || !token) return false;
+  const map = readPersistedPushSyncMap();
+  const entry = map[userId];
+  if (!entry || entry.token !== token) return false;
+  return Date.now() - Number(entry.syncedAtMs || 0) < PUSH_SYNC_META_TTL_MS;
+};
+
+export const markPushTokenSynced = (userId: string, token: string): void => {
+  if (!userId || !token) return;
+  syncedTokenByUser.set(userId, token);
+  const map = readPersistedPushSyncMap();
+  map[userId] = { token, syncedAtMs: Date.now() };
+  writePersistedPushSyncMap(map);
+};
+
+export const clearPushTokenSyncMeta = (userId?: string): void => {
+  if (userId) {
+    syncedTokenByUser.delete(userId);
+    const map = readPersistedPushSyncMap();
+    if (map[userId]) {
+      delete map[userId];
+      writePersistedPushSyncMap(map);
+    }
+    return;
+  }
+  syncedTokenByUser.clear();
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(FCM_SYNC_META_STORAGE_KEY);
     }
   } catch {
     // ignore storage limits
@@ -538,12 +600,13 @@ export const savePushTokenRecord = async (userId: string, token: string): Promis
       { merge: true }
     ),
   ]);
+  recordFirestoreWriteOrigin('pushTokenSave', 2);
 };
 
 export const removePushTokenRecord = async (userId: string, token?: string): Promise<void> => {
   if (!db || !userId) return;
   try {
-    syncedTokenByUser.delete(userId);
+    clearPushTokenSyncMeta(userId);
     if (token) {
       const safeTokenId = `${userId}_${token.slice(-24).replace(/[^a-zA-Z0-9_-]/g, '')}`;
       await Promise.all([
@@ -557,6 +620,7 @@ export const removePushTokenRecord = async (userId: string, token?: string): Pro
           { merge: true }
         ),
       ]);
+      recordFirestoreWriteOrigin('pushTokenRemove', 2);
     } else {
       await setDoc(
         doc(db, 'users', userId),
@@ -565,6 +629,7 @@ export const removePushTokenRecord = async (userId: string, token?: string): Pro
         },
         { merge: true }
       );
+      recordFirestoreWriteOrigin('pushTokenRemove', 1);
     }
   } catch (err) {
     console.warn('[Push] Failed removing token record:', err);
@@ -677,7 +742,8 @@ const obtainFcmToken = async (
 };
 
 export const requestAndRegisterPushNotifications = async (
-  userId: string
+  userId: string,
+  options?: { skipClientWrite?: boolean }
 ): Promise<EnablePushResult> => {
   if (permissionRequestPromise) {
     return permissionRequestPromise;
@@ -751,6 +817,7 @@ export const requestAndRegisterPushNotifications = async (
 
     if (permission !== 'granted') {
       clearStaleCachedToken();
+      if (userId) clearPushTokenSyncMeta(userId);
       lastSwError = null;
       lastFcmError = null;
       notifyDiagnosticsListeners();
@@ -772,22 +839,30 @@ export const requestAndRegisterPushNotifications = async (
     lastSwError = null;
     lastFcmError = null;
 
+    const priorCachedToken = getCachedFcmToken();
+    const hadSyncedMeta = Boolean(userId && readPersistedPushSyncMap()[userId]?.token);
+
     const swReg = await registerMessagingServiceWorker();
     const swReady = Boolean(swReg?.active);
     const { token: fcmToken, error: fcmError } = await obtainFcmToken(swReg);
 
     if (fcmToken && userId) {
-      if (syncedTokenByUser.get(userId) !== fcmToken) {
+      if (!options?.skipClientWrite && !isPushTokenSyncedRecently(userId, fcmToken)) {
         await savePushTokenRecord(userId, fcmToken).catch(() => {});
-        syncedTokenByUser.set(userId, fcmToken);
+        markPushTokenSynced(userId, fcmToken);
       }
-    } else if (!fcmToken && userId && db) {
-      // Do not falsely advertise push enabled when token registration failed
+    } else if (!fcmToken && userId && db && (priorCachedToken || hadSyncedMeta)) {
+      // Do not falsely advertise push enabled when a previously enabled token can no longer be obtained
+      clearPushTokenSyncMeta(userId);
       await setDoc(
         doc(db, 'users', userId),
         { pushNotificationsEnabled: false },
         { merge: true }
-      ).catch(() => {});
+      )
+        .then(() => {
+          recordFirestoreWriteOrigin('pushTokenClear', 1);
+        })
+        .catch(() => {});
     }
 
     const diagnostics = getPushDiagnostics();
@@ -812,15 +887,19 @@ export const requestAndRegisterPushNotifications = async (
   }
 };
 
-export const syncExistingPushRegistration = async (userId: string): Promise<string | null> => {
+export const syncExistingPushRegistration = async (
+  userId: string,
+  options?: { skipClientWrite?: boolean }
+): Promise<string | null> => {
   const permission = getPushPermissionStatus();
   if (permission !== 'granted') {
     clearStaleCachedToken();
+    if (userId) clearPushTokenSyncMeta(userId);
     notifyDiagnosticsListeners();
     return null;
   }
 
-  const syncKey = userId || '__anonymous__';
+  const syncKey = `${userId || '__anonymous__'}_${options?.skipClientWrite ? 'skip' : 'write'}`;
   const existingInFlight = syncInFlightByUser.get(syncKey);
   if (existingInFlight) {
     return existingInFlight;
@@ -842,9 +921,14 @@ export const syncExistingPushRegistration = async (userId: string): Promise<stri
 
     const { token } = await obtainFcmToken(swReg);
     if (token) {
-      if (userId && syncedTokenByUser.get(userId) !== token) {
+      if (
+        !options?.skipClientWrite &&
+        userId &&
+        syncedTokenByUser.get(userId) !== token &&
+        !isPushTokenSyncedRecently(userId, token)
+      ) {
         await savePushTokenRecord(userId, token).catch(() => {});
-        syncedTokenByUser.set(userId, token);
+        markPushTokenSynced(userId, token);
       }
       return token;
     }
@@ -892,7 +976,7 @@ export const refreshPushDiagnosticsAsync = async (
     lastFcmError = null;
   }
 
-  await syncExistingPushRegistration(userId || '');
+  await syncExistingPushRegistration(userId || '', { skipClientWrite: true });
   return getPushDiagnostics();
 };
 
@@ -903,6 +987,7 @@ export const disablePushNotifications = async (userId: string, token?: string): 
     await deleteToken(messaging).catch(() => {});
   }
   clearStaleCachedToken();
+  clearPushTokenSyncMeta(userId);
   notifyDiagnosticsListeners();
   await Promise.allSettled([
     import('../api')
@@ -926,6 +1011,7 @@ export const unregisterDevicePushOnLogout = async (userId?: string): Promise<voi
   const cachedToken = getCachedFcmToken();
   if (!cachedToken) return;
   clearStaleCachedToken();
+  if (userId) clearPushTokenSyncMeta(userId);
   notifyDiagnosticsListeners();
 
   const tasks: Array<Promise<unknown>> = [

@@ -20,7 +20,10 @@ import {
 } from '../services/localFirst';
 import { isOfflineOrNetworkFailure } from '../services/background/BackgroundTasksContext';
 import {
+  isPushTokenSyncedRecently,
+  markPushTokenSynced,
   requestAndRegisterPushNotifications,
+  savePushTokenRecord,
   subscribeForegroundPushMessages,
   getPushPermissionStatus,
   getPushDiagnostics,
@@ -118,21 +121,46 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
     setPushDiagnostics(getPushDiagnostics());
   }, []);
 
+  const syncPushTokenIfNeeded = useCallback(
+    async (userId: string, token: string, forceSync = false) => {
+      if (!forceSync && isPushTokenSyncedRecently(userId, token)) {
+        const statusRes = await api.getPushStatus(false).catch(() => null);
+        if (statusRes && typeof statusRes.serverFcmReady === 'boolean') {
+          setServerPushStatus(statusRes.serverFcmReady, statusRes.serverFcmReason ?? null);
+        }
+        return;
+      }
+
+      const regRes = await api.registerPushToken(token).catch(() => null);
+      if (regRes && regRes.success) {
+        markPushTokenSynced(userId, token);
+        if (typeof regRes.serverFcmReady === 'boolean') {
+          setServerPushStatus(regRes.serverFcmReady, regRes.serverFcmReason ?? null);
+        }
+        return;
+      }
+
+      const savedFallback = await savePushTokenRecord(userId, token)
+        .then(() => true)
+        .catch(() => false);
+      if (savedFallback) {
+        markPushTokenSynced(userId, token);
+      }
+      const statusRes = await api.getPushStatus(forceSync).catch(() => null);
+      if (statusRes && typeof statusRes.serverFcmReady === 'boolean') {
+        setServerPushStatus(statusRes.serverFcmReady, statusRes.serverFcmReason ?? null);
+      }
+    },
+    []
+  );
+
   const refreshFullPushStatus = useCallback(
     async (forceRetry = false) => {
       setIsCheckingPush(true);
       try {
         const updated = await refreshPushDiagnosticsAsync(user?.id, forceRetry);
-        if (updated.fcmToken && isAuthenticated) {
-          const regRes = await api.registerPushToken(updated.fcmToken).catch(() => null);
-          if (regRes && typeof regRes.serverFcmReady === 'boolean') {
-            setServerPushStatus(regRes.serverFcmReady, regRes.serverFcmReason ?? null);
-          } else {
-            const statusRes = await api.getPushStatus(forceRetry).catch(() => null);
-            if (statusRes && typeof statusRes.serverFcmReady === 'boolean') {
-              setServerPushStatus(statusRes.serverFcmReady, statusRes.serverFcmReason ?? null);
-            }
-          }
+        if (updated.fcmToken && user?.id && isAuthenticated) {
+          await syncPushTokenIfNeeded(user.id, updated.fcmToken, forceRetry);
         } else if (isAuthenticated) {
           const statusRes = await api.getPushStatus(forceRetry).catch(() => null);
           if (statusRes && typeof statusRes.serverFcmReady === 'boolean') {
@@ -144,7 +172,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
         setIsCheckingPush(false);
       }
     },
-    [user?.id, isAuthenticated]
+    [user?.id, isAuthenticated, syncPushTokenIfNeeded]
   );
 
   const mergeAndEmitNotifications = useCallback(
@@ -237,7 +265,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
       return;
     }
 
-    if (!force && lastApiNotifLoadAtRef.current > 0 && Date.now() - lastApiNotifLoadAtRef.current < 30_000) {
+    if (!force && (!isDeviceOnline() || (lastApiNotifLoadAtRef.current > 0 && Date.now() - lastApiNotifLoadAtRef.current < 120_000))) {
       return;
     }
 
@@ -366,13 +394,10 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
     })();
 
     if (user?.id && isDeviceOnline()) {
-      syncExistingPushRegistration(user.id)
+      syncExistingPushRegistration(user.id, { skipClientWrite: true })
         .then(async (token) => {
           if (token) {
-            const regRes = await api.registerPushToken(token).catch(() => null);
-            if (regRes && typeof regRes.serverFcmReady === 'boolean') {
-              setServerPushStatus(regRes.serverFcmReady, regRes.serverFcmReason ?? null);
-            }
+            await syncPushTokenIfNeeded(user.id, token, false);
           } else {
             const statusRes = await api.getPushStatus().catch(() => null);
             if (statusRes && typeof statusRes.serverFcmReady === 'boolean') {
@@ -435,10 +460,13 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       if (isOpenRef.current || !isDeviceOnline()) return;
       const now = Date.now();
-      if (now - lastBackgroundSyncAtRef.current >= 180_000) {
-        lastBackgroundSyncAtRef.current = now;
-        void loadNotifications(false);
-      }
+      if (now - lastBackgroundSyncAtRef.current < 180_000) return;
+      lastBackgroundSyncAtRef.current = now;
+      void (async () => {
+        if (await shouldFetchCategory('notifications', { uid: requestUid })) {
+          await loadNotifications(false);
+        }
+      })();
     };
 
     if (typeof window !== 'undefined') {
@@ -484,12 +512,9 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
     setPhoneTestMessage(null);
     setIsCheckingPush(true);
     try {
-      const res = await requestAndRegisterPushNotifications(user?.id || '');
-      if (res.fcmToken && isAuthenticated) {
-        const regRes = await api.registerPushToken(res.fcmToken).catch(() => null);
-        if (regRes && typeof regRes.serverFcmReady === 'boolean') {
-          setServerPushStatus(regRes.serverFcmReady, regRes.serverFcmReason ?? null);
-        }
+      const res = await requestAndRegisterPushNotifications(user?.id || '', { skipClientWrite: true });
+      if (res.fcmToken && user?.id && isAuthenticated) {
+        await syncPushTokenIfNeeded(user.id, res.fcmToken, false);
       } else if (isAuthenticated) {
         const statusRes = await api.getPushStatus(true).catch(() => null);
         if (statusRes && typeof statusRes.serverFcmReady === 'boolean') {

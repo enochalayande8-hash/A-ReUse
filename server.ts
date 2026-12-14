@@ -10,6 +10,7 @@ import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { getMessaging as getAdminMessaging } from 'firebase-admin/messaging';
 import { v2 as cloudinary } from 'cloudinary';
 import { hasServiceAccountCredentials } from './api/_lib/firebaseAdmin.js';
+import { recoverUserAccountRecords } from './api/_lib/userRecovery.js';
 import {
   normalizeProfilePrivacy,
   sanitizeSocialLinks,
@@ -19,6 +20,7 @@ import {
   calculateBagsAvoidedForSubmission,
   normalizeImpactSettings,
 } from './src/utils/impactUtils.js';
+import { assignCompetitionRanks } from './src/utils/rankingUtils.js';
 
 dotenv.config();
 
@@ -3982,24 +3984,28 @@ async function startServer() {
       }
     });
 
-    const verifiedUsers = db.users
-      .filter(u => (u.verifiedPoints || 0) > 0 || (u.verifiedActionsCount || 0) > 0)
-      .sort((a, b) => (b.verifiedPoints || 0) - (a.verifiedPoints || 0))
-      .map((u, index) => ({
-        userId: u.id,
-        userName: u.fullName,
-        position: index + 1,
-        verifiedPoints: u.verifiedPoints || 0,
-        verifiedActionsCount: u.verifiedActionsCount || 0,
-        verifiedBagsAvoided: u.verifiedBagsAvoided || 0,
-        profileImageUrl:
-          u.profileImageUrl ||
-          u.avatarUrl ||
-          postAvatarByUser.get(u.id) ||
-          (u.firebaseUid ? postAvatarByUser.get(u.firebaseUid) : undefined),
-        bio: u.bio,
-        membershipCategory: u.membershipCategory,
-      }));
+    const verifiedUsers = assignCompetitionRanks(
+      db.users
+        .filter(u => (u.verifiedPoints || 0) > 0 || (u.verifiedActionsCount || 0) > 0)
+        .sort((a, b) => (b.verifiedPoints || 0) - (a.verifiedPoints || 0))
+        .map((u) => ({
+          userId: u.id,
+          userName: u.fullName,
+          position: 0,
+          verifiedPoints: u.verifiedPoints || 0,
+          verifiedActionsCount: u.verifiedActionsCount || 0,
+          verifiedBagsAvoided: u.verifiedBagsAvoided || 0,
+          profileImageUrl:
+            u.profileImageUrl ||
+            u.avatarUrl ||
+            postAvatarByUser.get(u.id) ||
+            (u.firebaseUid ? postAvatarByUser.get(u.firebaseUid) : undefined),
+          bio: u.bio,
+          membershipCategory: u.membershipCategory,
+        })),
+      (e) => e.verifiedPoints || 0,
+      (e, position) => ({ ...e, position })
+    );
 
     res.json({ leaderboard: verifiedUsers });
   });
@@ -4020,24 +4026,28 @@ async function startServer() {
       if (u.firebaseUid) userByAnyId.set(u.firebaseUid, u);
     });
 
-    const globalLeaderboard = db.users
-      .filter((u) => (u.verifiedPoints || 0) > 0 || (u.verifiedActionsCount || 0) > 0)
-      .sort((a, b) => (b.verifiedPoints || 0) - (a.verifiedPoints || 0))
-      .map((u, index) => ({
-        userId: u.id,
-        userName: u.fullName,
-        position: index + 1,
-        verifiedPoints: u.verifiedPoints || 0,
-        verifiedActionsCount: u.verifiedActionsCount || 0,
-        verifiedBagsAvoided: u.verifiedBagsAvoided || 0,
-        profileImageUrl:
-          u.profileImageUrl ||
-          u.avatarUrl ||
-          postAvatarByUser.get(u.id) ||
-          (u.firebaseUid ? postAvatarByUser.get(u.firebaseUid) : undefined),
-        bio: u.bio,
-        membershipCategory: u.membershipCategory,
-      }));
+    const globalLeaderboard = assignCompetitionRanks(
+      db.users
+        .filter((u) => (u.verifiedPoints || 0) > 0 || (u.verifiedActionsCount || 0) > 0)
+        .sort((a, b) => (b.verifiedPoints || 0) - (a.verifiedPoints || 0))
+        .map((u) => ({
+          userId: u.id,
+          userName: u.fullName,
+          position: 0,
+          verifiedPoints: u.verifiedPoints || 0,
+          verifiedActionsCount: u.verifiedActionsCount || 0,
+          verifiedBagsAvoided: u.verifiedBagsAvoided || 0,
+          profileImageUrl:
+            u.profileImageUrl ||
+            u.avatarUrl ||
+            postAvatarByUser.get(u.id) ||
+            (u.firebaseUid ? postAvatarByUser.get(u.firebaseUid) : undefined),
+          bio: u.bio,
+          membershipCategory: u.membershipCategory,
+        })),
+      (e) => e.verifiedPoints || 0,
+      (e, position) => ({ ...e, position })
+    );
 
     const challengeLeaderboards: Record<string, any[]> = {};
     const masterChallengeLeaderboards: Record<string, any[]> = {};
@@ -4207,10 +4217,13 @@ async function startServer() {
     });
 
     groupedScores.forEach((byUser, cid) => {
-      const sorted = Array.from(byUser.values())
-        .filter((e) => e.challengePoints > 0 || e.approvedActionsCount > 0)
-        .sort((a, b) => b.challengePoints - a.challengePoints || b.approvedActionsCount - a.approvedActionsCount)
-        .map((e, i) => ({ ...e, position: i + 1 }));
+      const sorted = assignCompetitionRanks(
+        Array.from(byUser.values())
+          .filter((e) => e.challengePoints > 0 || e.approvedActionsCount > 0)
+          .sort((a, b) => b.challengePoints - a.challengePoints || b.approvedActionsCount - a.approvedActionsCount),
+        (e) => e.challengePoints || 0,
+        (e, position) => ({ ...e, position })
+      );
       if (masterChallengeIds.has(cid)) {
         masterChallengeLeaderboards[cid] = sorted;
       } else {
@@ -4219,31 +4232,38 @@ async function startServer() {
     });
 
     masterRollupScores.forEach((byUser, containerId) => {
-      masterChallengeLeaderboards[containerId] = Array.from(byUser.values())
-        .filter((e) => e.challengePoints > 0 || e.approvedActionsCount > 0)
-        .sort((a, b) => b.challengePoints - a.challengePoints || b.approvedActionsCount - a.approvedActionsCount)
-        .map((e, i) => ({ ...e, position: i + 1 }));
+      masterChallengeLeaderboards[containerId] = assignCompetitionRanks(
+        Array.from(byUser.values())
+          .filter((e) => e.challengePoints > 0 || e.approvedActionsCount > 0)
+          .sort((a, b) => b.challengePoints - a.challengePoints || b.approvedActionsCount - a.approvedActionsCount),
+        (e) => e.challengePoints || 0,
+        (e, position) => ({ ...e, position })
+      );
     });
 
     groupAggregateByContainer.forEach((byGroup, containerId) => {
-      masterGroupScoreboards[containerId] = Array.from(byGroup.values())
-        .sort(
-          (a, b) =>
-            b.totalPoints - a.totalPoints ||
-            b.approvedSubmissionsCount - a.approvedSubmissionsCount ||
-            b.bagsAvoided - a.bagsAvoided ||
-            a.groupName.localeCompare(b.groupName)
-        )
-        .map((g, idx) => ({
-          groupRecordId: g.groupRecordId,
-          groupName: g.groupName,
-          totalPoints: Number(g.totalPoints.toFixed(2)),
-          approvedSubmissionsCount: g.approvedSubmissionsCount,
-          participatingMembersCount: g.memberIds.size,
-          bagsAvoided: g.bagsAvoided,
-          rank: idx + 1,
-          status: g.status,
-        }));
+      masterGroupScoreboards[containerId] = assignCompetitionRanks(
+        Array.from(byGroup.values())
+          .sort(
+            (a, b) =>
+              b.totalPoints - a.totalPoints ||
+              b.approvedSubmissionsCount - a.approvedSubmissionsCount ||
+              b.bagsAvoided - a.bagsAvoided ||
+              a.groupName.localeCompare(b.groupName)
+          )
+          .map((g) => ({
+            groupRecordId: g.groupRecordId,
+            groupName: g.groupName,
+            totalPoints: Number(g.totalPoints.toFixed(2)),
+            approvedSubmissionsCount: g.approvedSubmissionsCount,
+            participatingMembersCount: g.memberIds.size,
+            bagsAvoided: g.bagsAvoided,
+            rank: 0,
+            status: g.status,
+          })),
+        (g) => g.totalPoints || 0,
+        (g, rank) => ({ ...g, rank })
+      );
     });
 
     const participantCounts: Record<string, number> = {};
@@ -5624,6 +5644,39 @@ async function startServer() {
       if (!isActiveAdminRole) {
         return res.status(403).json({ error: 'Administrator clearance is required to view system health.' });
       }
+      if ((req.method || 'GET').toUpperCase() === 'POST') {
+        if (!isTopAdminRole) {
+          return res.status(403).json({ error: 'Only Top Admin can perform system health maintenance actions.' });
+        }
+        const action = (req.body as any)?.action;
+        if (action === 'recover-users') {
+          const recovery = recoverUserAccountRecords({
+            users: db.users as any,
+            authUsers: [],
+            admins: db.admins as any,
+            submissions: db.submissions as any,
+            communityPosts: db.communityPosts as any,
+          });
+          if (recovery.patches.length > 0) {
+            const byId = new Map(db.users.map((u) => [u.id, u]));
+            for (const patch of recovery.patches) {
+              const target = byId.get(patch.docId);
+              if (target) {
+                Object.assign(target, patch.updates);
+              }
+            }
+            saveDatabase(db);
+          }
+          return res.json({
+            success: true,
+            updatedCount: recovery.patches.length,
+            emailsRecoveredCount: recovery.emailsRecoveredCount,
+            datesRecoveredCount: recovery.datesRecoveredCount,
+            recoveredUsers: recovery.recoveredUsers,
+          });
+        }
+        return res.status(400).json({ error: 'Unsupported system health action.' });
+      }
       const mod = await import('./api/admin/system-health.js');
       const payload = await mod.buildSystemHealthPayload({
         role: isTopAdminRole ? 'TOP_ADMIN' : 'ADMIN',
@@ -5636,7 +5689,9 @@ async function startServer() {
   };
 
   app.get('/api/admin/system-health', handleExpressSystemHealth);
+  app.post('/api/admin/system-health', handleExpressSystemHealth);
   app.get('/api/system-health', handleExpressSystemHealth);
+  app.post('/api/system-health', handleExpressSystemHealth);
 
   // Health check
   app.get('/api/health', (req, res) => {

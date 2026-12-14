@@ -74,6 +74,7 @@ import {
 } from 'lucide-react';
 
 interface AdminReviewPageProps {
+  isActive?: boolean;
   challenges?: Challenge[];
   pendingPeerReviewsCount?: number;
   onNavigateToPeerReview?: () => void;
@@ -82,6 +83,7 @@ interface AdminReviewPageProps {
 }
 
 export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
+  isActive = true,
   challenges: propChallenges = [],
   pendingPeerReviewsCount = 0,
   onNavigateToPeerReview,
@@ -89,6 +91,7 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
   onChallengesUpdated,
 }) => {
   const { user, isAdmin } = useAuth();
+  const hasLoadedInitialRef = useRef<string>('');
   const [adminTab, setAdminTab] = useState<'reviews' | 'challenges' | 'health'>('reviews');
   const [allSubmissions, setAllSubmissions] = useState<ProofSubmission[]>([]);
   const [challengesList, setChallengesList] = useState<Challenge[]>(propChallenges);
@@ -373,18 +376,27 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
   };
 
   useEffect(() => {
+    if (!isAdmin || !user?.id) {
+      hasLoadedInitialRef.current = '';
+      return;
+    }
+    if (!isActive) return;
+    if (hasLoadedInitialRef.current === user.id) return;
+    hasLoadedInitialRef.current = user.id;
     void fetchSubmissions(false);
-  }, [fetchSubmissions]);
+  }, [isActive, isAdmin, user?.id, fetchSubmissions]);
 
   useEffect(() => {
     if (!isAdmin) return;
     return registerReconnectHandler(() => {
-      void fetchSubmissions(true);
+      if (isActive) {
+        void fetchSubmissions(false);
+      }
     });
-  }, [isAdmin, fetchSubmissions]);
+  }, [isAdmin, isActive, fetchSubmissions]);
 
   useEffect(() => {
-    if (!isAdmin || !isDeviceOnline()) return;
+    if (!isActive || !isAdmin || !isDeviceOnline()) return;
     const saved = readSafeJson<{ checkedAt?: number }>('areuse_admin_fallback_sweep_v1');
     const lastCheckedAt = typeof saved?.checkedAt === 'number' ? saved.checkedAt : 0;
     if (Date.now() - lastCheckedAt < 15 * 60 * 1000) return;
@@ -401,11 +413,11 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
           (res?.releasedSubmissionIds?.length || 0) > 0 ||
           (res?.fallbackFinalizedIds?.length || 0) > 0
         ) {
-          void fetchSubmissions(true);
+          void fetchSubmissions(false);
         }
       })
       .catch(() => {});
-  }, [isAdmin, fetchSubmissions]);
+  }, [isActive, isAdmin, fetchSubmissions]);
 
   const loadSanitizedSystemHealth = useCallback(async () => {
     if (!isAdmin) return;

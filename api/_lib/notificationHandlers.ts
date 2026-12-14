@@ -49,6 +49,56 @@ export async function handlePushStatus(req: ApiRequest, res: ApiResponse): Promi
   }
 }
 
+export const PUSH_TOKEN_REFRESH_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function evaluatePushTokenRegistrationWrites(params: {
+  existingTokenData?: Record<string, any> | null;
+  existingUserData?: Record<string, any> | null;
+  callerUid: string;
+  rawToken: string;
+  platform: string;
+  nowMs?: number;
+  maxTokenRefreshAgeMs?: number;
+}): {
+  conflictOwner: boolean;
+  writeTokenDoc: boolean;
+  writeUserDoc: boolean;
+} {
+  const {
+    existingTokenData,
+    existingUserData,
+    callerUid,
+    rawToken,
+    platform,
+    nowMs = Date.now(),
+    maxTokenRefreshAgeMs = PUSH_TOKEN_REFRESH_INTERVAL_MS,
+  } = params;
+
+  if (existingTokenData && existingTokenData.userId && existingTokenData.userId !== callerUid) {
+    return { conflictOwner: true, writeTokenDoc: false, writeUserDoc: false };
+  }
+
+  const tokenUpdatedMs = Date.parse(String(existingTokenData?.updatedAt || '')) || 0;
+  const writeTokenDoc =
+    !existingTokenData ||
+    existingTokenData.userId !== callerUid ||
+    existingTokenData.token !== rawToken ||
+    existingTokenData.platform !== platform ||
+    !tokenUpdatedMs ||
+    nowMs - tokenUpdatedMs >= maxTokenRefreshAgeMs;
+
+  const existingTokens = Array.isArray(existingUserData?.fcmTokens) ? existingUserData.fcmTokens : [];
+  const hasTokenInUserDoc = existingTokens.includes(rawToken);
+  const pushEnabledInUserDoc = existingUserData?.pushNotificationsEnabled === true;
+  const writeUserDoc = !existingUserData || !hasTokenInUserDoc || !pushEnabledInUserDoc;
+
+  return {
+    conflictOwner: false,
+    writeTokenDoc,
+    writeUserDoc,
+  };
+}
+
 export async function handleRegisterToken(req: ApiRequest, res: ApiResponse): Promise<void> {
   if (!allowMethods(req, res, ['POST'])) {
     return;
@@ -73,7 +123,8 @@ export async function handleRegisterToken(req: ApiRequest, res: ApiResponse): Pr
     }
 
     const tokenDocId = buildPushTokenDocId(caller.uid, rawToken);
-    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
     const userAgentHeader = req.headers['user-agent'];
     const platform =
       typeof userAgentHeader === 'string' && userAgentHeader.trim()
@@ -81,38 +132,61 @@ export async function handleRegisterToken(req: ApiRequest, res: ApiResponse): Pr
         : 'web';
 
     const tokenRef = adminDb.collection('pushTokens').doc(tokenDocId);
-    const existingTokenSnap = await tokenRef.get();
-    if (existingTokenSnap.exists && existingTokenSnap.data()?.userId !== caller.uid) {
+    const userRef = adminDb.collection('users').doc(caller.uid);
+    const [existingTokenSnap, existingUserSnap] = await Promise.all([tokenRef.get(), userRef.get()]);
+
+    const decision = evaluatePushTokenRegistrationWrites({
+      existingTokenData: existingTokenSnap.exists ? (existingTokenSnap.data() as Record<string, any>) : null,
+      existingUserData: existingUserSnap.exists ? (existingUserSnap.data() as Record<string, any>) : null,
+      callerUid: caller.uid,
+      rawToken,
+      platform,
+      nowMs,
+    });
+
+    if (decision.conflictOwner) {
       sendJson(res, 403, { error: 'Forbidden. Token record belongs to another user.' });
       return;
     }
 
-    await Promise.all([
-      tokenRef.set(
-        {
-          id: tokenDocId,
-          userId: caller.uid,
-          token: rawToken,
-          platform,
-          updatedAt: nowIso,
-          serverUpdatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      ),
-      adminDb.collection('users').doc(caller.uid).set(
-        {
-          fcmTokens: FieldValue.arrayUnion(rawToken),
-          pushNotificationsEnabled: true,
-          updatedAt: nowIso,
-        },
-        { merge: true }
-      ),
-    ]);
+    const pendingWrites: Promise<unknown>[] = [];
+    if (decision.writeTokenDoc) {
+      pendingWrites.push(
+        tokenRef.set(
+          {
+            id: tokenDocId,
+            userId: caller.uid,
+            token: rawToken,
+            platform,
+            updatedAt: nowIso,
+            serverUpdatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        )
+      );
+    }
+    if (decision.writeUserDoc) {
+      pendingWrites.push(
+        userRef.set(
+          {
+            fcmTokens: FieldValue.arrayUnion(rawToken),
+            pushNotificationsEnabled: true,
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        )
+      );
+    }
+
+    if (pendingWrites.length > 0) {
+      await Promise.all(pendingWrites);
+    }
 
     const fcmStatus = await checkServerFcmPermissionAsync(false);
 
     sendJson(res, 200, {
       success: true,
+      unchanged: pendingWrites.length === 0,
       serverFcmReady: fcmStatus.available,
       ...(fcmStatus.reason ? { serverFcmReason: fcmStatus.reason } : {}),
       message: fcmStatus.available

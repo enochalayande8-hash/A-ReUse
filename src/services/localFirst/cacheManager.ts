@@ -94,7 +94,7 @@ export const CACHE_POLICIES: Record<CacheCategory, CategoryPolicy> = {
   connectPostsPage1: { store: 'publicCache', softTtlMs: 10 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'normal', version: 1 },
   postComments: { store: 'publicCache', softTtlMs: 10 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'low', version: 1 },
   publicUserProfiles: { store: 'publicCache', softTtlMs: 30 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'low', version: 1 },
-  registeredUsers: { store: 'publicCache', softTtlMs: 30 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'low', version: 1 },
+  registeredUsers: { store: 'publicCache', softTtlMs: 30 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'low', version: 2 },
 
   profileDisplay: { store: 'userCache', softTtlMs: 10 * MINUTE, maxRetentionMs: 14 * DAY, priority: 'critical', version: 1 },
   userProfile: { store: 'userCache', softTtlMs: 15 * MINUTE, maxRetentionMs: 7 * DAY, priority: 'critical', version: 1 },
@@ -215,13 +215,36 @@ function sanitizeUserForPublicProfileCache(user: Partial<User>): Partial<User> {
   };
 }
 
+function sanitizeRegisteredUserForCache(user: User): User {
+  return {
+    ...user,
+    profileImageUrl: sanitizeMediaUrl(user.profileImageUrl),
+    avatarUrl: sanitizeMediaUrl(user.avatarUrl),
+  };
+}
+
+export function sanitizeUsersForPublicDirectory(users: User[]): User[] {
+  return (users || []).map((u) => ({
+    ...(sanitizeUserForPublicProfileCache(u) as User),
+    email: '',
+    accountStatus: u.accountStatus || 'ACTIVE',
+    createdAt: u.createdAt || '',
+    verifiedActionsCount: Number(u.verifiedActionsCount) || 0,
+    verifiedPoints: Number(u.verifiedPoints) || 0,
+    verifiedReusableBagUses: Number(u.verifiedReusableBagUses) || 0,
+    verifiedBagsAvoided: Number(u.verifiedBagsAvoided) || 0,
+    verifiedCo2eAvoidedGramsMin: Number(u.verifiedCo2eAvoidedGramsMin) || 0,
+    verifiedCo2eAvoidedGramsMax: Number(u.verifiedCo2eAvoidedGramsMax) || 0,
+  }));
+}
+
 function sanitizeCategoryData<T>(category: CacheCategory, data: T): T {
   if (data === null || data === undefined) return data;
   if (category === 'publicUserProfiles' && typeof data === 'object') {
     return sanitizeUserForPublicProfileCache(data as Partial<User>) as T;
   }
   if (category === 'registeredUsers' && Array.isArray(data)) {
-    return (data as User[]).slice(0, 350).map((u) => sanitizeUserForPublicProfileCache(u)) as T;
+    return (data as User[]).slice(0, 350).map((u) => sanitizeRegisteredUserForCache(u)) as T;
   }
   if (category === 'userProfile' && typeof data === 'object') {
     const u = data as Partial<User>;
