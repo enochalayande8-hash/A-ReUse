@@ -1454,23 +1454,56 @@ export async function reconcileUserStatsFromFirestore(
   }
 }
 
+export interface ReconcileAndRecoverRosterOutcome {
+  users: User[];
+  submissions: ProofSubmission[];
+  repairedCount: number;
+  emailsRecoveredCount: number;
+  datesRecoveredCount: number;
+  createdUsersCount: number;
+}
+
 /**
- * Admin-authorized batch repair: restores cleared verified stats & wiped profile fields
- * across all user documents in Firestore from authoritative approved submissions & posts.
+ * Admin-authorized batch repair: restores cleared verified stats, missing emails,
+ * earliest valid creation dates, roles, and wiped profile fields across all user
+ * documents in Firestore from authoritative approved submissions, pointsLedger,
+ * communityPosts, masterChallengeRegistrations, and admins.
  */
-export async function reconcileAllUsersFromSubmissionsInFirestore(): Promise<number> {
-  if (!db || !auth?.currentUser) return 0;
+export async function reconcileAndRecoverUsersInFirestore(options?: {
+  isTopAdmin?: boolean;
+}): Promise<ReconcileAndRecoverRosterOutcome> {
+  if (!db || !auth?.currentUser) {
+    return {
+      users: [],
+      submissions: [],
+      repairedCount: 0,
+      emailsRecoveredCount: 0,
+      datesRecoveredCount: 0,
+      createdUsersCount: 0,
+    };
+  }
   try {
-    const [settings, userDocs, subDocs, ledgerDocs, postDocs, challengesList, adminsSnap] =
-      await Promise.all([
-        fetchImpactSettingsFromFirestore(),
-        fetchQueryDocsPaginated(collection(db, 'users'), 300, 3000).catch(() => []),
-        fetchQueryDocsPaginated(collection(db, 'submissions'), 400, 6000).catch(() => []),
-        fetchQueryDocsPaginated(collection(db, 'pointsLedger'), 400, 6000).catch(() => []),
-        fetchQueryDocsPaginated(collection(db, 'communityPosts'), 200, 1500).catch(() => []),
-        fetchChallengesFromFirestore().catch(() => [] as Challenge[]),
-        getDocs(query(collection(db, 'admins'), limit(200))).catch(() => ({ docs: [] })),
-      ]);
+    const [
+      settings,
+      userDocs,
+      subDocs,
+      ledgerDocs,
+      postDocs,
+      regDocs,
+      challengesList,
+      adminsSnap,
+    ] = await Promise.all([
+      fetchImpactSettingsFromFirestore(),
+      fetchQueryDocsPaginated(collection(db, 'users'), 300, 3000).catch(() => []),
+      fetchQueryDocsPaginated(collection(db, 'submissions'), 400, 6000).catch(() => []),
+      fetchQueryDocsPaginated(collection(db, 'pointsLedger'), 400, 6000).catch(() => []),
+      fetchQueryDocsPaginated(collection(db, 'communityPosts'), 200, 1500).catch(() => []),
+      fetchQueryDocsPaginated(collection(db, 'masterChallengeRegistrations'), 400, 3000).catch(
+        () => []
+      ),
+      fetchChallengesFromFirestore().catch(() => [] as Challenge[]),
+      getDocs(query(collection(db, 'admins'), limit(200))).catch(() => ({ docs: [] })),
+    ]);
 
     recordFirestoreReadOrigin(
       'reconcileAllUsers',
@@ -1478,6 +1511,7 @@ export async function reconcileAllUsersFromSubmissionsInFirestore(): Promise<num
         subDocs.length +
         ledgerDocs.length +
         postDocs.length +
+        regDocs.length +
         (adminsSnap.docs?.length || 0),
       true
     );
@@ -1490,28 +1524,74 @@ export async function reconcileAllUsersFromSubmissionsInFirestore(): Promise<num
     const subs = subDocs.map((d) => ({ id: d.id, ...d.data() } as ProofSubmission));
     const ledgerTxs = ledgerDocs.map((d) => ({ id: d.id, ...d.data() } as PointsTransaction));
     const posts = postDocs.map((d) => d.data() as CommunityPost);
+    const registrations = regDocs.map((d) => d.data() as MasterChallengeRegistration);
+
     const adminMap = new Map<string, string>();
+    const adminMetaById = new Map<
+      string,
+      { email?: string; name?: string; createdAt?: string; role?: 'TOP_ADMIN' | 'ADMIN'; status?: string }
+    >();
+    const adminMetaByEmail = new Map<
+      string,
+      { userId?: string; email?: string; name?: string; createdAt?: string; role?: 'TOP_ADMIN' | 'ADMIN'; status?: string }
+    >();
     (adminsSnap.docs || []).forEach((d) => {
       const a = d.data() as AdminUserRecord;
+      const cleanAdmEmail = (a.email || '').toLowerCase().trim();
+      const createdIso = toValidIsoTimestamp(a.createdAt);
       if (a.name && a.userId) adminMap.set(a.userId, a.name);
-      if (a.name && a.email) adminMap.set(a.email.toLowerCase().trim(), a.name);
+      if (a.name && cleanAdmEmail) adminMap.set(cleanAdmEmail, a.name);
+      const roleVal = a.role === 'TOP_ADMIN' || a.role === 'ADMIN' ? a.role : undefined;
+      if (a.userId) {
+        adminMetaById.set(a.userId, {
+          email: cleanAdmEmail || undefined,
+          name: a.name || undefined,
+          createdAt: createdIso,
+          role: roleVal,
+          status: a.status,
+        });
+      }
+      if (cleanAdmEmail) {
+        adminMetaByEmail.set(cleanAdmEmail, {
+          userId: a.userId || undefined,
+          email: cleanAdmEmail,
+          name: a.name || undefined,
+          createdAt: createdIso,
+          role: roleVal,
+          status: a.status,
+        });
+      }
     });
 
+    const authUserUid = auth.currentUser?.uid || '';
+    const authUserEmail = (auth.currentUser?.email || '').toLowerCase().trim();
+    const authUserCreatedIso = toValidIsoTimestamp(auth.currentUser?.metadata?.creationTime);
+
     let repairedCount = 0;
+    let emailsRecoveredCount = 0;
+    let datesRecoveredCount = 0;
+    let createdUsersCount = 0;
 
-    for (const uDoc of userDocs) {
-      const u = { id: uDoc.id, ...uDoc.data() } as User;
-      const cleanEmail = (u.email || '').toLowerCase().trim();
-      const ids = new Set([u.id, u.firebaseUid].filter(Boolean));
+    const repairedUsers: User[] = [];
+    const knownIdentityIds = new Set<string>();
+    const knownEmails = new Set<string>();
 
+    const computeStatsAndProfileForIdentity = (
+      baseUser: Partial<User> & { id: string },
+      candidateIds: Set<string>,
+      candidateEmail: string
+    ) => {
       const userSubs = subs.filter(
-        (s) => ids.has(s.userId) || (cleanEmail && (s.userEmail || '').toLowerCase().trim() === cleanEmail)
+        (s) =>
+          candidateIds.has(s.userId) ||
+          (candidateEmail && (s.userEmail || '').toLowerCase().trim() === candidateEmail)
       );
       const approved = userSubs.filter((s) => s.status === 'APPROVED');
-      const userPosts = posts.filter((p) => ids.has(p.userId));
+      const userPosts = posts.filter((p) => candidateIds.has(p.userId));
+      const userRegs = registrations.filter((r) => candidateIds.has(r.userId));
       const userLedgerNet = Number(
         ledgerTxs
-          .filter((tx) => ids.has(tx.userId))
+          .filter((tx) => candidateIds.has(tx.userId))
           .reduce((sum, tx) => sum + Number(tx.pointsDelta ?? tx.deltaPoints ?? 0), 0)
           .toFixed(2)
       );
@@ -1554,60 +1634,262 @@ export async function reconcileAllUsersFromSubmissionsInFirestore(): Promise<num
       calcPoints = Number(calcPoints.toFixed(2));
       const authoritativePoints = Math.max(calcPoints, userLedgerNet > 0 ? userLedgerNet : 0);
 
-      const updates: Record<string, any> = {};
+      const adminMeta =
+        adminMetaById.get(baseUser.id) ||
+        (baseUser.firebaseUid ? adminMetaById.get(baseUser.firebaseUid) : undefined) ||
+        (candidateEmail ? adminMetaByEmail.get(candidateEmail) : undefined);
 
-      if (authoritativePoints > (Number(u.verifiedPoints) || 0)) {
-        updates.verifiedPoints = authoritativePoints;
-      }
-      if (calcActions > (Number(u.verifiedActionsCount) || 0)) updates.verifiedActionsCount = calcActions;
-      if (calcReusable > (Number(u.verifiedReusableBagUses) || 0)) updates.verifiedReusableBagUses = calcReusable;
-      if (calcBags > (Number(u.verifiedBagsAvoided) || 0)) updates.verifiedBagsAvoided = calcBags;
-      if (calcCo2Min > (Number(u.verifiedCo2eAvoidedGramsMin) || 0)) updates.verifiedCo2eAvoidedGramsMin = calcCo2Min;
-      if (calcCo2Max > (Number(u.verifiedCo2eAvoidedGramsMax) || 0)) updates.verifiedCo2eAvoidedGramsMax = calcCo2Max;
+      const recoveredEmail =
+        candidateEmail ||
+        adminMeta?.email ||
+        userSubs
+          .map((s) => (s.userEmail || '').toLowerCase().trim())
+          .find((e) => Boolean(e)) ||
+        (authUserUid && candidateIds.has(authUserUid) ? authUserEmail : '') ||
+        '';
 
-      if (isGenericDisplayName(u.fullName, cleanEmail)) {
+      const existingCreatedMs = parseValidIsoTimestamp(baseUser.createdAt);
+      const earliestCreatedIso = pickEarliestValidIsoDate([
+        baseUser.createdAt,
+        baseUser.termsAcceptedAt,
+        adminMeta?.createdAt,
+        ...(authUserUid && candidateIds.has(authUserUid) ? [authUserCreatedIso] : []),
+        ...userSubs.map((s) => s.submittedAt || (s as any).createdAt),
+        ...userPosts.map((p) => p.createdAt),
+        ...userRegs.map((r) => r.registeredAt),
+      ]);
+      const earliestCreatedMs = earliestCreatedIso ? Date.parse(earliestCreatedIso) : null;
+
+      let resolvedName = typeof baseUser.fullName === 'string' ? baseUser.fullName.trim() : '';
+      if (isGenericDisplayName(resolvedName, recoveredEmail)) {
         const bestName = [
-          userSubs.find((s) => !isGenericDisplayName(s.userName, cleanEmail))?.userName,
-          userPosts.find((p) => !isGenericDisplayName(p.userName, cleanEmail))?.userName,
-          adminMap.get(u.id),
-          cleanEmail ? adminMap.get(cleanEmail) : undefined,
-        ].find((n) => n && !isGenericDisplayName(n, cleanEmail));
-        if (bestName) updates.fullName = bestName.trim().slice(0, 100);
-      }
-
-      if (!u.profileImageUrl && !u.avatarUrl) {
-        const postImg = userPosts.find((p) => p.userProfileImageUrl || p.userAvatarUrl);
-        if (postImg?.userProfileImageUrl || postImg?.userAvatarUrl) {
-          updates.profileImageUrl = postImg.userProfileImageUrl || postImg.userAvatarUrl;
+          userSubs.find((s) => !isGenericDisplayName(s.userName, recoveredEmail))?.userName,
+          userPosts.find((p) => !isGenericDisplayName(p.userName, recoveredEmail))?.userName,
+          adminMap.get(baseUser.id),
+          recoveredEmail ? adminMap.get(recoveredEmail) : undefined,
+        ].find((n) => n && !isGenericDisplayName(n, recoveredEmail));
+        if (bestName) {
+          resolvedName = bestName.trim().slice(0, 100);
+        } else if (!resolvedName) {
+          resolvedName = (recoveredEmail ? recoveredEmail.split('@')[0] : 'Movement Member').slice(0, 100);
         }
       }
 
-      if (!u.membershipCategory) {
-        const postCat = userPosts.find((p) => p.userMembershipCategory)?.userMembershipCategory;
-        if (postCat) updates.membershipCategory = postCat;
+      const postImg = userPosts.find((p) => p.userProfileImageUrl || p.userAvatarUrl);
+      const candidateImg = sanitizePublicRankingAvatar(
+        postImg?.userProfileImageUrl ||
+          postImg?.userAvatarUrl ||
+          userSubs.find((s) => s.userProfileImageUrl)?.userProfileImageUrl
+      );
+
+      const candidateCat = [
+        baseUser.membershipCategory,
+        userPosts.find((p) => p.userMembershipCategory)?.userMembershipCategory,
+        (userSubs.find((s) => (s as any).userMembershipCategory) as any)?.userMembershipCategory,
+      ].find((c) => typeof c === 'string' && VALID_MEMBERSHIP_CATEGORY_SET.has(c)) as
+        | User['membershipCategory']
+        | undefined;
+
+      const resolvedRole: User['role'] =
+        baseUser.role === 'TOP_ADMIN' || baseUser.role === 'ADMIN' || baseUser.role === 'REGISTERED_USER'
+          ? baseUser.role
+          : adminMeta?.status === 'ACTIVE' && adminMeta.role
+          ? adminMeta.role
+          : 'REGISTERED_USER';
+
+      return {
+        userSubs,
+        authoritativePoints,
+        calcActions,
+        calcReusable,
+        calcBags,
+        calcCo2Min,
+        calcCo2Max,
+        recoveredEmail,
+        earliestCreatedIso,
+        earliestCreatedMs,
+        existingCreatedMs,
+        resolvedName,
+        candidateImg,
+        candidateCat,
+        resolvedRole,
+      };
+    };
+
+    for (const uDoc of userDocs) {
+      const u = { id: uDoc.id, ...uDoc.data() } as User;
+      const existingEmail = (u.email || '').toLowerCase().trim();
+      const ids = new Set([u.id, u.firebaseUid].filter(Boolean) as string[]);
+      ids.forEach((idVal) => knownIdentityIds.add(idVal));
+      if (existingEmail) knownEmails.add(existingEmail);
+
+      const meta = computeStatsAndProfileForIdentity(u, ids, existingEmail);
+      if (meta.recoveredEmail) knownEmails.add(meta.recoveredEmail);
+
+      const updates: Record<string, any> = {};
+      if (meta.authoritativePoints > (Number(u.verifiedPoints) || 0)) {
+        updates.verifiedPoints = meta.authoritativePoints;
       }
+      if (meta.calcActions > (Number(u.verifiedActionsCount) || 0)) {
+        updates.verifiedActionsCount = meta.calcActions;
+      }
+      if (meta.calcReusable > (Number(u.verifiedReusableBagUses) || 0)) {
+        updates.verifiedReusableBagUses = meta.calcReusable;
+      }
+      if (meta.calcBags > (Number(u.verifiedBagsAvoided) || 0)) {
+        updates.verifiedBagsAvoided = meta.calcBags;
+      }
+      if (meta.calcCo2Min > (Number(u.verifiedCo2eAvoidedGramsMin) || 0)) {
+        updates.verifiedCo2eAvoidedGramsMin = meta.calcCo2Min;
+      }
+      if (meta.calcCo2Max > (Number(u.verifiedCo2eAvoidedGramsMax) || 0)) {
+        updates.verifiedCo2eAvoidedGramsMax = meta.calcCo2Max;
+      }
+
+      if (isGenericDisplayName(u.fullName, meta.recoveredEmail) && meta.resolvedName && meta.resolvedName !== u.fullName) {
+        updates.fullName = meta.resolvedName.slice(0, 100);
+      }
+
+      if (!u.profileImageUrl && !u.avatarUrl && meta.candidateImg) {
+        updates.profileImageUrl = meta.candidateImg;
+      }
+
+      if (!u.membershipCategory && meta.candidateCat) {
+        updates.membershipCategory = meta.candidateCat;
+      }
+
+      if (options?.isTopAdmin) {
+        if (!existingEmail && meta.recoveredEmail && meta.recoveredEmail.length <= 120) {
+          updates.email = meta.recoveredEmail;
+          emailsRecoveredCount += 1;
+        }
+        if (
+          meta.earliestCreatedIso &&
+          (meta.existingCreatedMs === null ||
+            (meta.earliestCreatedMs !== null && meta.earliestCreatedMs < meta.existingCreatedMs - 60_000))
+        ) {
+          updates.createdAt = meta.earliestCreatedIso;
+          datesRecoveredCount += 1;
+        }
+        if (!u.role || (u.role !== 'TOP_ADMIN' && u.role !== 'ADMIN' && u.role !== 'REGISTERED_USER')) {
+          updates.role = meta.resolvedRole;
+        }
+        if (!u.accountStatus) {
+          updates.accountStatus = 'ACTIVE';
+        }
+      }
+
+      const nextUser: User = {
+        ...u,
+        ...updates,
+        email: (updates.email ?? existingEmail) || '',
+        createdAt: updates.createdAt || toValidIsoTimestamp(u.createdAt) || toValidIsoTimestamp(u.termsAcceptedAt) || '',
+      };
 
       if (Object.keys(updates).length > 0) {
         updates.updatedAt = new Date().toISOString();
-        await updateDoc(uDoc.ref, updates)
-          .then(() => {
-            recordFirestoreWriteOrigin('reconcileAllUsers', 1);
-          })
-          .catch(() => {});
-        repairedCount += 1;
+        nextUser.updatedAt = updates.updatedAt;
+        try {
+          await updateDoc(uDoc.ref, updates);
+          recordFirestoreWriteOrigin('reconcileAllUsers', 1);
+          repairedCount += 1;
+        } catch {
+          // Non-fatal: still return reconciled roster to Top Admin UI
+        }
+      }
+
+      repairedUsers.push(nextUser);
+    }
+
+    // Reconstruct missing user documents for approved-submission authors whose user profile doc was lost
+    if (options?.isTopAdmin) {
+      const orphanByUid = new Map<string, ProofSubmission[]>();
+      for (const s of subs) {
+        const uid = typeof s.userId === 'string' ? s.userId.trim() : '';
+        const sEmail = (s.userEmail || '').toLowerCase().trim();
+        if (!uid) continue;
+        if (knownIdentityIds.has(uid) || (sEmail && knownEmails.has(sEmail))) continue;
+        if (!orphanByUid.has(uid)) orphanByUid.set(uid, []);
+        orphanByUid.get(uid)!.push(s);
+      }
+
+      for (const [uid, orphanSubs] of orphanByUid.entries()) {
+        if (!orphanSubs.some((s) => s.status === 'APPROVED')) continue;
+        const ids = new Set([uid]);
+        const initialEmail =
+          orphanSubs.map((s) => (s.userEmail || '').toLowerCase().trim()).find((e) => Boolean(e)) || '';
+        const meta = computeStatsAndProfileForIdentity({ id: uid }, ids, initialEmail);
+        const safeEmail = (meta.recoveredEmail || '').slice(0, 120);
+        const safeName = (meta.resolvedName || 'Movement Member').slice(0, 100);
+        const createdIso = meta.earliestCreatedIso || new Date().toISOString();
+        const newDocPayload: User = {
+          id: uid,
+          firebaseUid: uid,
+          fullName: safeName,
+          email: safeEmail,
+          role: meta.resolvedRole,
+          accountStatus: 'ACTIVE',
+          createdAt: createdIso,
+          updatedAt: new Date().toISOString(),
+          verifiedPoints: meta.authoritativePoints,
+          verifiedActionsCount: meta.calcActions,
+          verifiedReusableBagUses: meta.calcReusable,
+          verifiedBagsAvoided: meta.calcBags,
+          verifiedCo2eAvoidedGramsMin: meta.calcCo2Min,
+          verifiedCo2eAvoidedGramsMax: meta.calcCo2Max,
+          ...(meta.candidateImg ? { profileImageUrl: meta.candidateImg } : {}),
+          ...(meta.candidateCat ? { membershipCategory: meta.candidateCat } : {}),
+        };
+        try {
+          await setDoc(doc(db, 'users', uid), newDocPayload, { merge: true });
+          recordFirestoreWriteOrigin('recoverOrphanUser', 1);
+          createdUsersCount += 1;
+          repairedCount += 1;
+          if (safeEmail) emailsRecoveredCount += 1;
+          if (meta.earliestCreatedIso) datesRecoveredCount += 1;
+        } catch {
+          // Still surface recovered account in memory even if rules reject unusual ID
+        }
+        knownIdentityIds.add(uid);
+        if (safeEmail) knownEmails.add(safeEmail);
+        repairedUsers.push(newDocPayload);
       }
     }
 
-    if (repairedCount > 0) {
-      fsValueCache.delete('leaderboard');
+    fsValueCache.delete('leaderboard');
+    if (repairedUsers.length > 0) {
+      await setCachedCategory('registeredUsers', repairedUsers).catch(() => {});
+    } else if (repairedCount > 0) {
       await invalidateCachedCategory('registeredUsers').catch(() => {});
     }
+    if (subs.length > 0) {
+      await setCachedCategory('adminSubmissions', subs).catch(() => {});
+    }
 
-    return repairedCount;
+    return {
+      users: repairedUsers,
+      submissions: subs,
+      repairedCount,
+      emailsRecoveredCount,
+      datesRecoveredCount,
+      createdUsersCount,
+    };
   } catch (err) {
-    console.warn('[Firestore] reconcileAllUsers note:', err);
-    return 0;
+    console.warn('[Firestore] reconcileAndRecoverUsers note:', err);
+    return {
+      users: [],
+      submissions: [],
+      repairedCount: 0,
+      emailsRecoveredCount: 0,
+      datesRecoveredCount: 0,
+      createdUsersCount: 0,
+    };
   }
+}
+
+export async function reconcileAllUsersFromSubmissionsInFirestore(): Promise<number> {
+  const outcome = await reconcileAndRecoverUsersInFirestore({ isTopAdmin: false });
+  return outcome.repairedCount;
 }
 
 export async function getUserFromFirestore(userId: string, bypassCache = false): Promise<User | null> {
@@ -3319,10 +3601,10 @@ export async function fetchAdminSubmissionsFromFirestore(
       fetchFull: async () => {
         recordFirestoreRequest('adminSubmissions');
         try {
-          const snap = await getDocs(query(collection(db!, 'submissions'), limit(250)));
-          recordFirestoreReadDocs(snap.size, 'adminSubmissions');
+          const docs = await fetchQueryDocsPaginated(collection(db!, 'submissions'), 400, 6000);
+          recordFirestoreReadDocs(docs.length, 'adminSubmissions');
           resetQuotaCircuit();
-          const items = snap.docs
+          const items = docs
             .map((d) => ({ id: d.id, ...d.data() } as ProofSubmission))
             .sort(sortSubs);
           return { items };
@@ -5943,65 +6225,21 @@ export async function fetchSystemStatsSnapshotFromFirestore(options?: {
           throw firstErr || new Error('Failed to load authoritative stats collections.');
         }
 
+        const impact = await fetchImpactSettingsFromFirestore(bypassCache).catch(() =>
+          normalizeImpactSettings()
+        );
         const resolvedUsers = users || [];
         const resolvedSubs = submissions || [];
-        const registeredUsersCount = resolvedUsers.length;
-        const pendingSubmissionsCount = resolvedSubs.filter((s) => s.status === 'PENDING').length;
-        const approvedSubmissions = resolvedSubs.filter((s) => s.status === 'APPROVED');
-        const approvedSubmissionsCount = approvedSubmissions.length;
-        const rejectedSubmissionsCount = resolvedSubs.filter((s) => s.status === 'REJECTED').length;
-
-        const bagsFromSubmissions = approvedSubmissions.reduce(
-          (sum, s) => sum + (Number(s.bagsAvoided) || 0),
-          0
-        );
-        const bagsFromUsers = resolvedUsers.reduce(
-          (sum, u) => sum + (Number(u.verifiedBagsAvoided) || 0),
-          0
-        );
-        const totalVerifiedBagsAvoided = Math.max(bagsFromSubmissions, bagsFromUsers);
-
-        const co2MinGramsFromSubmissions = approvedSubmissions.reduce(
-          (sum, s) => sum + (Number(s.co2eGramsMin) || 0),
-          0
-        );
-        const co2MaxGramsFromSubmissions = approvedSubmissions.reduce(
-          (sum, s) => sum + (Number(s.co2eGramsMax) || 0),
-          0
-        );
-        const co2MinGramsFromUsers = resolvedUsers.reduce(
-          (sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMin) || 0),
-          0
-        );
-        const co2MaxGramsFromUsers = resolvedUsers.reduce(
-          (sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMax) || 0),
-          0
-        );
-
-        const totalCo2MinGrams = Math.max(co2MinGramsFromSubmissions, co2MinGramsFromUsers);
-        const totalCo2MaxGrams = Math.max(co2MaxGramsFromSubmissions, co2MaxGramsFromUsers);
-
-        const totalVerifiedActions = Math.max(
-          approvedSubmissionsCount,
-          resolvedUsers.reduce((sum, u) => sum + (Number(u.verifiedActionsCount) || 0), 0)
-        );
-
-        const activeChallengesCount = challenges.filter((c) => c.status === 'ACTIVE').length;
-        const activePrizesCount = prizes.filter((p) => p.status === 'ACTIVE').length;
+        const stats = computeAuthoritativeSystemStats({
+          users: resolvedUsers,
+          submissions: resolvedSubs,
+          challenges,
+          prizes,
+          impactSettings: impact,
+        });
 
         const snapshot: CachedSystemStatsSnapshot = {
-          stats: {
-            registeredUsersCount,
-            pendingSubmissionsCount,
-            approvedSubmissionsCount,
-            rejectedSubmissionsCount,
-            totalVerifiedActions,
-            totalVerifiedBagsAvoided,
-            totalCo2eAvoidedKgMin: Number((totalCo2MinGrams / 1000).toFixed(2)),
-            totalCo2eAvoidedKgMax: Number((totalCo2MaxGrams / 1000).toFixed(2)),
-            activeChallengesCount,
-            activePrizesCount,
-          },
+          stats,
           lastUpdatedAt: new Date().toISOString(),
           source: 'live',
           availability: 'fresh',
@@ -6864,28 +7102,141 @@ export async function computeRankingsFromFirestoreFallback(
   };
 }
 
+export function computeAuthoritativeSystemStats(params: {
+  users: User[];
+  submissions: ProofSubmission[];
+  challenges: Challenge[];
+  prizes: Prize[];
+  impactSettings?: ImpactSettings | null;
+  baseStats?: Partial<SystemStats> | null;
+}): SystemStats {
+  const effectiveImpact = normalizeImpactSettings(params.impactSettings || undefined);
+  const resolvedUsers = params.users || [];
+  const resolvedSubs = params.submissions || [];
+
+  const pendingCount = resolvedSubs.filter((s) => s.status === 'PENDING').length;
+  const approvedSubs = resolvedSubs.filter((s) => s.status === 'APPROVED');
+  const approvedCount = approvedSubs.length;
+  const rejectedCount = resolvedSubs.filter((s) => s.status === 'REJECTED').length;
+
+  const bagsFromSubmissions = approvedSubs.reduce(
+    (sum, s) => sum + Number(s.bagsAvoided ?? s.bagsCountCredited ?? BAGS_AVOIDED_PER_TRIP),
+    0
+  );
+  const bagsFromUsers = resolvedUsers.reduce(
+    (sum, u) => sum + (Number(u.verifiedBagsAvoided) || 0),
+    0
+  );
+  const totalVerifiedBagsAvoided = Math.max(
+    bagsFromSubmissions,
+    bagsFromUsers,
+    params.baseStats?.totalVerifiedBagsAvoided || 0
+  );
+
+  const co2MinSubs = approvedSubs.reduce((sum, s) => {
+    const bags = Number(s.bagsAvoided ?? s.bagsCountCredited ?? BAGS_AVOIDED_PER_TRIP);
+    return sum + Number(s.co2eGramsMin ?? s.co2eMinCredited ?? bags * effectiveImpact.co2eMinGramsPerBag);
+  }, 0);
+  const co2MinUsers = resolvedUsers.reduce(
+    (sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMin) || 0),
+    0
+  );
+  const totalCo2MinGrams = Math.max(
+    co2MinSubs,
+    co2MinUsers,
+    Math.round((params.baseStats?.totalCo2eAvoidedKgMin || 0) * 1000)
+  );
+
+  const co2MaxSubs = approvedSubs.reduce((sum, s) => {
+    const bags = Number(s.bagsAvoided ?? s.bagsCountCredited ?? BAGS_AVOIDED_PER_TRIP);
+    return sum + Number(s.co2eGramsMax ?? s.co2eMaxCredited ?? bags * effectiveImpact.co2eMaxGramsPerBag);
+  }, 0);
+  const co2MaxUsers = resolvedUsers.reduce(
+    (sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMax) || 0),
+    0
+  );
+  const totalCo2MaxGrams = Math.max(
+    co2MaxSubs,
+    co2MaxUsers,
+    Math.round((params.baseStats?.totalCo2eAvoidedKgMax || 0) * 1000)
+  );
+
+  const totalVerifiedActions = Math.max(
+    approvedCount,
+    resolvedUsers.reduce((sum, u) => sum + (Number(u.verifiedActionsCount) || 0), 0),
+    params.baseStats?.totalVerifiedActions || 0
+  );
+
+  const activeChallengesCount =
+    (params.challenges || []).filter((c) => c.status === 'ACTIVE').length ||
+    params.baseStats?.activeChallengesCount ||
+    0;
+  const activePrizesCount =
+    (params.prizes || []).filter((p) => p.status === 'ACTIVE').length ||
+    params.baseStats?.activePrizesCount ||
+    0;
+
+  return {
+    registeredUsersCount: Math.max(
+      resolvedUsers.length,
+      params.baseStats?.registeredUsersCount || 0
+    ),
+    pendingSubmissionsCount:
+      resolvedSubs.length > 0 ? pendingCount : params.baseStats?.pendingSubmissionsCount || 0,
+    approvedSubmissionsCount:
+      resolvedSubs.length > 0 ? approvedCount : params.baseStats?.approvedSubmissionsCount || 0,
+    rejectedSubmissionsCount:
+      resolvedSubs.length > 0 ? rejectedCount : params.baseStats?.rejectedSubmissionsCount || 0,
+    totalVerifiedActions,
+    totalVerifiedBagsAvoided,
+    totalCo2eAvoidedKgMin: Number((totalCo2MinGrams / 1000).toFixed(2)),
+    totalCo2eAvoidedKgMax: Number((totalCo2MaxGrams / 1000).toFixed(2)),
+    activeChallengesCount,
+    activePrizesCount,
+  };
+}
+
 /**
- * Top-Admin-authorized full recovery: repairs any lost verified stats on user accounts from
- * authoritative approved submissions + pointsLedger, rebuilds complete tie-ranked boards,
- * and saves the materialized settings/rankingsSnapshot document in Firestore.
+ * Top-Admin-authorized full recovery: repairs any lost verified stats, missing emails,
+ * earliest creation dates, roles, and wiped profile fields on user accounts from
+ * authoritative approved submissions + pointsLedger + communityPosts + registrations,
+ * rebuilds complete tie-ranked boards + settings/rankingsSnapshot, and recomputes SystemStats.
  */
-export async function restoreRankingsDataInFirestore(options?: {
+export async function restoreSystemAndRosterInFirestore(options?: {
   isTopAdmin?: boolean;
+  challenges?: Challenge[];
+  prizes?: Prize[];
 }): Promise<{
+  users: User[];
+  submissions: ProofSubmission[];
+  stats: SystemStats;
   rankings: RankingsResponse;
   repairedUsersCount: number;
+  emailsRecoveredCount: number;
+  datesRecoveredCount: number;
+  createdUsersCount: number;
   totalUsersRanked: number;
   savedToFirestore: boolean;
 }> {
   if (!db || !auth?.currentUser) {
-    throw new Error('Authentication and database connection are required to restore rankings.');
+    throw new Error('Authentication and database connection are required to restore system data.');
   }
 
-  const repairedUsersCount = await reconcileAllUsersFromSubmissionsInFirestore();
+  const rosterOutcome = await reconcileAndRecoverUsersInFirestore({
+    isTopAdmin: Boolean(options?.isTopAdmin),
+  });
   fsValueCache.delete('leaderboard');
-  await invalidateCachedCategory('registeredUsers').catch(() => {});
 
-  const challenges = await fetchChallengesFromFirestore(true, true).catch(() => [] as Challenge[]);
+  const [challenges, prizes, impactSettings] = await Promise.all([
+    options?.challenges && options.challenges.length > 0
+      ? Promise.resolve(options.challenges)
+      : fetchChallengesFromFirestore(true, true).catch(() => [] as Challenge[]),
+    options?.prizes && options.prizes.length > 0
+      ? Promise.resolve(options.prizes)
+      : fetchPrizesFromFirestore(false, true).catch(() => [] as Prize[]),
+    fetchImpactSettingsFromFirestore(true).catch(() => normalizeImpactSettings()),
+  ]);
+
   const computed = await computeRankingsFromFirestoreFallback(challenges, true, {
     skipSnapshotDoc: true,
     isTopAdmin: Boolean(options?.isTopAdmin),
@@ -6951,16 +7302,71 @@ export async function restoreRankingsDataInFirestore(options?: {
       recordFirestoreWriteOrigin('restoreRankingsSnapshot', 1);
       savedToFirestore = true;
     } catch (err) {
-      warnFirestore('restoreRankingsDataInFirestore snapshot write note', err);
+      warnFirestore('restoreSystemAndRosterInFirestore snapshot write note', err);
     }
   }
 
-  await setCachedCategory('rankings', normalized).catch(() => {});
+  const stats = computeAuthoritativeSystemStats({
+    users: rosterOutcome.users,
+    submissions: rosterOutcome.submissions,
+    challenges,
+    prizes,
+    impactSettings,
+  });
+
+  await Promise.all([
+    setCachedCategory('rankings', normalized).catch(() => {}),
+    rosterOutcome.users.length > 0
+      ? setCachedCategory('registeredUsers', rosterOutcome.users).catch(() => {})
+      : Promise.resolve(),
+    setCachedCategory(
+      'systemStats',
+      {
+        stats,
+        lastUpdatedAt: new Date().toISOString(),
+        source: 'live',
+        availability: 'fresh',
+      } satisfies CachedSystemStatsSnapshot,
+      { uid: auth.currentUser.uid }
+    ).catch(() => {}),
+  ]);
+
   return {
+    users: rosterOutcome.users,
+    submissions: rosterOutcome.submissions,
+    stats,
     rankings: normalized,
-    repairedUsersCount,
+    repairedUsersCount: rosterOutcome.repairedCount,
+    emailsRecoveredCount: rosterOutcome.emailsRecoveredCount,
+    datesRecoveredCount: rosterOutcome.datesRecoveredCount,
+    createdUsersCount: rosterOutcome.createdUsersCount,
     totalUsersRanked: normalized.globalLeaderboard.length,
     savedToFirestore,
+  };
+}
+
+export async function restoreRankingsDataInFirestore(options?: {
+  isTopAdmin?: boolean;
+}): Promise<{
+  rankings: RankingsResponse;
+  users: User[];
+  stats: SystemStats;
+  repairedUsersCount: number;
+  emailsRecoveredCount: number;
+  datesRecoveredCount: number;
+  totalUsersRanked: number;
+  savedToFirestore: boolean;
+}> {
+  const res = await restoreSystemAndRosterInFirestore(options);
+  return {
+    rankings: res.rankings,
+    users: res.users,
+    stats: res.stats,
+    repairedUsersCount: res.repairedUsersCount,
+    emailsRecoveredCount: res.emailsRecoveredCount,
+    datesRecoveredCount: res.datesRecoveredCount,
+    totalUsersRanked: res.totalUsersRanked,
+    savedToFirestore: res.savedToFirestore,
   };
 }
 

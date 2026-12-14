@@ -233,86 +233,51 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         return;
       }
 
-      if (body.action === 'recover-users') {
-        if (!adminAuth || !db) {
+      if (
+        body.action === 'recover-users' ||
+        body.action === 'restore-rankings' ||
+        body.action === 'restore-system-roster'
+      ) {
+        if (!db) {
+          sendJson(res, 503, { error: 'Firebase Admin SDK credentials are required on the server to restore system data.' });
+          return;
+        }
+        if (body.action === 'recover-users' && !adminAuth) {
           sendJson(res, 503, { error: 'Firebase Admin SDK credentials are required to recover user metadata.' });
           return;
         }
 
-        // 1. Collect all Firebase Auth users (holds original immutable creationTime & email; 0 Firestore reads)
+        // 1. Collect all Firebase Auth users if adminAuth is available (holds original immutable creationTime & email)
         const authUsers: AuthUserEvidence[] = [];
-        let pageToken: string | undefined = undefined;
-        let authPages = 0;
-        do {
-          const listRes = await adminAuth.listUsers(1000, pageToken);
-          for (const rec of listRes.users || []) {
-            authUsers.push({
-              uid: rec.uid,
-              email: rec.email || null,
-              creationTime: rec.metadata?.creationTime || null,
-              displayName: rec.displayName || null,
-            });
-          }
-          pageToken = listRes.pageToken;
-          authPages += 1;
-        } while (pageToken && authPages < 5);
-
-        // 2. Load Firestore users, admins, and historical activity timestamps once
-        const [usersSnap, adminsSnap, subsSnap, postsSnap] = await Promise.all([
-          db.collection('users').limit(1000).get(),
-          db.collection('admins').limit(200).get(),
-          db
-            .collection('submissions')
-            .select('userId', 'userEmail', 'submittedAt')
-            .limit(2000)
-            .get(),
-          db
-            .collection('communityPosts')
-            .select('userId', 'createdAt')
-            .limit(1000)
-            .get(),
-        ]);
-
-        const recovery = recoverUserAccountRecords({
-          users: usersSnap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) })),
-          authUsers,
-          admins: adminsSnap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) })),
-          submissions: subsSnap.docs.map((d) => d.data() || {}),
-          communityPosts: postsSnap.docs.map((d) => d.data() || {}),
-        });
-
-        // 3. Apply updates in Firestore batches
-        for (let i = 0; i < recovery.patches.length; i += 400) {
-          const chunk = recovery.patches.slice(i, i + 400);
-          const batch = db.batch();
-          for (const patch of chunk) {
-            batch.update(db.collection('users').doc(patch.docId), patch.updates);
-          }
-          await batch.commit();
+        if (adminAuth) {
+          let pageToken: string | undefined = undefined;
+          let authPages = 0;
+          do {
+            const listRes: Awaited<ReturnType<typeof adminAuth.listUsers>> | null = await adminAuth
+              .listUsers(1000, pageToken)
+              .catch(() => null);
+            if (!listRes) break;
+            for (const rec of listRes.users || []) {
+              authUsers.push({
+                uid: rec.uid,
+                email: rec.email || null,
+                creationTime: rec.metadata?.creationTime || null,
+                displayName: rec.displayName || null,
+              });
+            }
+            pageToken = listRes.pageToken;
+            authPages += 1;
+          } while (pageToken && authPages < 5);
         }
 
-        sendJson(res, 200, {
-          success: true,
-          updatedCount: recovery.patches.length,
-          emailsRecoveredCount: recovery.emailsRecoveredCount,
-          datesRecoveredCount: recovery.datesRecoveredCount,
-          recoveredUsers: recovery.recoveredUsers,
-        });
-        return;
-      }
-
-      if (body.action === 'restore-rankings') {
-        if (!db) {
-          sendJson(res, 503, { error: 'Firebase Admin SDK credentials are required on the server to restore rankings.' });
-          return;
-        }
-
+        // 2. Load Firestore collections in full (paginated where unbounded)
         const [
           userDocs,
           subDocs,
           ledgerDocs,
           postDocs,
           challengesSnap,
+          prizesSnap,
           groupsSnap,
           regDocs,
           adminsSnap,
@@ -331,6 +296,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
                 'userProfileImageUrl',
                 'userMembershipCategory',
                 'status',
+                'submittedAt',
+                'createdAt',
                 'actionType',
                 'creditedPoints',
                 'pointsAwarded',
@@ -360,7 +327,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
           fetchPaginatedCollection(
             db
               .collection('communityPosts')
-              .select('userId', 'userName', 'userProfileImageUrl', 'userAvatarUrl', 'userMembershipCategory'),
+              .select('userId', 'userName', 'userProfileImageUrl', 'userAvatarUrl', 'userMembershipCategory', 'createdAt'),
             1500,
             500
           ),
@@ -371,10 +338,17 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
               'challengeType',
               'parentMasterChallengeId',
               'masterChallengeId',
-              'pointsReward'
+              'pointsReward',
+              'status'
             )
             .limit(500)
             .get(),
+          db
+            .collection('prizes')
+            .select('status')
+            .limit(500)
+            .get()
+            .catch(() => ({ docs: [] })),
           db
             .collection('masterChallengeGroups')
             .select('challengeId', 'groupName', 'status')
@@ -383,7 +357,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
           fetchPaginatedCollection(
             db
               .collection('masterChallengeRegistrations')
-              .select('challengeId', 'userId', 'groupRecordId', 'groupName'),
+              .select('challengeId', 'userId', 'groupRecordId', 'groupName', 'registeredAt'),
             3000,
             1000
           ),
@@ -404,24 +378,54 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
           challengePointsMap.set(ch.id, Number(ch.pointsReward) || 15);
         });
 
+        const rawUsers = userDocs.map((d) => ({ id: d.id, ...(d.data() || {}) }));
+        const adminsList = adminsSnap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }));
         const subs = subDocs.map((d) => ({ id: d.id, ...(d.data() || {}) })) as Array<Record<string, any> & { id: string }>;
         const ledgerTxs = ledgerDocs.map((d) => ({ id: d.id, ...(d.data() || {}) })) as Array<Record<string, any>>;
         const posts = postDocs.map((d) => d.data() || {}) as Array<Record<string, any>>;
+        const regs = regDocs.map((d) => ({ id: d.id, ...(d.data() || {}) })) as Array<Record<string, any>>;
+
+        // 3. Recover missing emails & earliest creation timestamps (including registrations as date evidence)
+        const subsAndRegsForDateRecovery = [
+          ...subs,
+          ...regs.map((r) => ({ userId: r.userId, submittedAt: r.registeredAt })),
+        ];
+        const dateEmailRecovery = recoverUserAccountRecords({
+          users: rawUsers,
+          authUsers,
+          admins: adminsList,
+          submissions: subsAndRegsForDateRecovery,
+          communityPosts: posts,
+        });
+        const recoveryPatchByDocId = new Map<string, Record<string, any>>();
+        for (const p of dateEmailRecovery.patches) {
+          recoveryPatchByDocId.set(p.docId, p.updates);
+        }
 
         const adminNameMap = new Map<string, string>();
-        adminsSnap.docs.forEach((d) => {
-          const a = d.data() || {};
+        const adminRoleMap = new Map<string, 'TOP_ADMIN' | 'ADMIN'>();
+        adminsList.forEach((a: Record<string, any>) => {
           if (a.name && a.userId) adminNameMap.set(String(a.userId), String(a.name));
           if (a.name && a.email) adminNameMap.set(String(a.email).toLowerCase().trim(), String(a.name));
+          if (a.status === 'ACTIVE' && (a.role === 'TOP_ADMIN' || a.role === 'ADMIN')) {
+            if (a.userId) adminRoleMap.set(String(a.userId), a.role);
+            if (a.email) adminRoleMap.set(String(a.email).toLowerCase().trim(), a.role);
+          }
         });
 
         const userPatches: Array<{ ref: any; updates: Record<string, any> }> = [];
-        const repairedUsersForRanking: Array<Record<string, any> & { id: string }> = [];
+        const repairedUsers: Array<Record<string, any> & { id: string }> = [];
 
-        for (const uDoc of userDocs) {
-          const u: Record<string, any> & { id: string } = { id: uDoc.id, ...(uDoc.data() || {}) };
-          const cleanEmail = String(u.email || '').toLowerCase().trim();
-          const ids = new Set([u.id, u.firebaseUid].filter(Boolean).map(String));
+        for (let idx = 0; idx < userDocs.length; idx++) {
+          const uDoc = userDocs[idx];
+          const baseUser: Record<string, any> & { id: string } = { id: uDoc.id, ...(uDoc.data() || {}) };
+          const datePatch = recoveryPatchByDocId.get(uDoc.id);
+          const mergedUser: Record<string, any> & { id: string } = datePatch
+            ? { ...baseUser, ...datePatch }
+            : { ...baseUser };
+
+          const cleanEmail = String(mergedUser.email || '').toLowerCase().trim();
+          const ids = new Set([mergedUser.id, mergedUser.firebaseUid].filter(Boolean).map(String));
 
           const userSubs = subs.filter(
             (s) =>
@@ -454,7 +458,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
                   ? s.originalChallengePoints ?? challengePointsMap.get(String(s.challengeId || '')) ?? 15
                   : defaultPersonalPoints)
             );
-            const bags = Number(s.bagsCountCredited ?? s.bagsAvoided ?? 1);
+            const bags = Number(s.bagsAvoided ?? s.bagsCountCredited ?? 1);
             const reusable = Number(
               s.reusableUsesCredited ?? (s.actionType === 'USED_REUSABLE_BAG' ? 1 : 0)
             );
@@ -470,36 +474,36 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
           calcPoints = Number(calcPoints.toFixed(2));
           const authoritativePoints = Math.max(calcPoints, userLedgerNet > 0 ? userLedgerNet : 0);
 
-          const updates: Record<string, any> = {};
-          if (authoritativePoints > (Number(u.verifiedPoints) || 0)) {
+          const updates: Record<string, any> = datePatch ? { ...datePatch } : {};
+          if (authoritativePoints > (Number(baseUser.verifiedPoints) || 0)) {
             updates.verifiedPoints = authoritativePoints;
           }
-          if (calcActions > (Number(u.verifiedActionsCount) || 0)) {
+          if (calcActions > (Number(baseUser.verifiedActionsCount) || 0)) {
             updates.verifiedActionsCount = calcActions;
           }
-          if (calcReusable > (Number(u.verifiedReusableBagUses) || 0)) {
+          if (calcReusable > (Number(baseUser.verifiedReusableBagUses) || 0)) {
             updates.verifiedReusableBagUses = calcReusable;
           }
-          if (calcBags > (Number(u.verifiedBagsAvoided) || 0)) {
+          if (calcBags > (Number(baseUser.verifiedBagsAvoided) || 0)) {
             updates.verifiedBagsAvoided = calcBags;
           }
-          if (calcCo2Min > (Number(u.verifiedCo2eAvoidedGramsMin) || 0)) {
+          if (calcCo2Min > (Number(baseUser.verifiedCo2eAvoidedGramsMin) || 0)) {
             updates.verifiedCo2eAvoidedGramsMin = calcCo2Min;
           }
-          if (calcCo2Max > (Number(u.verifiedCo2eAvoidedGramsMax) || 0)) {
+          if (calcCo2Max > (Number(baseUser.verifiedCo2eAvoidedGramsMax) || 0)) {
             updates.verifiedCo2eAvoidedGramsMax = calcCo2Max;
           }
 
-          if (isGenericMemberName(u.fullName, cleanEmail)) {
+          if (isGenericMemberName(baseUser.fullName, cleanEmail)) {
             const bestName = [
               userSubs.find((s) => !isGenericMemberName(s.userName, cleanEmail))?.userName,
               userPosts.find((p) => !isGenericMemberName(p.userName, cleanEmail))?.userName,
-              adminNameMap.get(u.id),
+              adminNameMap.get(baseUser.id),
               cleanEmail ? adminNameMap.get(cleanEmail) : undefined,
             ].find((n) => n && !isGenericMemberName(n, cleanEmail));
             if (bestName) updates.fullName = String(bestName).trim().slice(0, 100);
           }
-          if (!u.profileImageUrl && !u.avatarUrl) {
+          if (!baseUser.profileImageUrl && !baseUser.avatarUrl) {
             const postImg = userPosts.find((p) => p.userProfileImageUrl || p.userAvatarUrl);
             if (postImg?.userProfileImageUrl || postImg?.userAvatarUrl) {
               const candidateImg = String(postImg.userProfileImageUrl || postImg.userAvatarUrl);
@@ -508,17 +512,31 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
               }
             }
           }
-          if (!u.membershipCategory) {
+          if (!baseUser.membershipCategory) {
             const postCat = userPosts.find((p) => p.userMembershipCategory)?.userMembershipCategory;
             if (postCat) updates.membershipCategory = postCat;
+          }
+          if (
+            !baseUser.role ||
+            (baseUser.role !== 'TOP_ADMIN' &&
+              baseUser.role !== 'ADMIN' &&
+              baseUser.role !== 'REGISTERED_USER')
+          ) {
+            updates.role =
+              adminRoleMap.get(baseUser.id) ||
+              (cleanEmail ? adminRoleMap.get(cleanEmail) : undefined) ||
+              'REGISTERED_USER';
+          }
+          if (!baseUser.accountStatus) {
+            updates.accountStatus = 'ACTIVE';
           }
 
           if (Object.keys(updates).length > 0) {
             updates.updatedAt = new Date().toISOString();
             userPatches.push({ ref: uDoc.ref, updates });
-            repairedUsersForRanking.push({ ...u, ...updates });
+            repairedUsers.push({ ...mergedUser, ...updates });
           } else {
-            repairedUsersForRanking.push(u);
+            repairedUsers.push(mergedUser);
           }
         }
 
@@ -532,10 +550,10 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         }
 
         const computed = computeRankingsPayloadFromCollections({
-          users: repairedUsersForRanking,
+          users: repairedUsers,
           challenges,
           submissions: subs,
-          registrations: regDocs.map((d) => ({ id: d.id, ...(d.data() || {}) })),
+          registrations: regs,
           groups: groupsSnap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) })),
           impactSettings: impactData,
         });
@@ -575,9 +593,61 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
 
         await db.collection('settings').doc('rankingsSnapshot').set(snapshotRecord);
 
+        const approvedSubs = subs.filter((s) => s.status === 'APPROVED');
+        const pendingCount = subs.filter((s) => s.status === 'PENDING').length;
+        const rejectedCount = subs.filter((s) => s.status === 'REJECTED').length;
+        const bagsFromSubs = approvedSubs.reduce(
+          (sum, s) => sum + Number(s.bagsAvoided ?? s.bagsCountCredited ?? 1),
+          0
+        );
+        const bagsFromUsers = repairedUsers.reduce(
+          (sum, u) => sum + (Number(u.verifiedBagsAvoided) || 0),
+          0
+        );
+        const co2MinSubs = approvedSubs.reduce((sum, s) => {
+          const b = Number(s.bagsAvoided ?? s.bagsCountCredited ?? 1);
+          return sum + Number(s.co2eGramsMin ?? s.co2eMinCredited ?? b * co2MinPerBag);
+        }, 0);
+        const co2MinUsers = repairedUsers.reduce(
+          (sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMin) || 0),
+          0
+        );
+        const co2MaxSubs = approvedSubs.reduce((sum, s) => {
+          const b = Number(s.bagsAvoided ?? s.bagsCountCredited ?? 1);
+          return sum + Number(s.co2eGramsMax ?? s.co2eMaxCredited ?? b * co2MaxPerBag);
+        }, 0);
+        const co2MaxUsers = repairedUsers.reduce(
+          (sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMax) || 0),
+          0
+        );
+        const totalCo2MinGrams = Math.max(co2MinSubs, co2MinUsers);
+        const totalCo2MaxGrams = Math.max(co2MaxSubs, co2MaxUsers);
+
+        const systemStats = {
+          registeredUsersCount: repairedUsers.length,
+          pendingSubmissionsCount: pendingCount,
+          approvedSubmissionsCount: approvedSubs.length,
+          rejectedSubmissionsCount: rejectedCount,
+          totalVerifiedActions: Math.max(
+            approvedSubs.length,
+            repairedUsers.reduce((sum, u) => sum + (Number(u.verifiedActionsCount) || 0), 0)
+          ),
+          totalVerifiedBagsAvoided: Math.max(bagsFromSubs, bagsFromUsers),
+          totalCo2eAvoidedKgMin: Number((totalCo2MinGrams / 1000).toFixed(2)),
+          totalCo2eAvoidedKgMax: Number((totalCo2MaxGrams / 1000).toFixed(2)),
+          activeChallengesCount: challenges.filter((c: Record<string, any>) => c.status === 'ACTIVE').length,
+          activePrizesCount: prizesSnap.docs.filter((d) => (d.data() || {}).status === 'ACTIVE').length,
+        };
+
         sendJson(res, 200, {
           success: true,
+          updatedCount: userPatches.length,
           repairedUsersCount: userPatches.length,
+          emailsRecoveredCount: dateEmailRecovery.emailsRecoveredCount,
+          datesRecoveredCount: dateEmailRecovery.datesRecoveredCount,
+          recoveredUsers: repairedUsers,
+          users: repairedUsers,
+          stats: systemStats,
           totalUsersRanked: normalized.globalLeaderboard.length,
           rankings: normalized,
           savedToFirestore: true,

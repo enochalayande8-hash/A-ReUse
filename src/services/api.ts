@@ -620,7 +620,7 @@ export const api = {
   // Admin Proof Reviews & Peer Review Overrides
   getAdminSubmissions: (status?: string) => {
     const url = status ? `/api/admin/submissions?status=${encodeURIComponent(status)}` : '/api/admin/submissions';
-    return request<{ submissions: ProofSubmission[] }>(url);
+    return request<{ submissions: ProofSubmission[]; localFallbackMode?: boolean; source?: string }>(url);
   },
 
   reviewSubmission: (id: string, payload: { status: 'APPROVED' | 'REJECTED'; reviewNote?: string; customPoints?: number }) =>
@@ -778,13 +778,13 @@ export const api = {
 
   // Users & Stats
   getRegisteredUsers: () =>
-    request<{ users: User[] }>('/api/admin/users'),
+    request<{ users: User[]; localFallbackMode?: boolean; source?: string }>('/api/admin/users'),
 
   getAuditLogs: () =>
     request<{ auditLogs: AuditLog[] }>('/api/admin/audit-logs'),
 
   getSystemStats: () =>
-    request<{ stats: SystemStats }>('/api/stats'),
+    request<{ stats: SystemStats; localFallbackMode?: boolean; source?: string }>('/api/stats'),
 
   // Rank & Community
   getLeaderboard: () =>
@@ -1166,7 +1166,12 @@ export const api = {
       updatedCount: number;
       emailsRecoveredCount: number;
       datesRecoveredCount: number;
+      repairedStatsCount?: number;
       recoveredUsers: User[];
+      stats?: SystemStats;
+      rankings?: RankingsResponse;
+      localFallbackMode?: boolean;
+      source?: string;
     }>('/api/admin/system-health', {
       method: 'POST',
       body: JSON.stringify({ action: 'recover-users' }),
@@ -1176,11 +1181,35 @@ export const api = {
     request<{
       success: boolean;
       repairedUsersCount: number;
+      emailsRecoveredCount?: number;
+      datesRecoveredCount?: number;
       totalUsersRanked: number;
       rankings: RankingsResponse;
+      users?: User[];
+      stats?: SystemStats;
       savedToFirestore: boolean;
+      localFallbackMode?: boolean;
+      source?: string;
     }>('/api/admin/system-health', {
       method: 'POST',
       body: JSON.stringify({ action: 'restore-rankings' }),
+    }),
+
+  restoreSystemAndRoster: () =>
+    request<{
+      success: boolean;
+      repairedUsersCount: number;
+      emailsRecoveredCount?: number;
+      datesRecoveredCount?: number;
+      totalUsersRanked: number;
+      rankings: RankingsResponse;
+      users?: User[];
+      stats?: SystemStats;
+      savedToFirestore: boolean;
+      localFallbackMode?: boolean;
+      source?: string;
+    }>('/api/admin/system-health', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'restore-system-roster' }),
     }),
 };

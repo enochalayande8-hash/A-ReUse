@@ -386,3 +386,43 @@ test('computeRankingsPayloadFromCollections restores lost user stats from person
   );
 });
 
+test('System Stats & Member Roster restoration guards enforce pagination, localFallbackMode filtering, and legacy bag/CO2 fallbacks', () => {
+  const fsSrc = fs.readFileSync(path.resolve('src/services/firebase/firestoreService.ts'), 'utf8');
+  const topAdminSrc = fs.readFileSync(path.resolve('src/pages/TopAdminPanel.tsx'), 'utf8');
+  const serverSrc = fs.readFileSync(path.resolve('server.ts'), 'utf8');
+  const sysHealthSrc = fs.readFileSync(path.resolve('api/admin/system-health.ts'), 'utf8');
+
+  // 1. fetchAdminSubmissionsFromFirestore must paginate instead of truncating at limit(250)
+  const adminSubsMatch = fsSrc.match(/export async function fetchAdminSubmissionsFromFirestore[\s\S]*?catch \(err\) \{/);
+  assert.ok(adminSubsMatch, 'fetchAdminSubmissionsFromFirestore must exist');
+  assert.match(adminSubsMatch[0], /fetchQueryDocsPaginated\(collection\(db!,\s*'submissions'\)/);
+  assert.equal(adminSubsMatch[0].includes('limit(250)'), false);
+
+  // 2. reconcileAndRecoverUsersInFirestore & restoreSystemAndRosterInFirestore exist and recover emails, dates, roles, and orphan authors
+  assert.match(fsSrc, /export async function reconcileAndRecoverUsersInFirestore/);
+  assert.match(fsSrc, /export async function restoreSystemAndRosterInFirestore/);
+  assert.match(fsSrc, /masterChallengeRegistrations/);
+  assert.match(fsSrc, /recoverOrphanUser/);
+
+  // 3. computeAuthoritativeSystemStats computes legacy bagsAvoided/bagsCountCredited/1-bag and co2eMinCredited/Max fallback cleanly
+  assert.match(fsSrc, /export function computeAuthoritativeSystemStats/);
+  assert.match(fsSrc, /s\.bagsAvoided \?\? s\.bagsCountCredited \?\? BAGS_AVOIDED_PER_TRIP/);
+  assert.match(fsSrc, /s\.co2eGramsMin \?\? s\.co2eMinCredited \?\? bags \* effectiveImpact\.co2eMinGramsPerBag/);
+
+  // 4. server.ts marks local-store admin users, submissions, stats, and recover-users with localFallbackMode: true
+  const localFallbacks = serverSrc.match(/localFallbackMode:\s*true/g) || [];
+  assert.ok(localFallbacks.length >= 6, 'All Express local-store fallback responses must flag localFallbackMode: true');
+
+  // 5. TopAdminPanel ignores localFallbackMode payloads and falls back to client-side Firestore restoration
+  assert.match(topAdminSrc, /statsRes\.localFallbackMode \? null : statsRes\.stats/);
+  assert.match(topAdminSrc, /usersRes\.localFallbackMode \? \[\] : usersRes\.users/);
+  assert.match(topAdminSrc, /!apiSubs\?\.localFallbackMode/);
+  assert.match(topAdminSrc, /restoreSystemAndRosterInFirestore\(/);
+  assert.match(topAdminSrc, /Restore System Info/);
+  assert.match(topAdminSrc, /Restore Roster & Stats/);
+
+  // 6. api/admin/system-health.ts handles recover-users, restore-rankings, and restore-system-roster uniformly
+  assert.match(sysHealthSrc, /body\.action === 'restore-system-roster'/);
+  assert.match(sysHealthSrc, /recoverUserAccountRecords/);
+  assert.match(sysHealthSrc, /stats:\s*systemStats/);
+});

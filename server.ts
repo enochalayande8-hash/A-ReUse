@@ -2422,7 +2422,7 @@ async function startServer() {
     if (status && typeof status === 'string') {
       list = list.filter(s => s.status === status.toUpperCase());
     }
-    res.json({ submissions: list });
+    res.json({ submissions: list, localFallbackMode: true, source: 'LOCAL_STORE' });
   });
 
   // Shared helper for Feature 4 (Points Integrity), Feature 10 (Override), Feature 11 (Atomic Reversal & Restoration)
@@ -3875,7 +3875,7 @@ async function startServer() {
   // List registered users (Admins & Top Admin)
   app.get('/api/admin/users', requireAdmin, (req, res) => {
     const safeUsers = db.users.map(u => sanitizeUser(u));
-    res.json({ users: safeUsers });
+    res.json({ users: safeUsers, localFallbackMode: true, source: 'LOCAL_STORE' });
   });
 
   // Audit Logs (Admins & Top Admin)
@@ -3924,6 +3924,8 @@ async function startServer() {
         activeChallengesCount,
         activePrizesCount,
       },
+      localFallbackMode: true,
+      source: 'LOCAL_STORE',
     });
   });
 
@@ -3967,6 +3969,8 @@ async function startServer() {
         activeChallengesCount,
         activePrizesCount,
       },
+      localFallbackMode: true,
+      source: 'LOCAL_STORE',
     });
   });
 
@@ -5697,6 +5701,8 @@ async function startServer() {
             emailsRecoveredCount: recovery.emailsRecoveredCount,
             datesRecoveredCount: recovery.datesRecoveredCount,
             recoveredUsers: recovery.recoveredUsers,
+            localFallbackMode: true,
+            source: 'LOCAL_STORE',
           });
         }
         return res.status(400).json({ error: 'Unsupported system health action.' });

@@ -47,6 +47,7 @@ import {
 import { PeerReviewMonitoringPanel } from '../components/PeerReviewMonitoringPanel';
 import { readSafeJson, writeSafeJson } from '../services/firebase/safeStorage';
 import { formatAccountCreatedDate, parseValidIsoTimestamp } from '../utils/dateUtils';
+import { normalizeImpactSettings } from '../utils/impactUtils';
 import {
   ShieldAlert,
   Award,
@@ -110,7 +111,8 @@ import {
   fetchMasterChallengeGroupsFromFirestore,
   syncChallengePeerReviewModeInFirestore,
   fetchImpactSettingsFromFirestore,
-  restoreRankingsDataInFirestore,
+  computeAuthoritativeSystemStats,
+  restoreSystemAndRosterInFirestore,
   getCurrentFirestoreServiceStatus,
   isQuotaCircuitOpen,
 } from '../services/firebase/firestoreService';
@@ -179,6 +181,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   const [registeredUsers, setRegisteredUsers] = useState<User[]>([]);
   const [isRecoveringUsers, setIsRecoveringUsers] = useState(false);
   const [isRestoringRankings, setIsRestoringRankings] = useState(false);
+  const [isRestoringSystem, setIsRestoringSystem] = useState(false);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [impactSettings, setImpactSettings] = useState<ImpactSettings | null>(null);
   const [orgProfile, setOrgProfile] = useState<OrganizationProfile>(DEFAULT_ORGANIZATION_PROFILE);
@@ -354,15 +357,94 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   // New admin email state
   const [newAdminEmail, setNewAdminEmail] = useState('');
 
+  const sortedRegisteredUsers = useMemo(() => {
+    return [...registeredUsers].sort((a, b) => {
+      const ptsDiff = (Number(b.verifiedPoints) || 0) - (Number(a.verifiedPoints) || 0);
+      if (ptsDiff !== 0) return ptsDiff;
+      const actsDiff = (Number(b.verifiedActionsCount) || 0) - (Number(a.verifiedActionsCount) || 0);
+      if (actsDiff !== 0) return actsDiff;
+      const aTime = parseValidIsoTimestamp(a.createdAt) ?? Number.MAX_SAFE_INTEGER;
+      const bTime = parseValidIsoTimestamp(b.createdAt) ?? Number.MAX_SAFE_INTEGER;
+      if (aTime !== bTime) return aTime - bTime;
+      return (a.fullName || '').localeCompare(b.fullName || '');
+    });
+  }, [registeredUsers]);
+
+  const applyRestoredSystemPayload = async (payload: {
+    users?: User[];
+    submissions?: ProofSubmission[];
+    stats?: SystemStats;
+    rankings?: RankingsResponse;
+  }) => {
+    if (Array.isArray(payload.users) && payload.users.length > 0) {
+      setRegisteredUsers(payload.users);
+      await setCachedCategory('registeredUsers', payload.users).catch(() => {});
+    }
+    if (Array.isArray(payload.submissions) && payload.submissions.length > 0) {
+      const sortedSubs = [...payload.submissions].sort(
+        (a, b) => new Date(b.submittedAt || 0).getTime() - new Date(a.submittedAt || 0).getTime()
+      );
+      setSubmissions(sortedSubs);
+      await setCachedCategory('adminSubmissions', sortedSubs).catch(() => {});
+    }
+    if (payload.stats) {
+      const freshSnapshot: CachedSystemStatsSnapshot = {
+        stats: payload.stats,
+        lastUpdatedAt: new Date().toISOString(),
+        source: 'live',
+        availability: 'fresh',
+      };
+      setStats(payload.stats);
+      setStatsMeta(freshSnapshot);
+      if (user?.id) {
+        await setCachedCategory('systemStats', freshSnapshot, { uid: user.id }).catch(() => {});
+      }
+    }
+    if (payload.rankings) {
+      await setCachedCategory('rankings', payload.rankings).catch(() => {});
+      onRankingsRestored?.(payload.rankings);
+    }
+  };
+
   const handleRecoverUserAccounts = async (isAuto = false) => {
-    if (!isTopAdmin || isRecoveringUsers) return;
+    if (!isTopAdmin || isRecoveringUsers || isRestoringSystem) return;
     setIsRecoveringUsers(true);
     try {
-      const res = await api.recoverUserAccounts();
-      if (Array.isArray(res?.recoveredUsers) && res.recoveredUsers.length > 0) {
-        setRegisteredUsers(res.recoveredUsers);
-        await setCachedCategory('registeredUsers', res.recoveredUsers).catch(() => {});
+      const apiRes = await api.recoverUserAccounts().catch(() => null);
+      if (apiRes?.success && !apiRes.localFallbackMode) {
+        await applyRestoredSystemPayload({
+          users: apiRes.recoveredUsers,
+          stats: apiRes.stats,
+          rankings: apiRes.rankings,
+        });
+        if (typeof window !== 'undefined') {
+          try {
+            window.localStorage.setItem('areuse_user_recovery_done_v2', '1');
+          } catch {
+            // ignore storage write errors
+          }
+        }
+        onRefreshData();
+        if (!isAuto) {
+          showMsg(
+            'success',
+            `Recovered ${apiRes.emailsRecoveredCount} missing emails and ${apiRes.datesRecoveredCount} original creation dates across ${apiRes.updatedCount} accounts.`
+          );
+        }
+        return;
       }
+
+      const fsRes = await restoreSystemAndRosterInFirestore({
+        isTopAdmin: true,
+        challenges,
+        prizes,
+      });
+      await applyRestoredSystemPayload({
+        users: fsRes.users,
+        submissions: fsRes.submissions,
+        stats: fsRes.stats,
+        rankings: fsRes.rankings,
+      });
       if (typeof window !== 'undefined') {
         try {
           window.localStorage.setItem('areuse_user_recovery_done_v2', '1');
@@ -370,10 +452,11 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
           // ignore storage write errors
         }
       }
+      onRefreshData();
       if (!isAuto) {
         showMsg(
           'success',
-          `Recovered ${res.emailsRecoveredCount} missing emails and ${res.datesRecoveredCount} original creation dates across ${res.updatedCount} accounts.`
+          `Recovered ${fsRes.emailsRecoveredCount} emails, ${fsRes.datesRecoveredCount} creation dates, and repaired ${fsRes.repairedUsersCount} account(s) from Firestore history.`
         );
       }
     } catch (err: any) {
@@ -386,29 +469,40 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   };
 
   const handleRestoreRankingData = async () => {
-    if (!isTopAdmin || isRestoringRankings) return;
+    if (!isTopAdmin || isRestoringRankings || isRestoringSystem) return;
     setIsRestoringRankings(true);
     try {
       const apiRes = await api.restoreRankingData().catch(() => null);
-      if (apiRes?.success && apiRes?.rankings) {
-        await setCachedCategory('rankings', apiRes.rankings).catch(() => {});
-        onRankingsRestored?.(apiRes.rankings);
+      if (apiRes?.success && !apiRes.localFallbackMode && apiRes?.rankings) {
+        await applyRestoredSystemPayload({
+          users: apiRes.users,
+          stats: apiRes.stats,
+          rankings: apiRes.rankings,
+        });
         onRefreshData();
         void loadAllAdminData(true);
         showMsg(
           'success',
-          `Ranking data restored cleanly (${apiRes.totalUsersRanked} ranked members, ${apiRes.repairedUsersCount} account stat(s) repaired, saved to database).`
+          `Ranking data, member stats, and roster restored cleanly (${apiRes.totalUsersRanked} ranked members, ${apiRes.repairedUsersCount} account(s) repaired).`
         );
         return;
       }
 
-      const fsRes = await restoreRankingsDataInFirestore({ isTopAdmin: true });
-      onRankingsRestored?.(fsRes.rankings);
+      const fsRes = await restoreSystemAndRosterInFirestore({
+        isTopAdmin: true,
+        challenges,
+        prizes,
+      });
+      await applyRestoredSystemPayload({
+        users: fsRes.users,
+        submissions: fsRes.submissions,
+        stats: fsRes.stats,
+        rankings: fsRes.rankings,
+      });
       onRefreshData();
-      void loadAllAdminData(true);
       showMsg(
         'success',
-        `Ranking data restored cleanly (${fsRes.totalUsersRanked} ranked members, ${fsRes.repairedUsersCount} account stat(s) repaired${
+        `Ranking data & roster restored cleanly (${fsRes.totalUsersRanked} ranked members, ${fsRes.repairedUsersCount} account(s) repaired${
           fsRes.savedToFirestore ? ', snapshot saved to Firestore' : ''
         }).`
       );
@@ -416,6 +510,48 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       showMsg('error', err?.message || 'Unable to restore ranking data right now.');
     } finally {
       setIsRestoringRankings(false);
+    }
+  };
+
+  const handleRestoreSystemAndRoster = async () => {
+    if (!isTopAdmin || isRestoringSystem || isRestoringRankings || isRecoveringUsers) return;
+    setIsRestoringSystem(true);
+    try {
+      const apiRes = await api.restoreSystemAndRoster().catch(() => null);
+      if (apiRes?.success && !apiRes.localFallbackMode) {
+        await applyRestoredSystemPayload({
+          users: apiRes.users,
+          stats: apiRes.stats,
+          rankings: apiRes.rankings,
+        });
+        onRefreshData();
+        showMsg(
+          'success',
+          `System stats & member roster restored (${apiRes.users?.length || 0} accounts, ${apiRes.stats?.totalVerifiedActions || 0} verified actions, ${apiRes.repairedUsersCount} repaired).`
+        );
+        return;
+      }
+
+      const fsRes = await restoreSystemAndRosterInFirestore({
+        isTopAdmin: true,
+        challenges,
+        prizes,
+      });
+      await applyRestoredSystemPayload({
+        users: fsRes.users,
+        submissions: fsRes.submissions,
+        stats: fsRes.stats,
+        rankings: fsRes.rankings,
+      });
+      onRefreshData();
+      showMsg(
+        'success',
+        `System stats & member roster restored (${fsRes.users.length} accounts, ${fsRes.stats.totalVerifiedActions} verified actions, ${fsRes.emailsRecoveredCount || 0} emails & ${fsRes.datesRecoveredCount || 0} dates recovered).`
+      );
+    } catch (err: any) {
+      showMsg('error', err?.message || 'Unable to restore system stats & member roster.');
+    } finally {
+      setIsRestoringSystem(false);
     }
   };
 
@@ -456,16 +592,17 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       ]);
 
       const [statsRes, adminsRes, usersRes, auditRes, impactRes, orgRes, payRes] = await Promise.all([
-        api.getSystemStats().catch(() => ({ stats: null })),
+        api.getSystemStats().catch(() => ({ stats: null, localFallbackMode: true })),
         api.getAdmins().catch(() => ({ admins: [] })),
-        api.getRegisteredUsers().catch(() => ({ users: [] })),
+        api.getRegisteredUsers().catch(() => ({ users: [], localFallbackMode: true })),
         api.getAuditLogs().catch(() => ({ auditLogs: [] })),
         shouldFetchImpact ? api.getImpactSettings().catch(() => ({ settings: null })) : Promise.resolve({ settings: null }),
         shouldFetchOrg ? api.getOrgProfile().catch(() => ({ profile: null })) : Promise.resolve({ profile: null }),
         api.getAdminPaymentSettings().catch(() => ({ settings: null })),
       ]);
 
-      const resolvedStats = statsRes.stats;
+      const resolvedStats = statsRes.localFallbackMode ? null : statsRes.stats;
+      const authoritativeApiUsers = usersRes.localFallbackMode ? [] : usersRes.users || [];
 
       // Resolve admins list from API and cached Firestore reader
       let resolvedAdmins = adminsRes.admins || [];
@@ -476,38 +613,34 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         setAdmins(resolvedAdmins);
       }
 
-      // Prefer Firestore user roster (with reconciled stats), merging API users if present
+      // Prefer Firestore user roster (with reconciled stats), merging authoritative API users if present
       let fsUsersFetchFailed = false;
       const fsUsers = await fetchRegisteredUsersFromFirestore(true, forceRefresh).catch(() => {
         fsUsersFetchFailed = true;
         return [] as User[];
       });
       const userMap = new Map<string, User>();
-      (usersRes.users || []).forEach((u) => u?.id && userMap.set(u.id, u));
+      authoritativeApiUsers.forEach((u) => u?.id && userMap.set(u.id, u));
       fsUsers.forEach((u) => u?.id && userMap.set(u.id, u));
       const resolvedUsers = Array.from(userMap.values());
       if (resolvedUsers.length > 0 || !fsUsersFetchFailed) {
         setRegisteredUsers(resolvedUsers);
-        const alreadyRecovered =
-          typeof window !== 'undefined' &&
-          window.localStorage.getItem('areuse_user_recovery_done_v2') === '1';
-        if (!alreadyRecovered && !autoRecoveryTriggeredRef.current && resolvedUsers.length > 0) {
-          const needsRecovery = resolvedUsers.some(
-            (u) => !u.email?.trim() || parseValidIsoTimestamp(u.createdAt) === null
-          );
-          if (needsRecovery) {
-            autoRecoveryTriggeredRef.current = true;
-            void handleRecoverUserAccounts(true);
-          }
+        if (resolvedUsers.length > 0) {
+          await setCachedCategory('registeredUsers', resolvedUsers).catch(() => {});
         }
       }
 
       if (auditRes.auditLogs) setAuditLogs(auditRes.auditLogs);
+      let resolvedImpactSettings: ImpactSettings = impactSettings || normalizeImpactSettings();
       if (impactRes.settings) {
-        setImpactSettings(impactRes.settings);
+        resolvedImpactSettings = normalizeImpactSettings(impactRes.settings);
+        setImpactSettings(resolvedImpactSettings);
       } else {
         const fsImpact = await fetchImpactSettingsFromFirestore(forceRefresh).catch(() => null);
-        if (fsImpact) setImpactSettings(fsImpact);
+        if (fsImpact) {
+          resolvedImpactSettings = normalizeImpactSettings(fsImpact);
+          setImpactSettings(resolvedImpactSettings);
+        }
       }
 
       // Resolve organization profile: prioritize cache/Firestore (consistent with App.tsx) and fall back to API/defaults
@@ -523,7 +656,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
 
       if (payRes.settings) setPaymentSettings(payRes.settings);
 
-      // Load all user submissions from Firestore and API
+      // Load all user submissions from Firestore and authoritative API
       const mergedSubs = new Map<string, ProofSubmission>();
       let fsSubsFailed = false;
       try {
@@ -536,10 +669,12 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       let apiSubsSucceeded = false;
       try {
         const apiSubs = await api.getAdminSubmissions();
-        apiSubsSucceeded = true;
-        (apiSubs?.submissions || []).forEach((s) => {
-          if (!mergedSubs.has(s.id)) mergedSubs.set(s.id, s);
-        });
+        if (!apiSubs?.localFallbackMode) {
+          apiSubsSucceeded = true;
+          (apiSubs?.submissions || []).forEach((s) => {
+            if (!mergedSubs.has(s.id)) mergedSubs.set(s.id, s);
+          });
+        }
       } catch {
         // Backend unavailable
       }
@@ -548,6 +683,25 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       );
       if (combinedSubs.length > 0 || (!fsSubsFailed && !isQuotaCircuitOpen())) {
         setSubmissions(combinedSubs);
+      }
+
+      if (resolvedUsers.length > 0 && !autoRecoveryTriggeredRef.current) {
+        const alreadyRecovered =
+          typeof window !== 'undefined' &&
+          window.localStorage.getItem('areuse_user_recovery_done_v2') === '1';
+        const approvedAuthorIds = new Set(
+          combinedSubs.filter((s) => s.status === 'APPROVED').map((s) => s.userId)
+        );
+        const needsRecovery = resolvedUsers.some(
+          (u) =>
+            !u.email?.trim() ||
+            parseValidIsoTimestamp(u.createdAt) === null ||
+            (approvedAuthorIds.has(u.id) && (Number(u.verifiedPoints) || 0) <= 0)
+        );
+        if (needsRecovery && (!alreadyRecovered || approvedAuthorIds.size > 0)) {
+          autoRecoveryTriggeredRef.current = true;
+          void handleRecoverUserAccounts(true);
+        }
       }
 
       const hasAuthoritativeSource =
@@ -570,73 +724,14 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         return;
       }
 
-      // Authoritative calculation guarantees 100% accurate System Stats on Vercel and all platforms
-      const pendingCount = combinedSubs.filter((s) => s.status === 'PENDING').length;
-      const approvedSubs = combinedSubs.filter((s) => s.status === 'APPROVED');
-      const approvedCount = approvedSubs.length;
-      const rejectedCount = combinedSubs.filter((s) => s.status === 'REJECTED').length;
-
-      const bagsFromSubmissions = approvedSubs.reduce((sum, s) => sum + (Number(s.bagsAvoided) || 0), 0);
-      const bagsFromUsers = resolvedUsers.reduce((sum, u) => sum + (Number(u.verifiedBagsAvoided) || 0), 0);
-      const totalBags = Math.max(
-        bagsFromSubmissions,
-        bagsFromUsers,
-        resolvedStats?.totalVerifiedBagsAvoided || 0,
-        cachedStatsEntry?.data?.stats?.totalVerifiedBagsAvoided || 0
-      );
-
-      const co2MinSubs = approvedSubs.reduce((sum, s) => sum + (Number(s.co2eGramsMin) || 0), 0);
-      const co2MinUsers = resolvedUsers.reduce((sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMin) || 0), 0);
-      const totalCo2MinGrams = Math.max(co2MinSubs, co2MinUsers);
-
-      const co2MaxSubs = approvedSubs.reduce((sum, s) => sum + (Number(s.co2eGramsMax) || 0), 0);
-      const co2MaxUsers = resolvedUsers.reduce((sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMax) || 0), 0);
-      const totalCo2MaxGrams = Math.max(co2MaxSubs, co2MaxUsers);
-
-      const computedStats: SystemStats = {
-        registeredUsersCount: Math.max(
-          resolvedUsers.length,
-          resolvedStats?.registeredUsersCount || 0,
-          cachedStatsEntry?.data?.stats?.registeredUsersCount || 0
-        ),
-        pendingSubmissionsCount:
-          combinedSubs.length > 0
-            ? pendingCount
-            : resolvedStats?.pendingSubmissionsCount ?? cachedStatsEntry?.data?.stats?.pendingSubmissionsCount ?? 0,
-        approvedSubmissionsCount:
-          combinedSubs.length > 0
-            ? approvedCount
-            : resolvedStats?.approvedSubmissionsCount ?? cachedStatsEntry?.data?.stats?.approvedSubmissionsCount ?? 0,
-        rejectedSubmissionsCount:
-          combinedSubs.length > 0
-            ? rejectedCount
-            : resolvedStats?.rejectedSubmissionsCount ?? cachedStatsEntry?.data?.stats?.rejectedSubmissionsCount ?? 0,
-        totalVerifiedActions: Math.max(
-          approvedCount,
-          resolvedUsers.reduce((sum, u) => sum + (Number(u.verifiedActionsCount) || 0), 0),
-          resolvedStats?.totalVerifiedActions || 0,
-          cachedStatsEntry?.data?.stats?.totalVerifiedActions || 0
-        ),
-        totalVerifiedBagsAvoided: totalBags,
-        totalCo2eAvoidedKgMin:
-          totalCo2MinGrams > 0
-            ? Number((totalCo2MinGrams / 1000).toFixed(2))
-            : resolvedStats?.totalCo2eAvoidedKgMin || cachedStatsEntry?.data?.stats?.totalCo2eAvoidedKgMin || 0,
-        totalCo2eAvoidedKgMax:
-          totalCo2MaxGrams > 0
-            ? Number((totalCo2MaxGrams / 1000).toFixed(2))
-            : resolvedStats?.totalCo2eAvoidedKgMax || cachedStatsEntry?.data?.stats?.totalCo2eAvoidedKgMax || 0,
-        activeChallengesCount:
-          challenges.filter((c) => c.status === 'ACTIVE').length ||
-          resolvedStats?.activeChallengesCount ||
-          cachedStatsEntry?.data?.stats?.activeChallengesCount ||
-          0,
-        activePrizesCount:
-          prizes.filter((p) => p.status === 'ACTIVE').length ||
-          resolvedStats?.activePrizesCount ||
-          cachedStatsEntry?.data?.stats?.activePrizesCount ||
-          0,
-      };
+      const computedStats = computeAuthoritativeSystemStats({
+        users: resolvedUsers,
+        submissions: combinedSubs,
+        challenges,
+        prizes,
+        impactSettings: resolvedImpactSettings,
+        baseStats: resolvedStats || cachedStatsEntry?.data?.stats || null,
+      });
 
       const hasAnyMetric =
         computedStats.registeredUsersCount > 0 ||
@@ -2131,15 +2226,26 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                 <p className="text-[11px] font-semibold text-amber-700">{statsMeta.errorReason}</p>
               )}
             </div>
-            <button
-              type="button"
-              onClick={() => void loadAllAdminData(true)}
-              disabled={isLoading}
-              className="px-3.5 py-2 rounded-xl bg-[#2C1810] text-[#D4AF37] hover:bg-[#3E2723] text-xs font-bold flex items-center gap-2 transition-all cursor-pointer shadow-2xs self-start sm:self-auto disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-              <span>Recalculate &amp; Sync Stats</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+              <button
+                type="button"
+                onClick={() => void handleRestoreSystemAndRoster()}
+                disabled={isRestoringSystem || isRestoringRankings || isRecoveringUsers}
+                className="px-3.5 py-2 rounded-xl bg-[#D4AF37] text-[#2C1810] hover:bg-[#c9a32f] text-xs font-bold flex items-center gap-2 transition-all cursor-pointer shadow-2xs disabled:opacity-50"
+              >
+                <RotateCcw className={`w-3.5 h-3.5 ${isRestoringSystem ? 'animate-spin' : ''}`} />
+                <span>{isRestoringSystem ? 'Restoring System Info...' : 'Restore System Info'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void loadAllAdminData(true)}
+                disabled={isLoading || isRestoringSystem}
+                className="px-3.5 py-2 rounded-xl bg-[#2C1810] text-[#D4AF37] hover:bg-[#3E2723] text-xs font-bold flex items-center gap-2 transition-all cursor-pointer shadow-2xs disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+                <span>Recalculate &amp; Sync Stats</span>
+              </button>
+            </div>
           </div>
 
           {/* Core Metrics 4-Card Grid */}
@@ -5272,7 +5378,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
           <div className="p-4 border-b border-[#2C1810]/10 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
             <div>
               <h3 className="text-xs font-bold uppercase text-[#2C1810]">
-                Registered Movement Accounts ({registeredUsers.length})
+                Registered Movement Accounts ({sortedRegisteredUsers.length})
               </h3>
               <p className="text-[11px] text-[#8D6E63] sm:hidden mt-0.5">
                 Swipe left or right on the table to view emails and account details.
@@ -5281,17 +5387,26 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => void handleRestoreRankingData()}
-                disabled={isRestoringRankings}
+                onClick={() => void handleRestoreSystemAndRoster()}
+                disabled={isRestoringSystem || isRestoringRankings || isRecoveringUsers}
                 className="px-3 py-1.5 rounded-xl bg-[#D4AF37] text-[#2C1810] hover:bg-[#c9a32f] text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
-                <Trophy className={`w-3.5 h-3.5 ${isRestoringRankings ? 'animate-pulse' : ''}`} />
+                <Trophy className={`w-3.5 h-3.5 ${isRestoringSystem ? 'animate-pulse' : ''}`} />
+                <span>{isRestoringSystem ? 'Restoring Roster...' : 'Restore Roster & Stats'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleRestoreRankingData()}
+                disabled={isRestoringRankings || isRestoringSystem}
+                className="px-3 py-1.5 rounded-xl bg-white border border-[#2C1810]/15 text-[#2C1810] hover:border-[#D4AF37] text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Trophy className={`w-3.5 h-3.5 text-[#D4AF37] ${isRestoringRankings ? 'animate-pulse' : ''}`} />
                 <span>{isRestoringRankings ? 'Restoring Rankings...' : 'Restore Ranking Data'}</span>
               </button>
               <button
                 type="button"
                 onClick={() => void handleRecoverUserAccounts(false)}
-                disabled={isRecoveringUsers}
+                disabled={isRecoveringUsers || isRestoringSystem}
                 className="px-3 py-1.5 rounded-xl bg-[#2C1810] text-[#D4AF37] hover:bg-[#3E2723] text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 <RotateCcw className={`w-3.5 h-3.5 ${isRecoveringUsers ? 'animate-spin' : ''}`} />
@@ -5314,14 +5429,14 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#2C1810]/5">
-                {registeredUsers.length === 0 ? (
+                {sortedRegisteredUsers.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="px-6 py-8 text-center text-[#8D6E63]">
                       No accounts registered in database yet.
                     </td>
                   </tr>
                 ) : (
-                  registeredUsers.map((u) => (
+                  sortedRegisteredUsers.map((u) => (
                     <tr key={u.id} className="hover:bg-[#FDFBF7]">
                       <td className="px-4 sm:px-6 py-3 font-semibold text-[#2C1810] whitespace-nowrap">{u.fullName}</td>
                       <td className="px-4 sm:px-6 py-3 whitespace-nowrap">
@@ -5335,7 +5450,12 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                           {u.role}
                         </span>
                       </td>
-                      <td className="px-4 sm:px-6 py-3 font-bold text-[#D4AF37] tabular-nums whitespace-nowrap">{u.verifiedPoints || 0}</td>
+                      <td className="px-4 sm:px-6 py-3 whitespace-nowrap">
+                        <span className="font-bold text-[#D4AF37] tabular-nums block">{u.verifiedPoints || 0}</span>
+                        <span className="text-[10px] text-[#8D6E63] tabular-nums block">
+                          {u.verifiedActionsCount || 0} actions • {u.verifiedBagsAvoided || 0} bags
+                        </span>
+                      </td>
                       <td className="px-4 sm:px-6 py-3 text-[#8D6E63] tabular-nums whitespace-nowrap">
                         {formatAccountCreatedDate(u.createdAt)}
                       </td>
