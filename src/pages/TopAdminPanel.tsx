@@ -5156,104 +5156,118 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       {/* Tab 8: Member Roster */}
       {activeTab === 'users' && (
         <div className="rounded-2xl bg-white border border-[#2C1810]/10 overflow-hidden">
-          <div className="p-4 border-b border-[#2C1810]/10 flex items-center justify-between">
-            <h3 className="text-xs font-bold uppercase text-[#2C1810]">
-              Registered Movement Accounts ({registeredUsers.length})
-            </h3>
+          <div className="p-4 border-b border-[#2C1810]/10 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5">
+            <div>
+              <h3 className="text-xs font-bold uppercase text-[#2C1810]">
+                Registered Movement Accounts ({registeredUsers.length})
+              </h3>
+              <p className="text-[11px] text-[#8D6E63] sm:hidden mt-0.5">
+                Swipe left or right on the table to view emails and account details.
+              </p>
+            </div>
             <span className="text-[11px] text-[#8D6E63]">No simulated members. Only verified accounts.</span>
           </div>
 
-          <table className="w-full text-left text-xs">
-            <thead className="bg-[#F7F4EE] border-b border-[#2C1810]/10 text-[#5D4037] uppercase font-bold text-[10px]">
-              <tr>
-                <th className="px-6 py-3">Member Name</th>
-                <th className="px-6 py-3">Classification</th>
-                <th className="px-6 py-3">Email</th>
-                <th className="px-6 py-3">Role</th>
-                <th className="px-6 py-3">Verified Points</th>
-                <th className="px-6 py-3">Created</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#2C1810]/5">
-              {registeredUsers.length === 0 ? (
+          <div className="w-full overflow-x-auto touch-pan-x overscroll-x-contain">
+            <table className="w-full min-w-[780px] text-left text-xs">
+              <thead className="bg-[#F7F4EE] border-b border-[#2C1810]/10 text-[#5D4037] uppercase font-bold text-[10px]">
                 <tr>
-                  <td colSpan={6} className="px-6 py-8 text-center text-[#8D6E63]">
-                    No accounts registered in database yet.
-                  </td>
+                  <th className="px-4 sm:px-6 py-3 whitespace-nowrap">Member Name</th>
+                  <th className="px-4 sm:px-6 py-3 whitespace-nowrap">Classification</th>
+                  <th className="px-4 sm:px-6 py-3 whitespace-nowrap">Email</th>
+                  <th className="px-4 sm:px-6 py-3 whitespace-nowrap">Role</th>
+                  <th className="px-4 sm:px-6 py-3 whitespace-nowrap">Verified Points</th>
+                  <th className="px-4 sm:px-6 py-3 whitespace-nowrap">Created</th>
                 </tr>
-              ) : (
-                registeredUsers.map((u) => (
-                  <tr key={u.id} className="hover:bg-[#FDFBF7]">
-                    <td className="px-6 py-3 font-semibold text-[#2C1810]">{u.fullName}</td>
-                    <td className="px-6 py-3">
-                      <MembershipBadgeIcon category={u.membershipCategory} showLabel size="sm" />
-                    </td>
-                    <td className="px-6 py-3 text-[#5D4037]">{u.email}</td>
-                    <td className="px-6 py-3">
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#F7F4EE] text-[#2C1810]">
-                        {u.role}
-                      </span>
-                    </td>
-                    <td className="px-6 py-3 font-bold text-[#D4AF37]">{u.verifiedPoints || 0}</td>
-                    <td className="px-6 py-3 text-[#8D6E63]">
-                      {new Date(u.createdAt).toLocaleDateString()}
+              </thead>
+              <tbody className="divide-y divide-[#2C1810]/5">
+                {registeredUsers.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-6 py-8 text-center text-[#8D6E63]">
+                      No accounts registered in database yet.
                     </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+                ) : (
+                  registeredUsers.map((u) => (
+                    <tr key={u.id} className="hover:bg-[#FDFBF7]">
+                      <td className="px-4 sm:px-6 py-3 font-semibold text-[#2C1810] whitespace-nowrap">{u.fullName}</td>
+                      <td className="px-4 sm:px-6 py-3 whitespace-nowrap">
+                        <MembershipBadgeIcon category={u.membershipCategory} showLabel size="sm" />
+                      </td>
+                      <td className="px-4 sm:px-6 py-3 text-[#5D4037] whitespace-nowrap select-all">{u.email}</td>
+                      <td className="px-4 sm:px-6 py-3 whitespace-nowrap">
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#F7F4EE] text-[#2C1810]">
+                          {u.role}
+                        </span>
+                      </td>
+                      <td className="px-4 sm:px-6 py-3 font-bold text-[#D4AF37] tabular-nums whitespace-nowrap">{u.verifiedPoints || 0}</td>
+                      <td className="px-4 sm:px-6 py-3 text-[#8D6E63] tabular-nums whitespace-nowrap">
+                        {new Date(u.createdAt).toLocaleDateString()}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
       {/* Tab 9: Audit Trail */}
       {activeTab === 'audit' && (
         <div className="rounded-2xl bg-white border border-[#2C1810]/10 overflow-hidden">
-          <div className="p-4 border-b border-[#2C1810]/10 flex items-center justify-between">
-            <h3 className="text-xs font-bold uppercase text-[#2C1810]">
-              System Administrative Audit Trail
-            </h3>
+          <div className="p-4 border-b border-[#2C1810]/10 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5">
+            <div>
+              <h3 className="text-xs font-bold uppercase text-[#2C1810]">
+                System Administrative Audit Trail
+              </h3>
+              <p className="text-[11px] text-[#8D6E63] sm:hidden mt-0.5">
+                Swipe left or right on the table to view full audit details.
+              </p>
+            </div>
             <span className="text-[11px] text-[#8D6E63]">Immutable log of administrative interventions</span>
           </div>
 
-          <table className="w-full text-left text-xs">
-            <thead className="bg-[#F7F4EE] border-b border-[#2C1810]/10 text-[#5D4037] uppercase font-bold text-[10px]">
-              <tr>
-                <th className="px-6 py-3">Timestamp</th>
-                <th className="px-6 py-3">Administrator</th>
-                <th className="px-6 py-3">Action</th>
-                <th className="px-6 py-3">Details</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#2C1810]/5">
-              {auditLogs.length === 0 ? (
+          <div className="w-full overflow-x-auto touch-pan-x overscroll-x-contain">
+            <table className="w-full min-w-[700px] text-left text-xs">
+              <thead className="bg-[#F7F4EE] border-b border-[#2C1810]/10 text-[#5D4037] uppercase font-bold text-[10px]">
                 <tr>
-                  <td colSpan={4} className="px-6 py-8 text-center text-[#8D6E63]">
-                    No audit records logged yet.
-                  </td>
+                  <th className="px-4 sm:px-6 py-3 whitespace-nowrap">Timestamp</th>
+                  <th className="px-4 sm:px-6 py-3 whitespace-nowrap">Administrator</th>
+                  <th className="px-4 sm:px-6 py-3 whitespace-nowrap">Action</th>
+                  <th className="px-4 sm:px-6 py-3 whitespace-nowrap">Details</th>
                 </tr>
-              ) : (
-                auditLogs.map((log) => (
-                  <tr key={log.id} className="hover:bg-[#FDFBF7]">
-                    <td className="px-6 py-3 whitespace-nowrap text-[#8D6E63]">
-                      {new Date(log.timestamp).toLocaleString()}
-                    </td>
-                    <td className="px-6 py-3 font-semibold text-[#2C1810]">
-                      {log.adminEmail}
-                    </td>
-                    <td className="px-6 py-3">
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#2C1810]/5 text-[#2C1810]">
-                        {log.action}
-                      </span>
-                    </td>
-                    <td className="px-6 py-3 text-[#5D4037] max-w-md">
-                      {log.details}
+              </thead>
+              <tbody className="divide-y divide-[#2C1810]/5">
+                {auditLogs.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="px-6 py-8 text-center text-[#8D6E63]">
+                      No audit records logged yet.
                     </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+                ) : (
+                  auditLogs.map((log) => (
+                    <tr key={log.id} className="hover:bg-[#FDFBF7]">
+                      <td className="px-4 sm:px-6 py-3 whitespace-nowrap text-[#8D6E63] tabular-nums">
+                        {new Date(log.timestamp).toLocaleString()}
+                      </td>
+                      <td className="px-4 sm:px-6 py-3 font-semibold text-[#2C1810] whitespace-nowrap">
+                        {log.adminEmail}
+                      </td>
+                      <td className="px-4 sm:px-6 py-3 whitespace-nowrap">
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#2C1810]/5 text-[#2C1810]">
+                          {log.action}
+                        </span>
+                      </td>
+                      <td className="px-4 sm:px-6 py-3 text-[#5D4037] min-w-[260px] max-w-md">
+                        {log.details}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
