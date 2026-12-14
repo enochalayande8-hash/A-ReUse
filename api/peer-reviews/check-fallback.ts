@@ -1,3 +1,4 @@
+import { FieldValue } from 'firebase-admin/firestore';
 import {
   getAdminFirestore,
   hasServiceAccountCredentials,
@@ -15,9 +16,10 @@ import {
 } from '../_lib/notificationAuth.js';
 import { dispatchVerifiedNotificationPush } from '../_lib/notificationPush.js';
 
-const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
-const MIN_VALID_PEER_REVIEWS = 2;
-const STANDARD_PEER_REVIEWS = 5;
+export const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
+export const TWELVE_HOURS_MS = 12 * 60 * 60 * 1000;
+export const MIN_VALID_PEER_REVIEWS = 2;
+export const STANDARD_PEER_REVIEWS = 5;
 const ADMIN_GLOBAL_SWEEP_COOLDOWN_MS = 15 * 60 * 1000;
 const CALLER_CHECK_COOLDOWN_MS = 5 * 60 * 1000;
 const SETTINGS_CACHE_TTL_MS = 15 * 60 * 1000;
@@ -30,21 +32,153 @@ let cachedChallenges: { map: Map<string, Record<string, any>>; expiresAt: number
 let ownSubsIndexUnsupported = false;
 let pendingSubsIndexUnsupported = false;
 
-function calcProportional(approvals: number, count: number, originalPoints: number): number {
+export function calcProportional(approvals: number, count: number, originalPoints: number): number {
   if (count < MIN_VALID_PEER_REVIEWS || originalPoints <= 0) return 0;
   return Math.round((Math.min(approvals, count) / count) * originalPoints * 100) / 100;
 }
 
-function getAnchorMs(sub: Record<string, any>): number {
-  const raw = sub.editedAt || sub.lastSubmittedAt || sub.submittedAt;
-  const parsed = typeof raw === 'string' ? Date.parse(raw) : NaN;
-  return Number.isNaN(parsed) ? Date.now() : parsed;
+export function parseServerTimestampMs(raw: unknown): number | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const parsed = Date.parse(trimmed);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+  if (typeof raw === 'object') {
+    const obj = raw as Record<string, any>;
+    if (typeof obj.toMillis === 'function') {
+      const ms = obj.toMillis();
+      return typeof ms === 'number' && Number.isFinite(ms) ? ms : null;
+    }
+    if (typeof obj.seconds === 'number') {
+      const nano = typeof obj.nanoseconds === 'number' ? obj.nanoseconds : 0;
+      return obj.seconds * 1000 + Math.floor(nano / 1_000_000);
+    }
+    if (typeof obj._seconds === 'number') {
+      const nano = typeof obj._nanoseconds === 'number' ? obj._nanoseconds : 0;
+      return obj._seconds * 1000 + Math.floor(nano / 1_000_000);
+    }
+  }
+  return null;
+}
+
+export function getSubmissionAnchorMs(sub: Record<string, any>, fallbackNowMs: number): number {
+  if (Number(sub.editCount || 0) > 0) {
+    const editedMs = parseServerTimestampMs(sub.editedAt);
+    if (editedMs !== null) return editedMs;
+  }
+  const candidates = [
+    parseServerTimestampMs(sub.submittedAtServer),
+    parseServerTimestampMs(sub._createTimeMs),
+    parseServerTimestampMs(sub.editedAt),
+    parseServerTimestampMs(sub.lastSubmittedAt),
+    parseServerTimestampMs(sub.submittedAt),
+  ];
+  for (const ms of candidates) {
+    if (ms !== null) return ms;
+  }
+  return fallbackNowMs;
+}
+
+export interface ReviewerAvailabilityDecision {
+  action: 'WAIT_NOT_NEEDED' | 'COMPLETE_AVAILABLE_FIRST' | 'START_WAIT' | 'KEEP_WAITING' | 'RELEASE_QUALIFIED';
+  availableDuringWindowCount: number;
+  availableAfterWindowCount: number;
+  waitDeadlineMs: number | null;
+}
+
+/**
+ * Pure server decision engine for Reviewer 5-review / 6-hour availability rule:
+ * - Wait only starts once all currently available eligible submissions are completed (availableAnchors.length === 0) and remainingNeeded > 0.
+ * - Any eligible work arriving BEFORE waitDeadlineMs delays release until reviewed.
+ * - Any eligible work arriving AFTER waitDeadlineMs does NOT block release of an already-qualified reviewer.
+ */
+export function evaluateReviewerWaitWindow(params: {
+  remainingNeeded: number;
+  existingWaitStartMs: number | null;
+  existingWaitDeadlineMs?: number | null;
+  alreadyReleased: boolean;
+  availableAnchorsMs: number[];
+  nowMs: number;
+}): ReviewerAvailabilityDecision {
+  const {
+    remainingNeeded,
+    existingWaitStartMs,
+    existingWaitDeadlineMs,
+    alreadyReleased,
+    availableAnchorsMs,
+    nowMs,
+  } = params;
+
+  if (remainingNeeded <= 0 || alreadyReleased) {
+    return {
+      action: 'WAIT_NOT_NEEDED',
+      availableDuringWindowCount: availableAnchorsMs.length,
+      availableAfterWindowCount: 0,
+      waitDeadlineMs: existingWaitDeadlineMs ?? (existingWaitStartMs !== null ? existingWaitStartMs + SIX_HOURS_MS : null),
+    };
+  }
+
+  if (existingWaitStartMs === null) {
+    if (availableAnchorsMs.length > 0) {
+      return {
+        action: 'COMPLETE_AVAILABLE_FIRST',
+        availableDuringWindowCount: availableAnchorsMs.length,
+        availableAfterWindowCount: 0,
+        waitDeadlineMs: null,
+      };
+    }
+    return {
+      action: 'START_WAIT',
+      availableDuringWindowCount: 0,
+      availableAfterWindowCount: 0,
+      waitDeadlineMs: nowMs + SIX_HOURS_MS,
+    };
+  }
+
+  const waitDeadlineMs =
+    typeof existingWaitDeadlineMs === 'number' && Number.isFinite(existingWaitDeadlineMs)
+      ? existingWaitDeadlineMs
+      : existingWaitStartMs + SIX_HOURS_MS;
+
+  const availableDuringWindowCount = availableAnchorsMs.filter((ms) => ms <= waitDeadlineMs).length;
+  const availableAfterWindowCount = availableAnchorsMs.filter((ms) => ms > waitDeadlineMs).length;
+
+  if (nowMs >= waitDeadlineMs && availableDuringWindowCount === 0) {
+    return {
+      action: 'RELEASE_QUALIFIED',
+      availableDuringWindowCount,
+      availableAfterWindowCount,
+      waitDeadlineMs,
+    };
+  }
+
+  return {
+    action: 'KEEP_WAITING',
+    availableDuringWindowCount,
+    availableAfterWindowCount,
+    waitDeadlineMs,
+  };
 }
 
 function isMissingIndexError(err: unknown): boolean {
   const code = String((err as any)?.code || '').toLowerCase();
   const msg = String((err as any)?.message || err || '').toLowerCase();
   return code === 'failed-precondition' || code === '9' || msg.includes('requires an index');
+}
+
+function mapDocWithServerMeta(d: FirebaseFirestore.QueryDocumentSnapshot | FirebaseFirestore.DocumentSnapshot): Record<string, any> {
+  const createTimeMs =
+    d.createTime && typeof d.createTime.toMillis === 'function' ? d.createTime.toMillis() : undefined;
+  return {
+    id: d.id,
+    ...(d.data() || {}),
+    ...(createTimeMs ? { _createTimeMs: createTimeMs } : {}),
+  } as Record<string, any>;
 }
 
 export default async function handler(req: ApiRequest, res: ApiResponse): Promise<void> {
@@ -78,6 +212,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       if (withinCallerCooldown && withinGlobalCooldown) {
         sendJson(res, 200, {
           success: true,
+          serverNowMs: nowMs,
           releasedSubmissionIds: [],
           fallbackFinalizedIds: [],
           waitStartedSubmissionIds: [],
@@ -120,12 +255,14 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
           .get();
       }
 
-      precheckedCallerSubs = ownSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Record<string, any>));
-      const hasHeld = precheckedCallerSubs.some(
+      precheckedCallerSubs = ownSnap.docs.map((d) => mapDocWithServerMeta(d));
+      const hasHeldOrWaitingChallengeSub = precheckedCallerSubs.some(
         (s) =>
-          s.submissionCategory === 'CHALLENGE' &&
-          s.pointsEntitlementStatus === 'PENDING_OBLIGATION' &&
-          s.peerReviewStatus !== 'OVERRIDDEN'
+          (s.submissionCategory === 'CHALLENGE' || Boolean(s.challengeId)) &&
+          s.peerReviewEnabled === true &&
+          s.peerReviewStatus !== 'OVERRIDDEN' &&
+          !s.peerReviewAvailabilityReleasedAt &&
+          (s.pointsEntitlementStatus === 'PENDING_OBLIGATION' || s.status === 'PENDING')
       );
       const hasFallbackEligible = precheckedCallerSubs.some((s) => {
         if (targetSubIdFilter && s.id !== targetSubIdFilter) return false;
@@ -134,12 +271,13 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         if (s.status !== 'PENDING') return false;
         const completed = Number(s.peerReviewCompletedCount || 0);
         if (completed < MIN_VALID_PEER_REVIEWS || completed >= STANDARD_PEER_REVIEWS) return false;
-        return nowMs - getAnchorMs(s) >= SIX_HOURS_MS;
+        return nowMs - getSubmissionAnchorMs(s, nowMs) >= SIX_HOURS_MS;
       });
 
-      if (!hasHeld && !hasFallbackEligible) {
+      if (!hasHeldOrWaitingChallengeSub && !hasFallbackEligible) {
         sendJson(res, 200, {
           success: true,
+          serverNowMs: nowMs,
           releasedSubmissionIds: [],
           fallbackFinalizedIds: [],
           waitStartedSubmissionIds: [],
@@ -209,25 +347,27 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
 
     const mergedSubMap = new Map<string, Record<string, any>>();
     (precheckedCallerSubs || []).forEach((s) => mergedSubMap.set(s.id, s));
-    subsSnap.docs.forEach((d) => mergedSubMap.set(d.id, { id: d.id, ...d.data() }));
+    subsSnap.docs.forEach((d) => mergedSubMap.set(d.id, mapDocWithServerMeta(d)));
     const allPeerSubs = Array.from(mergedSubMap.values());
 
     const releasedSubmissionIds: string[] = [];
     const fallbackFinalizedIds: string[] = [];
     const waitStartedSubmissionIds: string[] = [];
 
-    // 1) Check reviewer 6-hour availability wait for caller's held challenge submissions
-    const callerHeldSubs = allPeerSubs.filter(
+    // 1) Reviewer 5-review / 6-hour availability rule for caller's challenge submissions
+    const callerTrackableSubs = allPeerSubs.filter(
       (s) =>
         s.userId === caller.uid &&
-        s.submissionCategory === 'CHALLENGE' &&
-        s.pointsEntitlementStatus === 'PENDING_OBLIGATION' &&
-        s.peerReviewStatus !== 'OVERRIDDEN'
+        (s.submissionCategory === 'CHALLENGE' || Boolean(s.challengeId)) &&
+        s.peerReviewEnabled === true &&
+        s.peerReviewStatus !== 'OVERRIDDEN' &&
+        !s.peerReviewAvailabilityReleasedAt &&
+        (s.pointsEntitlementStatus === 'PENDING_OBLIGATION' || s.status === 'PENDING')
     );
 
-    if (callerHeldSubs.length > 0) {
+    if (callerTrackableSubs.length > 0) {
       const heldChallengeIds = Array.from(
-        new Set(callerHeldSubs.map((s) => s.challengeId).filter((v): v is string => Boolean(v)))
+        new Set(callerTrackableSubs.map((s) => s.challengeId).filter((v): v is string => Boolean(v)))
       );
 
       for (const cId of heldChallengeIds) {
@@ -252,12 +392,18 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
           .where('challengeId', '==', cId)
           .where('reviewerId', '==', caller.uid)
           .get();
-        const completedObligationCount = votesSnap.size;
+        const votedSubIds = new Set(
+          votesSnap.docs
+            .map((d) => (d.data() as Record<string, any>)?.submissionId)
+            .filter((v): v is string => typeof v === 'string' && v.length > 0)
+        );
+        const completedObligationCount = Math.max(votesSnap.size, votedSubIds.size);
         const remainingNeeded = Math.max(0, STANDARD_PEER_REVIEWS - completedObligationCount);
 
         const isAvailableOther = (s: Record<string, any>) => {
           if (s.userId === caller.uid || s.challengeId !== cId) return false;
           if (s.peerReviewStatus === 'OVERRIDDEN' || s.peerReviewEnabled !== true) return false;
+          if (votedSubIds.has(s.id)) return false;
           if (isMaster || s.isMasterChallenge === true || s.masterContainerId) {
             if (!callerGroupId || !s.masterGroupId || s.masterGroupId === callerGroupId) {
               return false;
@@ -268,7 +414,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         };
 
         let availableOthers = allPeerSubs.filter(isAvailableOther);
-        // Since >5 extra reviews on finalized challenge submissions still satisfy obligation, verify non-PENDING challenge subs before releasing 6h wait
+        // >5 extra reviews on non-PENDING challenge submissions still count toward obligation
         if (availableOthers.length < remainingNeeded && strictPendingQueryUsed) {
           try {
             const challengeAllSnap = await adminDb
@@ -277,98 +423,134 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
               .where('peerReviewEnabled', '==', true)
               .limit(50)
               .get();
-            const extraSubs = challengeAllSnap.docs.map(
-              (d) => ({ id: d.id, ...d.data() } as Record<string, any>)
-            );
+            const extraSubs = challengeAllSnap.docs.map((d) => mapDocWithServerMeta(d));
+            extraSubs.forEach((es) => {
+              if (!mergedSubMap.has(es.id)) {
+                mergedSubMap.set(es.id, es);
+              }
+            });
             availableOthers = extraSubs.filter(isAvailableOther);
           } catch {
             // Keep pending set if challenge composite index is absent
           }
         }
 
-        const matchingHeld = callerHeldSubs.filter((s) => s.challengeId === cId);
-        const isConstrained = remainingNeeded > 0 && availableOthers.length < remainingNeeded;
+        const availableAnchorsMs = availableOthers.map((s) => getSubmissionAnchorMs(s, nowMs));
+        const matchingTracked = callerTrackableSubs.filter((s) => s.challengeId === cId);
 
-        if (isConstrained) {
-          for (const held of matchingHeld) {
-            const existingStartRaw = held.peerReviewAvailabilityWaitStartedAt;
-            const existingStartMs =
-              typeof existingStartRaw === 'string' ? Date.parse(existingStartRaw) : NaN;
+        for (const held of matchingTracked) {
+          const existingStartMs =
+            parseServerTimestampMs(held.peerReviewAvailabilityWaitStartedAtServer) ??
+            parseServerTimestampMs(held.peerReviewAvailabilityWaitStartedAt);
+          const existingDeadlineMs = parseServerTimestampMs(held.peerReviewAvailabilityWaitDeadlineAt);
 
-            if (Number.isNaN(existingStartMs)) {
-              await adminDb
-                .collection('submissions')
-                .doc(held.id)
-                .update({ peerReviewAvailabilityWaitStartedAt: nowIso });
-              waitStartedSubmissionIds.push(held.id);
-              continue;
-            }
+          const decision = evaluateReviewerWaitWindow({
+            remainingNeeded,
+            existingWaitStartMs: existingStartMs,
+            existingWaitDeadlineMs: existingDeadlineMs,
+            alreadyReleased: Boolean(held.peerReviewAvailabilityReleasedAt),
+            availableAnchorsMs,
+            nowMs,
+          });
 
-            if (
-              availableOthers.length === 0 &&
-              nowMs - existingStartMs >= SIX_HOURS_MS &&
-              !held.peerReviewAvailabilityReleasedAt
-            ) {
-              const releaseRes = await adminDb.runTransaction(async (tx) => {
-                const subRef = adminDb.collection('submissions').doc(held.id);
-                const userRef = adminDb.collection('users').doc(caller.uid);
-                const [sSnap, uSnap] = await Promise.all([tx.get(subRef), tx.get(userRef)]);
-                if (!sSnap.exists || !uSnap.exists) return null;
+          if (decision.action === 'START_WAIT') {
+            const deadlineIso = new Date(nowMs + SIX_HOURS_MS).toISOString();
+            await adminDb
+              .collection('submissions')
+              .doc(held.id)
+              .update({
+                peerReviewAvailabilityWaitStartedAt: nowIso,
+                peerReviewAvailabilityWaitStartedAtServer: FieldValue.serverTimestamp(),
+                peerReviewAvailabilityWaitDeadlineAt: deadlineIso,
+              });
+            held.peerReviewAvailabilityWaitStartedAt = nowIso;
+            held.peerReviewAvailabilityWaitDeadlineAt = deadlineIso;
+            waitStartedSubmissionIds.push(held.id);
+            continue;
+          }
 
-                const subData = sSnap.data() as Record<string, any>;
-                if (
-                  subData.pointsEntitlementStatus !== 'PENDING_OBLIGATION' ||
-                  subData.peerReviewStatus === 'OVERRIDDEN'
-                ) {
-                  return null;
-                }
+          if (decision.action === 'RELEASE_QUALIFIED') {
+            const editSuffix = Number(held.editCount || 0) > 0 ? `_e${Number(held.editCount || 0)}` : '';
+            const txId = `tx_avail_rel_${held.id}${editSuffix}`.slice(0, 128);
 
-                const completed = Number(subData.peerReviewCompletedCount || 0);
-                const approvals = Number(subData.peerReviewApprovalCount || 0);
-                const origPts = Number(
-                  subData.originalChallengePoints || challengeMap.get(cId)?.pointsReward || 15
-                );
-                const earned =
-                  subData.calculatedPeerPoints !== undefined
-                    ? Number(subData.calculatedPeerPoints)
-                    : calcProportional(approvals, completed, origPts);
+            const releaseRes = await adminDb.runTransaction(async (tx) => {
+              const subRef = adminDb.collection('submissions').doc(held.id);
+              const userRef = adminDb.collection('users').doc(caller.uid);
+              const ledgerRef = adminDb.collection('pointsLedger').doc(txId);
+              const [sSnap, uSnap, ledgerSnap] = await Promise.all([
+                tx.get(subRef),
+                tx.get(userRef),
+                tx.get(ledgerRef),
+              ]);
+              if (!sSnap.exists || !uSnap.exists) return null;
 
-                const prevCredited = Number(subData.creditedPoints || 0);
-                const delta = Number((earned - prevCredited).toFixed(2));
-                const tBags =
-                  earned > 0
-                    ? subData.actionType === 'USED_REUSABLE_BAG'
-                      ? bagsPerReusable
-                      : 1
-                    : 0;
-                const tReusable =
-                  earned > 0 && subData.actionType === 'USED_REUSABLE_BAG' ? 1 : 0;
-                const tActions = earned > 0 ? 1 : 0;
-                const tCo2Min = tBags * co2eMinPerBag;
-                const tCo2Max = tBags * co2eMaxPerBag;
+              const subData = sSnap.data() as Record<string, any>;
+              if (
+                subData.peerReviewStatus === 'OVERRIDDEN' ||
+                Boolean(subData.peerReviewAvailabilityReleasedAt)
+              ) {
+                return null;
+              }
 
-                const u = uSnap.data() as Record<string, any>;
-                const prevBal = Number(u.verifiedPoints) || 0;
-                const nextBal = Math.max(0, Number((prevBal + delta).toFixed(2)));
+              const completed = Number(subData.peerReviewCompletedCount || 0);
+              const approvals = Number(subData.peerReviewApprovalCount || 0);
 
+              // If own submission still has <2 valid reviews, unlock reviewer obligation status ONLY without crediting or falsely rejecting
+              if (
+                completed < MIN_VALID_PEER_REVIEWS ||
+                subData.pointsEntitlementStatus !== 'PENDING_OBLIGATION'
+              ) {
                 tx.update(subRef, {
-                  status: earned > 0 ? 'APPROVED' : 'REJECTED',
-                  peerReviewStatus: completed >= STANDARD_PEER_REVIEWS ? 'FINALIZED' : 'INITIAL_CALCULATED',
-                  pointsEntitlementStatus: earned > 0 ? 'CREDITED' : 'NONE',
-                  creditedPoints: earned,
-                  currentPointsEntitlement: earned,
-                  pointsAwarded: earned,
-                  bagsAvoided: tBags,
-                  co2eGramsMin: tCo2Min,
-                  co2eGramsMax: tCo2Max,
-                  actionCredited: tActions,
-                  bagsCountCredited: tBags,
-                  reusableUsesCredited: tReusable,
-                  co2eMinCredited: tCo2Min,
-                  co2eMaxCredited: tCo2Max,
                   peerReviewAvailabilityReleasedAt: nowIso,
                 });
+                return { releasedOnly: true, earned: 0 };
+              }
 
+              const origPts = Number(
+                subData.originalChallengePoints || challengeMap.get(cId)?.pointsReward || 15
+              );
+              const earned =
+                subData.calculatedPeerPoints !== undefined
+                  ? Number(subData.calculatedPeerPoints)
+                  : calcProportional(approvals, completed, origPts);
+
+              const prevCredited = Number(subData.creditedPoints || 0);
+              const delta = Number((earned - prevCredited).toFixed(2));
+              const tBags =
+                earned > 0
+                  ? subData.actionType === 'USED_REUSABLE_BAG'
+                    ? bagsPerReusable
+                    : 1
+                  : 0;
+              const tReusable =
+                earned > 0 && subData.actionType === 'USED_REUSABLE_BAG' ? 1 : 0;
+              const tActions = earned > 0 ? 1 : 0;
+              const tCo2Min = tBags * co2eMinPerBag;
+              const tCo2Max = tBags * co2eMaxPerBag;
+
+              const u = uSnap.data() as Record<string, any>;
+              const prevBal = Number(u.verifiedPoints) || 0;
+              const nextBal = Math.max(0, Number((prevBal + delta).toFixed(2)));
+
+              tx.update(subRef, {
+                status: earned > 0 ? 'APPROVED' : 'REJECTED',
+                peerReviewStatus: completed >= STANDARD_PEER_REVIEWS ? 'FINALIZED' : 'INITIAL_CALCULATED',
+                pointsEntitlementStatus: earned > 0 ? 'CREDITED' : 'NONE',
+                creditedPoints: earned,
+                currentPointsEntitlement: earned,
+                pointsAwarded: earned,
+                bagsAvoided: tBags,
+                co2eGramsMin: tCo2Min,
+                co2eGramsMax: tCo2Max,
+                actionCredited: tActions,
+                bagsCountCredited: tBags,
+                reusableUsesCredited: tReusable,
+                co2eMinCredited: tCo2Min,
+                co2eMaxCredited: tCo2Max,
+                peerReviewAvailabilityReleasedAt: nowIso,
+              });
+
+              if (delta !== 0 || tActions !== Number(subData.actionCredited || 0)) {
                 tx.update(userRef, {
                   verifiedPoints: nextBal,
                   verifiedActionsCount: Math.max(
@@ -394,32 +576,40 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
                     (Number(u.verifiedCo2eAvoidedGramsMax) || 0) +
                       (tCo2Max - Number(subData.co2eMaxCredited || 0))
                   ),
+                  lastReleasedSubmissionId: held.id,
                 });
+              }
 
-                if (delta !== 0) {
-                  const txId = `tx_avail_rel_${held.id}_${Date.now()}`;
-                  tx.set(adminDb.collection('pointsLedger').doc(txId), {
-                    id: txId,
-                    userId: caller.uid,
-                    submissionId: held.id,
-                    challengeId: cId,
-                    type: 'AWARD',
-                    pointsDelta: delta,
-                    balanceBefore: prevBal,
-                    balanceAfter: nextBal,
-                    reason:
-                      'Peer review 6-hour availability wait elapsed with zero available submissions; held points released.',
-                    actorId: caller.uid,
-                    actorEmail: caller.email,
-                    createdAt: nowIso,
-                  });
-                }
+              if (delta !== 0 && !ledgerSnap.exists) {
+                tx.set(ledgerRef, {
+                  id: txId,
+                  userId: caller.uid,
+                  submissionId: held.id,
+                  challengeId: cId,
+                  type: 'AWARD',
+                  pointsDelta: delta,
+                  balanceBefore: prevBal,
+                  balanceAfter: nextBal,
+                  reason:
+                    'Peer review 6-hour availability wait elapsed with no eligible submissions in window; completed-review points released.',
+                  actorId: caller.uid,
+                  actorEmail: caller.email,
+                  createdAt: nowIso,
+                });
+              }
 
-                return { earned };
-              });
+              return { releasedOnly: false, earned };
+            });
 
-              if (releaseRes) {
+            if (releaseRes) {
+              // Keep in-memory state consistent for Section 2 fallback check in the same sweep
+              held.peerReviewAvailabilityReleasedAt = nowIso;
+              if (!releaseRes.releasedOnly) {
+                held.status = releaseRes.earned > 0 ? 'APPROVED' : 'REJECTED';
+                held.pointsEntitlementStatus = releaseRes.earned > 0 ? 'CREDITED' : 'NONE';
+                held.creditedPoints = releaseRes.earned;
                 releasedSubmissionIds.push(held.id);
+
                 const notifId = `notif_${caller.uid}_avail_${held.id}`;
                 await adminDb
                   .collection('notifications')
@@ -430,7 +620,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
                       userId: caller.uid,
                       actorUid: caller.uid,
                       title: 'Held Challenge Points Released ⏳',
-                      message: `No additional peer submissions became available after 6 hours, so +${releaseRes.earned} pts from your submission have been unlocked.`,
+                      message: `No additional peer submissions became available within the 6-hour wait window, so +${releaseRes.earned} pts from your submission have been unlocked.`,
                       type: 'POINTS_AWARDED',
                       read: false,
                       createdAt: nowIso,
@@ -461,7 +651,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       }
     }
 
-    // 2) Submitter-side >= 6h fallback proportional scoring (>= 2 valid peer reviews)
+    // 2) Submitter-side >= 6h fallback proportional scoring (>= 2 valid peer reviews; minimum denominator = 2)
+    // Never auto-awards submissions with 0 or 1 reviews at 6h or 12h.
     const candidateSubsForFallback = allPeerSubs.filter((s) => {
       if (targetSubIdFilter && s.id !== targetSubIdFilter) return false;
       if (!allowAllTargets && s.userId !== caller.uid) return false;
@@ -470,7 +661,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       if (s.status !== 'PENDING') return false;
       const completed = Number(s.peerReviewCompletedCount || 0);
       if (completed < MIN_VALID_PEER_REVIEWS || completed >= STANDARD_PEER_REVIEWS) return false;
-      return nowMs - getAnchorMs(s) >= SIX_HOURS_MS;
+      return nowMs - getSubmissionAnchorMs(s, nowMs) >= SIX_HOURS_MS;
     });
 
     for (const candidate of candidateSubsForFallback) {
@@ -487,10 +678,18 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         submitterVotesSnap.size >= STANDARD_PEER_REVIEWS ||
         Boolean(candidate.peerReviewAvailabilityReleasedAt);
 
+      const editSuffix = Number(candidate.editCount || 0) > 0 ? `_e${Number(candidate.editCount || 0)}` : '';
+      const txId = `tx_fallback_${candidate.id}${editSuffix}`.slice(0, 128);
+
       const fallbackRes = await adminDb.runTransaction(async (tx) => {
         const subRef = adminDb.collection('submissions').doc(candidate.id);
         const userRef = adminDb.collection('users').doc(candidate.userId);
-        const [sSnap, uSnap] = await Promise.all([tx.get(subRef), tx.get(userRef)]);
+        const ledgerRef = adminDb.collection('pointsLedger').doc(txId);
+        const [sSnap, uSnap, ledgerSnap] = await Promise.all([
+          tx.get(subRef),
+          tx.get(userRef),
+          tx.get(ledgerRef),
+        ]);
         if (!sSnap.exists) return null;
 
         const current = sSnap.data() as Record<string, any>;
@@ -505,12 +704,15 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
           return null;
         }
 
+        const effectiveObligationFulfilled =
+          obligationFulfilled || Boolean(current.peerReviewAvailabilityReleasedAt);
+
         const origPts = Number(
           current.originalChallengePoints || challengeMap.get(cId)?.pointsReward || 15
         );
         const calculated = calcProportional(approvals, completed, origPts);
 
-        if (!obligationFulfilled) {
+        if (!effectiveObligationFulfilled) {
           tx.update(subRef, {
             calculatedPeerPoints: calculated,
             currentPointsEntitlement: calculated,
@@ -585,11 +787,11 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
               (Number(u.verifiedCo2eAvoidedGramsMax) || 0) +
                 (tCo2Max - Number(current.co2eMaxCredited || 0))
             ),
+            lastReleasedSubmissionId: candidate.id,
           });
 
-          if (delta !== 0) {
-            const txId = `tx_fallback_${candidate.id}_${Date.now()}`;
-            tx.set(adminDb.collection('pointsLedger').doc(txId), {
+          if (delta !== 0 && !ledgerSnap.exists) {
+            tx.set(ledgerRef, {
               id: txId,
               userId: candidate.userId,
               submissionId: candidate.id,
@@ -656,6 +858,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
 
     sendJson(res, 200, {
       success: true,
+      serverNowMs: nowMs,
       releasedSubmissionIds,
       fallbackFinalizedIds,
       waitStartedSubmissionIds,

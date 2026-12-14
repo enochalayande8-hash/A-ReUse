@@ -660,9 +660,11 @@ export const api = {
   checkPeerReviewFallback: (submissionId?: string) =>
     request<{
       success: boolean;
+      serverNowMs?: number;
       releasedSubmissionIds: string[];
       fallbackFinalizedIds: string[];
       waitStartedSubmissionIds: string[];
+      throttled?: boolean;
     }>('/api/peer-reviews/check-fallback', {
       method: 'POST',
       body: JSON.stringify(submissionId ? { submissionId } : {}),

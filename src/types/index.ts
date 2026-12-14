@@ -63,6 +63,9 @@ export interface User {
   earnedBadges?: EarnedBadgeRecord[];
   streakCount?: number;
   lastVerifiedActionDate?: string;
+  lastPeerCreditedSubmissionId?: string;
+  lastReleasedSubmissionId?: string;
+  lastEditedSubmissionId?: string;
 }
 
 export interface EarnedBadgeRecord {
@@ -203,6 +206,7 @@ export interface ProofSubmission {
   cloudinaryPublicId?: string; // Cloudinary resource public identifier
   cloudinarySecureUrl?: string; // Signed / secure Cloudinary URL
   submittedAt: string;
+  submittedAtServer?: any;
   status: SubmissionStatus;
   reviewedBy?: string;
   reviewerEmail?: string;
@@ -221,6 +225,8 @@ export interface ProofSubmission {
   peerReviewRejectionCount?: number;
   calculatedPeerPoints?: number;
   peerReviewAvailabilityWaitStartedAt?: string;
+  peerReviewAvailabilityWaitStartedAtServer?: any;
+  peerReviewAvailabilityWaitDeadlineAt?: string;
   peerReviewAvailabilityReleasedAt?: string;
   peerReviewFallbackApplied?: boolean;
   peerReviewFallbackAppliedAt?: string;

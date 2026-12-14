@@ -50,6 +50,7 @@ import {
   markStartupReady,
   readActiveDisplayProfileHint,
   recordDiagnosticEvent,
+  registerReconnectHandler,
   setCachedCategory,
   shouldFetchCategory,
   StartupStatusSnapshot,
@@ -71,7 +72,10 @@ import {
   invalidateFirestoreCache,
   verifyFirestoreConnection,
 } from './services/firebase/firestoreService';
-import { mergeCommunityPostsPage } from './utils/connectUtils';
+import {
+  getConnectPaginationCursorFromPosts,
+  mergeCommunityPostsPage,
+} from './utils/connectUtils';
 import {
   Challenge,
   Prize,
@@ -188,6 +192,11 @@ const MainContent: React.FC = () => {
   isOptimisticSessionRef.current = isOptimisticSession;
   const challengesRef = useRef<Challenge[]>(challenges);
   challengesRef.current = challenges;
+  const communityPostsRef = useRef<CommunityPost[]>(communityPosts);
+  communityPostsRef.current = communityPosts;
+  const currentTabRef = useRef<string>(currentTab);
+  currentTabRef.current = currentTab;
+  const connectSyncInFlightRef = useRef<Promise<void> | null>(null);
   const lastPushSyncAtRef = useRef<number>(0);
 
   const normalizeTab = (tab?: string | null): string => {
@@ -348,6 +357,7 @@ const MainContent: React.FC = () => {
             fetchCommunityPostsPageFromFirestore({
               pageSize: CONNECT_FEED_PAGE_SIZE,
               bypassCache: force,
+              checkForUpdates: true,
               throwOnError: true,
             })
               .then((res) => {
@@ -406,8 +416,11 @@ const MainContent: React.FC = () => {
           );
           if (fsPostsOk) {
             if (loadedExtraPostsRef.current.length === 0) {
-              postsNextCursorRef.current = fsPostsPage.lastCursor;
-              setHasMorePosts(Boolean(fsPostsPage.hasMore));
+              const resolvedHasMore = Boolean(fsPostsPage.hasMore);
+              postsNextCursorRef.current =
+                fsPostsPage.lastCursor ||
+                (resolvedHasMore ? getConnectPaginationCursorFromPosts(safePosts) : null);
+              setHasMorePosts(resolvedHasMore);
             }
           }
 
@@ -882,6 +895,13 @@ const MainContent: React.FC = () => {
       }
       if (cachedPosts?.data?.posts?.length) {
         setCommunityPosts((prev) => (prev.length > 0 ? prev : cachedPosts.data.posts));
+        if (loadedExtraPostsRef.current.length === 0) {
+          const cachedHasMore = Boolean(cachedPosts.data.hasMore);
+          if (cachedHasMore) setHasMorePosts(true);
+          if (!postsNextCursorRef.current && cachedHasMore) {
+            postsNextCursorRef.current = getConnectPaginationCursorFromPosts(cachedPosts.data.posts);
+          }
+        }
       }
       if (cachedOrg?.data) {
         setOrgProfile((prev) =>
@@ -929,6 +949,131 @@ const MainContent: React.FC = () => {
       }
     };
   }, [fetchPublicData]);
+
+  // Targeted incremental Connect feed sync (never touches other collections or triggers full reloads)
+  const syncConnectFeed = useCallback(
+    async (options?: { bypassCache?: boolean; markStaleFirst?: boolean }) => {
+      if (connectSyncInFlightRef.current && !options?.bypassCache && !options?.markStaleFirst) {
+        return connectSyncInFlightRef.current;
+      }
+      const run = async () => {
+        if (!isDeviceOnline()) {
+          const cachedPosts = await getCachedCategory<{ posts: CommunityPost[]; hasMore?: boolean }>(
+            'connectPostsPage1',
+            { allowExpired: true }
+          );
+          if (cachedPosts?.data?.posts?.length) {
+            const mergedOffline = mergeCommunityPostsPage(
+              cachedPosts.data.posts,
+              loadedExtraPostsRef.current
+            );
+            setCommunityPosts(mergedOffline);
+            if (loadedExtraPostsRef.current.length === 0) {
+              const offlineHasMore = Boolean(cachedPosts.data.hasMore);
+              setHasMorePosts(offlineHasMore);
+              postsNextCursorRef.current = offlineHasMore
+                ? getConnectPaginationCursorFromPosts(mergedOffline)
+                : null;
+            }
+          }
+          return;
+        }
+
+        if (options?.markStaleFirst) {
+          await markCategoryStale('connectPostsPage1').catch(() => {});
+        }
+
+        try {
+          const pageRes = await fetchCommunityPostsPageFromFirestore({
+            pageSize: CONNECT_FEED_PAGE_SIZE,
+            bypassCache: Boolean(options?.bypassCache),
+            checkForUpdates: true,
+            throwOnError: true,
+          });
+          const nextPosts = mergeCommunityPostsPage(
+            pageRes.posts || [],
+            loadedExtraPostsRef.current
+          );
+          if (nextPosts.length > 0) {
+            setCommunityPosts(nextPosts);
+            setPostsUnavailable(false);
+            writePublicSnapshot({ communityPosts: nextPosts.slice(0, 40) });
+          } else {
+            setCommunityPosts((prev) => {
+              setPostsUnavailable(prev.length === 0 && !pageRes.posts);
+              return prev;
+            });
+          }
+          if (loadedExtraPostsRef.current.length === 0) {
+            const nextHasMore = Boolean(pageRes.hasMore);
+            setHasMorePosts(nextHasMore);
+            postsNextCursorRef.current =
+              pageRes.lastCursor ||
+              (nextHasMore ? getConnectPaginationCursorFromPosts(nextPosts) : null);
+          }
+        } catch (err) {
+          if (isTransientOrQuotaFirestoreError(err)) {
+            reportFirestoreError(err, 'syncConnectFeed');
+          }
+        }
+      };
+
+      const promise = run().finally(() => {
+        if (connectSyncInFlightRef.current === promise) {
+          connectSyncInFlightRef.current = null;
+        }
+      });
+      connectSyncInFlightRef.current = promise;
+      return promise;
+    },
+    []
+  );
+
+  // Sync Connect incrementally on tab activation, WebView/app resume, and network reconnection
+  useEffect(() => {
+    const unsubReconnect = registerReconnectHandler(() => {
+      void markCategoryStale('connectPostsPage1').then(() => {
+        if (currentTabRef.current === 'connect') {
+          void syncConnectFeed();
+        }
+      });
+    });
+    return () => {
+      unsubReconnect();
+    };
+  }, [syncConnectFeed]);
+
+  useEffect(() => {
+    if (currentTab !== 'connect') return;
+    void syncConnectFeed();
+
+    const handleConnectResume = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      if (currentTabRef.current === 'connect') {
+        void syncConnectFeed();
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleConnectResume);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pageshow', handleConnectResume);
+      window.addEventListener('focus', handleConnectResume);
+    }
+
+    return () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleConnectResume);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('pageshow', handleConnectResume);
+        window.removeEventListener('focus', handleConnectResume);
+      }
+    };
+  }, [currentTab, syncConnectFeed]);
 
   // Auto-flush locally queued actions once device is online and session is confirmed
   useEffect(() => {
@@ -1088,23 +1233,30 @@ const MainContent: React.FC = () => {
   );
 
   const handleLoadMorePosts = useCallback(async () => {
-    if (isLoadingMorePosts || !hasMorePosts || !postsNextCursorRef.current) return;
+    const cursor =
+      postsNextCursorRef.current || getConnectPaginationCursorFromPosts(communityPostsRef.current);
+    if (isLoadingMorePosts || !hasMorePosts || !cursor) return;
     setIsLoadingMorePosts(true);
     try {
       const pageRes = await fetchCommunityPostsPageFromFirestore({
         pageSize: CONNECT_FEED_PAGE_SIZE,
-        cursor: postsNextCursorRef.current,
+        cursor,
         throwOnError: true,
       });
-      postsNextCursorRef.current = pageRes.lastCursor;
-      setHasMorePosts(Boolean(pageRes.hasMore));
       if (pageRes.posts.length > 0) {
         loadedExtraPostsRef.current = mergeCommunityPostsPage(
           loadedExtraPostsRef.current,
           pageRes.posts
         );
-        setCommunityPosts((prev) => mergeCommunityPostsPage(prev, pageRes.posts));
+        const mergedAll = mergeCommunityPostsPage(communityPostsRef.current, pageRes.posts);
+        setCommunityPosts(mergedAll);
+        postsNextCursorRef.current =
+          pageRes.lastCursor ||
+          (pageRes.hasMore ? getConnectPaginationCursorFromPosts(mergedAll) : null);
+      } else {
+        postsNextCursorRef.current = pageRes.lastCursor;
       }
+      setHasMorePosts(Boolean(pageRes.hasMore));
     } catch (err) {
       if (isTransientOrQuotaFirestoreError(err)) {
         reportFirestoreError(err, 'handleLoadMorePosts');
@@ -1302,15 +1454,14 @@ const MainContent: React.FC = () => {
 
         <div className={currentTab === 'connect' ? 'block' : 'hidden'}>
           <ConnectPage
+            isActive={currentTab === 'connect'}
             posts={communityPosts}
             isDataUnavailable={postsUnavailable}
             hasMorePosts={hasMorePosts}
             isLoadingMorePosts={isLoadingMorePosts}
             onLoadMorePosts={handleLoadMorePosts}
             onPostCreated={() => {
-              void markCategoryStale('connectPostsPage1').then(() => {
-                fetchPublicData({ dirtyOnly: true });
-              });
+              void syncConnectFeed({ markStaleFirst: true });
             }}
             onNavigateToAuth={() => handleOpenAuth('login')}
           />

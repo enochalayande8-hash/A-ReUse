@@ -31,6 +31,17 @@ import {
   setCategoryFreshness,
 } from './observability';
 import { recordDiagnosticEvent } from './diagnosticsEngine';
+import {
+  CONNECT_CACHE_MAX_POSTS,
+  CONNECT_DELTA_CHECK_COOLDOWN_MS,
+  CONNECT_FEED_PAGE_SIZE,
+  CONNECT_FULL_RECONCILE_INTERVAL_MS,
+  computeConnectHighWaterTimestamp,
+  getConnectPaginationCursorFromPosts,
+  isConnectDeltaCooldownActive,
+  mergeCommunityPostsPage,
+  mergeConnectPage1Delta,
+} from '../../utils/connectUtils';
 
 export interface SyncStatusSnapshot {
   isOnline: boolean;
@@ -238,7 +249,7 @@ export async function prependCommunityPostInLocalCache(post: CommunityPost): Pro
     'connectPostsPage1',
     (current) => {
       const existing = current?.posts || [];
-      const next = [post, ...existing.filter((p) => p.id !== post.id)].slice(0, 60);
+      const next = mergeCommunityPostsPage(existing, [post]).slice(0, 60);
       return { posts: next, hasMore: current?.hasMore };
     }
   );
@@ -456,6 +467,7 @@ export async function commitSyncCheckpoint(
     lastFullReconcileAt?: string;
     itemCount?: number;
     compositeIndexUnsupported?: boolean;
+    syncedAt?: string;
   },
   options?: { uid?: string; subKey?: string }
 ): Promise<SyncCheckpointRecord | null> {
@@ -463,7 +475,7 @@ export async function commitSyncCheckpoint(
   if (policy.store === 'userCache' && !options?.uid) return null;
   const key = buildCheckpointKey(category, options);
   const existing = await getMetaRecord<SyncCheckpointRecord>(key);
-  const nowIso = new Date().toISOString();
+  const nowIso = update.syncedAt || new Date().toISOString();
   const next: SyncCheckpointRecord = {
     key,
     store: 'meta',
@@ -854,5 +866,256 @@ export async function runIncrementalSync<T extends { id: string }>(
     inFlightIncrementalSyncs.delete(flightKey);
   });
   inFlightIncrementalSyncs.set(flightKey, promise);
+  return promise;
+}
+
+export interface SyncConnectPage1Options {
+  pageSize?: number;
+  bypassCache?: boolean;
+  checkForUpdates?: boolean;
+  nowMs?: number;
+  cooldownMs?: number;
+  reconcileIntervalMs?: number;
+  isMissingIndexError?: (err: unknown) => boolean;
+  fetchFullPage1: () => Promise<{ posts: CommunityPost[]; lastCursor: any | null; hasMore: boolean }>;
+  fetchDeltaSince: (cursorTimestamp: string) => Promise<{ posts: CommunityPost[] }>;
+  getMemoryCursor?: () => any | null;
+  setMemoryCursor?: (cursor: any | null) => void;
+  clearMemoryCache?: () => void;
+}
+
+export interface SyncConnectPage1Outcome {
+  posts: CommunityPost[];
+  lastCursor: any | null;
+  hasMore: boolean;
+  mode: 'cache-hit' | 'delta' | 'full' | 'stale-fallback' | 'offline-fallback';
+}
+
+const inFlightConnectPage1Syncs = new Map<string, Promise<SyncConnectPage1Outcome>>();
+
+export async function syncConnectPostsPage1(
+  options: SyncConnectPage1Options
+): Promise<SyncConnectPage1Outcome> {
+  const pageSize = Math.max(1, options.pageSize ?? CONNECT_FEED_PAGE_SIZE);
+  const bypassCache = Boolean(options.bypassCache);
+  const checkForUpdates = Boolean(options.checkForUpdates);
+  const cooldownMs = options.cooldownMs ?? CONNECT_DELTA_CHECK_COOLDOWN_MS;
+  const reconcileIntervalMs = options.reconcileIntervalMs ?? CONNECT_FULL_RECONCILE_INTERVAL_MS;
+
+  const flightKey = `connect_p1:${pageSize}:${bypassCache ? 'b' : 'n'}:${checkForUpdates ? 'u' : 'c'}`;
+  const existingFlight = inFlightConnectPage1Syncs.get(flightKey);
+  if (existingFlight) {
+    recordDeduplicatedRequest();
+    return existingFlight;
+  }
+
+  const execute = async (): Promise<SyncConnectPage1Outcome> => {
+    const nowMs = options.nowMs ?? Date.now();
+    const l2Cached = await getCachedCategory<{ posts: CommunityPost[]; hasMore?: boolean }>(
+      'connectPostsPage1',
+      { allowExpired: true }
+    );
+    const checkpoint = await getSyncCheckpoint('connectPostsPage1');
+    const cachedPosts = Array.isArray(l2Cached?.data?.posts) ? l2Cached.data.posts : null;
+    const cachedHasMore = Boolean(l2Cached?.data?.hasMore);
+
+    const resolveCursor = (posts: CommunityPost[], hasMore: boolean): any | null => {
+      if (!hasMore) return null;
+      return options.getMemoryCursor?.() || getConnectPaginationCursorFromPosts(posts);
+    };
+
+    if (!isDeviceOnline() || isQuotaCircuitOpen()) {
+      if (cachedPosts && cachedPosts.length > 0) {
+        setCategoryFreshness('connectPostsPage1', {
+          freshness: isDeviceOnline() ? 'stale' : 'offline',
+          updatedAt: l2Cached?.updatedAtIso,
+          source: l2Cached?.source || 'indexeddb',
+        });
+        return {
+          posts: cachedPosts,
+          lastCursor: resolveCursor(cachedPosts, cachedHasMore),
+          hasMore: cachedHasMore,
+          mode: isDeviceOnline() ? 'stale-fallback' : 'offline-fallback',
+        };
+      }
+      if (!isDeviceOnline()) {
+        return {
+          posts: [],
+          lastCursor: null,
+          hasMore: false,
+          mode: 'offline-fallback',
+        };
+      }
+    }
+
+    if (!bypassCache && cachedPosts && cachedPosts.length > 0) {
+      if (!checkForUpdates && l2Cached?.freshness === 'fresh') {
+        return {
+          posts: cachedPosts,
+          lastCursor: resolveCursor(cachedPosts, cachedHasMore),
+          hasMore: cachedHasMore,
+          mode: 'cache-hit',
+        };
+      }
+      if (
+        checkForUpdates &&
+        l2Cached?.freshness !== 'stale' &&
+        checkpoint?.highWaterTimestamp &&
+        isConnectDeltaCooldownActive(checkpoint, nowMs, cooldownMs)
+      ) {
+        return {
+          posts: cachedPosts,
+          lastCursor: resolveCursor(cachedPosts, cachedHasMore),
+          hasMore: cachedHasMore,
+          mode: 'cache-hit',
+        };
+      }
+    }
+
+    if (bypassCache) {
+      options.clearMemoryCache?.();
+    }
+
+    try {
+      const lastReconcileMs = checkpoint?.lastFullReconcileAt
+        ? Date.parse(checkpoint.lastFullReconcileAt)
+        : 0;
+      const deltaIndexDisabled =
+        Boolean(checkpoint?.compositeIndexUnsupported) &&
+        Number.isFinite(lastReconcileMs) &&
+        nowMs - lastReconcileMs < 6 * 60 * 60 * 1000;
+      const canDeltaSyncPosts =
+        !bypassCache &&
+        !deltaIndexDisabled &&
+        Boolean(cachedPosts?.length) &&
+        Boolean(checkpoint?.highWaterTimestamp) &&
+        Number.isFinite(lastReconcileMs) &&
+        nowMs - lastReconcileMs < reconcileIntervalMs;
+
+      if (canDeltaSyncPosts && checkpoint?.highWaterTimestamp && cachedPosts) {
+        try {
+          const deltaRes = await options.fetchDeltaSince(checkpoint.highWaterTimestamp);
+          const rawDeltas = Array.isArray(deltaRes.posts) ? deltaRes.posts : [];
+
+          // If delta hit page ceiling, run full page-1 reconcile so no middle posts are skipped
+          if (rawDeltas.length < pageSize) {
+            const {
+              posts: mergedPosts,
+              hasMore: nextHasMore,
+              trimmedCount,
+            } = mergeConnectPage1Delta(cachedPosts, rawDeltas, {
+              existingHasMore: cachedHasMore,
+              maxPosts: CONNECT_CACHE_MAX_POSTS,
+            });
+            const nextHw = computeConnectHighWaterTimestamp(
+              mergedPosts,
+              checkpoint.highWaterTimestamp,
+              nowMs
+            );
+
+            if (trimmedCount > 0) {
+              options.setMemoryCursor?.(null);
+            }
+
+            // Persist merged cache BEFORE advancing checkpoint
+            await setCachedCategory('connectPostsPage1', {
+              posts: mergedPosts,
+              hasMore: nextHasMore,
+            }).catch(() => {});
+            await commitSyncCheckpoint('connectPostsPage1', {
+              highWaterTimestamp: nextHw,
+              itemCount: mergedPosts.length,
+              compositeIndexUnsupported: false,
+              syncedAt: new Date(nowMs).toISOString(),
+            });
+
+            if (rawDeltas.length > 0) {
+              recordIncrementalSync({
+                deltaCount: rawDeltas.length,
+                tombstones: 0,
+                fullReconcile: false,
+              });
+            }
+
+            return {
+              posts: mergedPosts,
+              lastCursor: resolveCursor(mergedPosts, nextHasMore),
+              hasMore: nextHasMore,
+              mode: 'delta',
+            };
+          }
+        } catch (deltaErr) {
+          if (!options.isMissingIndexError?.(deltaErr)) {
+            throw deltaErr;
+          }
+          await commitSyncCheckpoint('connectPostsPage1', {
+            compositeIndexUnsupported: true,
+            lastFullReconcileAt: new Date(nowMs).toISOString(),
+          }).catch(() => {});
+        }
+      }
+
+      // Full page-1 reconcile (cold start, periodic 20m reconcile, bypassCache, or burst overflow)
+      options.clearMemoryCache?.();
+      const pageResult = await options.fetchFullPage1();
+      options.setMemoryCursor?.(pageResult.lastCursor || null);
+
+      const normalizedFull = mergeCommunityPostsPage([], pageResult.posts || []);
+      const topPosts = normalizedFull.slice(0, CONNECT_CACHE_MAX_POSTS);
+      const nextHasMore =
+        Boolean(pageResult.hasMore) || normalizedFull.length > topPosts.length;
+      const nextHw = computeConnectHighWaterTimestamp(
+        topPosts,
+        checkpoint?.highWaterTimestamp,
+        nowMs
+      );
+
+      await setCachedCategory('connectPostsPage1', {
+        posts: topPosts,
+        hasMore: nextHasMore,
+      }).catch(() => {});
+      await commitSyncCheckpoint('connectPostsPage1', {
+        highWaterTimestamp: nextHw,
+        lastFullReconcileAt: new Date(nowMs).toISOString(),
+        itemCount: topPosts.length,
+        compositeIndexUnsupported: false,
+        syncedAt: new Date(nowMs).toISOString(),
+      });
+
+      recordIncrementalSync({
+        deltaCount: topPosts.length,
+        tombstones: 0,
+        fullReconcile: true,
+      });
+
+      return {
+        posts: normalizedFull,
+        lastCursor: resolveCursor(normalizedFull, nextHasMore),
+        hasMore: nextHasMore,
+        mode: 'full',
+      };
+    } catch (fetchErr) {
+      // CRITICAL FAILURE SAFETY: preserve existing cached posts and do NOT advance checkpoints
+      if (cachedPosts && cachedPosts.length > 0) {
+        setCategoryFreshness('connectPostsPage1', {
+          freshness: 'stale',
+          updatedAt: l2Cached?.updatedAtIso,
+          source: l2Cached?.source || 'indexeddb',
+        });
+        return {
+          posts: cachedPosts,
+          lastCursor: resolveCursor(cachedPosts, cachedHasMore),
+          hasMore: cachedHasMore,
+          mode: 'stale-fallback',
+        };
+      }
+      throw fetchErr;
+    }
+  };
+
+  const promise = execute().finally(() => {
+    inFlightConnectPage1Syncs.delete(flightKey);
+  });
+  inFlightConnectPage1Syncs.set(flightKey, promise);
   return promise;
 }

@@ -44,7 +44,16 @@ import {
   getChallengeRemainingLabel,
   formatEligibleCategoriesLabel,
 } from '../utils/challengeUtils';
-import { classifySubmissionMonitoringState } from '../utils/peerReviewUtils';
+import {
+  buildAdminPeerReviewMonitoringSummary,
+  classifySubmissionMonitoringState,
+  getTrustedNowMs,
+  SIX_HOUR_NO_REVIEW_LABEL,
+  syncServerClockOffset,
+  TWELVE_HOUR_INSUFFICIENT_REVIEWS_LABEL,
+} from '../utils/peerReviewUtils';
+import { PeerReviewMonitoringPanel } from '../components/PeerReviewMonitoringPanel';
+import { readSafeJson, writeSafeJson } from '../services/firebase/safeStorage';
 import {
   ShieldCheck,
   CheckCircle,
@@ -93,11 +102,15 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
     | 'UNREVIEWED'
     | 'PARTIAL'
     | 'FULLY_REVIEWED'
+    | '6H_NO_REVIEW'
+    | '12H_INSUFFICIENT'
+    | 'AWAITING_RELEASE'
     | 'ESCALATION'
     | 'INTEGRITY'
     | 'APPROVED'
     | 'REJECTED'
   >('PENDING');
+  const [serverNowTick, setServerNowTick] = useState<number>(() => getTrustedNowMs());
   const [isLoading, setIsLoading] = useState(true);
   const [defaultPersonalPoints, setDefaultPersonalPoints] = useState<number>(10);
   const [adminStatsSnapshot, setAdminStatsSnapshot] = useState<CachedSystemStatsSnapshot | null>(null);
@@ -285,9 +298,15 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
     }
   }, [user?.id, isAdmin]);
 
-  const { submissions, peerPendingSubmissionsCount, peerHeldObligationCount } = useMemo(() => {
+  const {
+    submissions,
+    peerPendingSubmissionsCount,
+    peerHeldObligationCount,
+    monitoringSummary,
+  } = useMemo(() => {
+    const resolvedChallenges = challengesList.length > 0 ? challengesList : propChallenges;
     const challengeMap = new Map<string, Challenge>();
-    (challengesList.length > 0 ? challengesList : propChallenges).forEach((c) => {
+    resolvedChallenges.forEach((c) => {
       if (c?.id) challengeMap.set(c.id, c);
     });
 
@@ -308,16 +327,25 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
       (s) => isActivePeerChallengeSub(s) && s.pointsEntitlementStatus === 'PENDING_OBLIGATION'
     );
 
+    const summary = buildAdminPeerReviewMonitoringSummary(
+      allSubmissions,
+      resolvedChallenges,
+      serverNowTick
+    );
+
     const isStatusFilter = filter === 'PENDING' || filter === 'APPROVED' || filter === 'REJECTED';
     const finalFiltered = allSubmissions.filter((s) => {
       if (filter === 'ALL') return true;
       if (filter === 'PEER_REVIEW') return isActivePeerChallengeSub(s);
       if (isStatusFilter) return s.status === filter;
-      const mon = classifySubmissionMonitoringState(s);
+      const mon = classifySubmissionMonitoringState(s, serverNowTick);
       if (filter === 'UNREVIEWED') return mon.bucket === 'UNREVIEWED';
       if (filter === 'PARTIAL') return mon.bucket === 'PARTIALLY_REVIEWED';
       if (filter === 'FULLY_REVIEWED') return mon.bucket === 'FULLY_REVIEWED';
-      if (filter === 'ESCALATION') return mon.escalation !== 'NONE';
+      if (filter === '6H_NO_REVIEW') return mon.isSixHourNoReview;
+      if (filter === '12H_INSUFFICIENT') return mon.isTwelveHourInsufficientReviews;
+      if (filter === 'AWAITING_RELEASE') return mon.pointsAwardingStatus === 'POINTS_AWAITING_RELEASE';
+      if (filter === 'ESCALATION') return mon.requiresAdminIntervention || mon.escalation !== 'NONE';
       if (filter === 'INTEGRITY') return mon.hasIntegrityFlag;
       return true;
     });
@@ -326,8 +354,9 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
       submissions: finalFiltered,
       peerPendingSubmissionsCount: peerAwaiting.length,
       peerHeldObligationCount: peerHeld.length,
+      monitoringSummary: summary,
     };
-  }, [allSubmissions, filter, challengesList, propChallenges]);
+  }, [allSubmissions, filter, challengesList, propChallenges, serverNowTick]);
 
   const refreshAdminChallenges = async () => {
     try {
@@ -352,6 +381,30 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
     return registerReconnectHandler(() => {
       void fetchSubmissions(true);
     });
+  }, [isAdmin, fetchSubmissions]);
+
+  useEffect(() => {
+    if (!isAdmin || !isDeviceOnline()) return;
+    const saved = readSafeJson<{ checkedAt?: number }>('areuse_admin_fallback_sweep_v1');
+    const lastCheckedAt = typeof saved?.checkedAt === 'number' ? saved.checkedAt : 0;
+    if (Date.now() - lastCheckedAt < 15 * 60 * 1000) return;
+
+    writeSafeJson('areuse_admin_fallback_sweep_v1', { checkedAt: Date.now() });
+    api
+      .checkPeerReviewFallback()
+      .then((res) => {
+        if (typeof res?.serverNowMs === 'number') {
+          syncServerClockOffset(res.serverNowMs);
+          setServerNowTick(res.serverNowMs);
+        }
+        if (
+          (res?.releasedSubmissionIds?.length || 0) > 0 ||
+          (res?.fallbackFinalizedIds?.length || 0) > 0
+        ) {
+          void fetchSubmissions(true);
+        }
+      })
+      .catch(() => {});
   }, [isAdmin, fetchSubmissions]);
 
   const loadSanitizedSystemHealth = useCallback(async () => {
@@ -1068,6 +1121,16 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
         </div>
       ) : adminTab === 'reviews' ? (
         <div className="space-y-5">
+          {/* Separated Submitter (6h/12h) & Reviewer (5-review / 6h wait) Monitoring */}
+          <PeerReviewMonitoringPanel
+            summary={monitoringSummary}
+            activeFilter={filter}
+            onSelectFilter={(fId) => setFilter(fId)}
+            onInspectSubmission={(sub) =>
+              handleOpenReview(sub, 'APPROVED', isChallengePeerReviewActive(sub))
+            }
+          />
+
           {/* Status & Monitoring Filter Controls */}
           <div className="space-y-2">
             <div className="flex items-center justify-between flex-wrap gap-2">
@@ -1102,7 +1165,10 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
                   { id: 'UNREVIEWED', label: 'Unreviewed' },
                   { id: 'PARTIAL', label: 'Partially Reviewed' },
                   { id: 'FULLY_REVIEWED', label: 'Fully Reviewed' },
-                  { id: 'ESCALATION', label: '6h+ / 12h Escalations' },
+                  { id: '6H_NO_REVIEW', label: SIX_HOUR_NO_REVIEW_LABEL },
+                  { id: '12H_INSUFFICIENT', label: TWELVE_HOUR_INSUFFICIENT_REVIEWS_LABEL },
+                  { id: 'AWAITING_RELEASE', label: 'Points Awaiting Release' },
+                  { id: 'ESCALATION', label: 'All Escalations' },
                   { id: 'INTEGRITY', label: 'Integrity Alerts' },
                 ] as const
               ).map((m) => (
@@ -1444,7 +1510,7 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
                 const fixedPts = getFixedSubmissionPoints(sub);
                 const isChallengeSub =
                   sub.submissionCategory === 'CHALLENGE' || Boolean(sub.challengeId);
-                const mon = classifySubmissionMonitoringState(sub);
+                const mon = classifySubmissionMonitoringState(sub, serverNowTick);
                 return (
                   <div
                     key={sub.id}
@@ -1490,22 +1556,29 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
                             <span>Peer Reviewed ({sub.peerReviewCompletedCount || 0}/1)</span>
                           </span>
                         ) : null}
-                        {mon.escalation !== 'NONE' && (
-                          <span
-                            className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                              mon.escalation === 'ESCALATION_12H'
-                                ? 'bg-rose-100 text-rose-800 border-rose-300'
-                                : 'bg-amber-100 text-amber-900 border-amber-300'
-                            }`}
-                          >
+                        {mon.isTwelveHourInsufficientReviews && (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border bg-rose-100 text-rose-800 border-rose-300">
                             <Clock className="w-2.5 h-2.5" />
-                            <span>
-                              {mon.escalation === 'ESCALATION_12H'
-                                ? `12h Escalation (${mon.elapsedLabel})`
-                                : mon.escalation === 'ESCALATION_6_PLUS'
-                                ? `6h+ Escalation (${mon.elapsedLabel})`
-                                : `Late 6h (${mon.elapsedLabel})`}
+                            <span>{TWELVE_HOUR_INSUFFICIENT_REVIEWS_LABEL} ({mon.elapsedLabel})</span>
+                          </span>
+                        )}
+                        {mon.isSixHourNoReview && (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border bg-amber-100 text-amber-900 border-amber-300">
+                            <Clock className="w-2.5 h-2.5" />
+                            <span>{SIX_HOUR_NO_REVIEW_LABEL} ({mon.elapsedLabel})</span>
+                          </span>
+                        )}
+                        {!mon.isSixHourNoReview &&
+                          !mon.isTwelveHourInsufficientReviews &&
+                          mon.escalation !== 'NONE' && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border bg-amber-50 text-amber-900 border-amber-300">
+                              <Clock className="w-2.5 h-2.5" />
+                              <span>{mon.escalationLabel || `Late 6h`} ({mon.elapsedLabel})</span>
                             </span>
+                          )}
+                        {mon.pointsAwardingStatus === 'POINTS_AWAITING_RELEASE' && (
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-50 text-sky-800 border border-sky-200">
+                            Points Awaiting Release
                           </span>
                         )}
                         {mon.hasIntegrityFlag && (

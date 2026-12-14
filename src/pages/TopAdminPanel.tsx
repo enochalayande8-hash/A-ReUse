@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   Challenge,
   Prize,
@@ -35,7 +35,16 @@ import {
   formatDateTimeLocalValue,
   parseDateTimeLocalToIso,
 } from '../utils/challengeUtils';
-import { classifySubmissionMonitoringState } from '../utils/peerReviewUtils';
+import {
+  buildAdminPeerReviewMonitoringSummary,
+  classifySubmissionMonitoringState,
+  getTrustedNowMs,
+  SIX_HOUR_NO_REVIEW_LABEL,
+  syncServerClockOffset,
+  TWELVE_HOUR_INSUFFICIENT_REVIEWS_LABEL,
+} from '../utils/peerReviewUtils';
+import { PeerReviewMonitoringPanel } from '../components/PeerReviewMonitoringPanel';
+import { readSafeJson, writeSafeJson } from '../services/firebase/safeStorage';
 import {
   ShieldAlert,
   Award,
@@ -172,11 +181,15 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
     | 'UNREVIEWED'
     | 'PARTIAL'
     | 'FULLY_REVIEWED'
+    | '6H_NO_REVIEW'
+    | '12H_INSUFFICIENT'
+    | 'AWAITING_RELEASE'
     | 'ESCALATION'
     | 'INTEGRITY'
     | 'APPROVED'
     | 'REJECTED'
   >('ALL');
+  const [serverNowTick, setServerNowTick] = useState<number>(() => getTrustedNowMs());
   const [selectedModalSubmission, setSelectedModalSubmission] = useState<ProofSubmission | null>(null);
   const [reviewingSubId, setReviewingSubId] = useState<string | null>(null);
   const [quickReviewStatus, setQuickReviewStatus] = useState<'APPROVED' | 'REJECTED'>('APPROVED');
@@ -600,6 +613,35 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       void loadTopAdminHealthDiagnostics();
     }
   }, [activeTab, isTopAdmin, user?.id]);
+
+  useEffect(() => {
+    if (!isTopAdmin || activeTab !== 'submissions' || !isDeviceOnline()) return;
+    const saved = readSafeJson<{ checkedAt?: number }>('areuse_admin_fallback_sweep_v1');
+    const lastCheckedAt = typeof saved?.checkedAt === 'number' ? saved.checkedAt : 0;
+    if (Date.now() - lastCheckedAt < 15 * 60 * 1000) return;
+
+    writeSafeJson('areuse_admin_fallback_sweep_v1', { checkedAt: Date.now() });
+    api
+      .checkPeerReviewFallback()
+      .then((res) => {
+        if (typeof res?.serverNowMs === 'number') {
+          syncServerClockOffset(res.serverNowMs);
+          setServerNowTick(res.serverNowMs);
+        }
+        if (
+          (res?.releasedSubmissionIds?.length || 0) > 0 ||
+          (res?.fallbackFinalizedIds?.length || 0) > 0
+        ) {
+          void loadAllAdminData(false);
+        }
+      })
+      .catch(() => {});
+  }, [isTopAdmin, activeTab]);
+
+  const peerMonitoringSummary = useMemo(
+    () => buildAdminPeerReviewMonitoringSummary(submissions, challenges, serverNowTick),
+    [submissions, challenges, serverNowTick]
+  );
 
   const showMsg = (type: 'success' | 'error', text: string) => {
     setFeedback({ type, text });
@@ -2331,6 +2373,14 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
             </button>
           </div>
 
+          {/* Separated Submitter (6h/12h) & Reviewer (5-review / 6h wait) Monitoring */}
+          <PeerReviewMonitoringPanel
+            summary={peerMonitoringSummary}
+            activeFilter={submissionFilter}
+            onSelectFilter={(fId) => setSubmissionFilter(fId)}
+            onInspectSubmission={(sub) => handleOpenOverrideModal(sub)}
+          />
+
           {/* Secondary Monitoring Filter Pills */}
           <div className="flex flex-wrap items-center gap-1.5">
             {(
@@ -2338,7 +2388,10 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                 { id: 'UNREVIEWED', label: 'Unreviewed' },
                 { id: 'PARTIAL', label: 'Partially Reviewed' },
                 { id: 'FULLY_REVIEWED', label: 'Fully Reviewed' },
-                { id: 'ESCALATION', label: '6h+ / 12h Escalations' },
+                { id: '6H_NO_REVIEW', label: SIX_HOUR_NO_REVIEW_LABEL },
+                { id: '12H_INSUFFICIENT', label: TWELVE_HOUR_INSUFFICIENT_REVIEWS_LABEL },
+                { id: 'AWAITING_RELEASE', label: 'Points Awaiting Release' },
+                { id: 'ESCALATION', label: 'All Escalations' },
                 { id: 'INTEGRITY', label: 'Integrity Alerts' },
               ] as const
             ).map((m) => (
@@ -2402,11 +2455,14 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
               ) {
                 return s.status === submissionFilter;
               }
-              const mon = classifySubmissionMonitoringState(s);
+              const mon = classifySubmissionMonitoringState(s, serverNowTick);
               if (submissionFilter === 'UNREVIEWED') return mon.bucket === 'UNREVIEWED';
               if (submissionFilter === 'PARTIAL') return mon.bucket === 'PARTIALLY_REVIEWED';
               if (submissionFilter === 'FULLY_REVIEWED') return mon.bucket === 'FULLY_REVIEWED';
-              if (submissionFilter === 'ESCALATION') return mon.escalation !== 'NONE';
+              if (submissionFilter === '6H_NO_REVIEW') return mon.isSixHourNoReview;
+              if (submissionFilter === '12H_INSUFFICIENT') return mon.isTwelveHourInsufficientReviews;
+              if (submissionFilter === 'AWAITING_RELEASE') return mon.pointsAwardingStatus === 'POINTS_AWAITING_RELEASE';
+              if (submissionFilter === 'ESCALATION') return mon.requiresAdminIntervention || mon.escalation !== 'NONE';
               if (submissionFilter === 'INTEGRITY') return mon.hasIntegrityFlag;
               return true;
             });
@@ -2488,7 +2544,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                           const votes = sub.peerReviewVotes || [];
                           const approveVotes = votes.filter((v) => v.decision === 'APPROVE').length;
                           const rejectVotes = votes.filter((v) => v.decision === 'REJECT').length;
-                          const mon = classifySubmissionMonitoringState(sub);
+                          const mon = classifySubmissionMonitoringState(sub, serverNowTick);
 
                           return (
                             <>
@@ -2514,24 +2570,36 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                                   </div>
                                 </div>
 
-                                {(mon.escalation !== 'NONE' || mon.hasIntegrityFlag || (sub.editCount || 0) > 0) && (
+                                {(mon.escalation !== 'NONE' ||
+                                  mon.isSixHourNoReview ||
+                                  mon.isTwelveHourInsufficientReviews ||
+                                  mon.pointsAwardingStatus === 'POINTS_AWAITING_RELEASE' ||
+                                  mon.hasIntegrityFlag ||
+                                  (sub.editCount || 0) > 0) && (
                                   <div className="flex flex-wrap items-center gap-1.5">
-                                    {mon.escalation !== 'NONE' && (
-                                      <span
-                                        className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                                          mon.escalation === 'ESCALATION_12H'
-                                            ? 'bg-rose-100 text-rose-800 border-rose-300'
-                                            : 'bg-amber-100 text-amber-900 border-amber-300'
-                                        }`}
-                                      >
+                                    {mon.isTwelveHourInsufficientReviews && (
+                                      <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border bg-rose-100 text-rose-800 border-rose-300">
                                         <Clock className="w-2.5 h-2.5" />
-                                        <span>
-                                          {mon.escalation === 'ESCALATION_12H'
-                                            ? `12h Escalation (${mon.elapsedLabel})`
-                                            : mon.escalation === 'ESCALATION_6_PLUS'
-                                            ? `6h+ Escalation (${mon.elapsedLabel})`
-                                            : `Late 6h (${mon.elapsedLabel})`}
+                                        <span>{TWELVE_HOUR_INSUFFICIENT_REVIEWS_LABEL} ({mon.elapsedLabel})</span>
+                                      </span>
+                                    )}
+                                    {mon.isSixHourNoReview && (
+                                      <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border bg-amber-100 text-amber-900 border-amber-300">
+                                        <Clock className="w-2.5 h-2.5" />
+                                        <span>{SIX_HOUR_NO_REVIEW_LABEL} ({mon.elapsedLabel})</span>
+                                      </span>
+                                    )}
+                                    {!mon.isSixHourNoReview &&
+                                      !mon.isTwelveHourInsufficientReviews &&
+                                      mon.escalation !== 'NONE' && (
+                                        <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border bg-amber-50 text-amber-900 border-amber-300">
+                                          <Clock className="w-2.5 h-2.5" />
+                                          <span>{mon.escalationLabel || 'Late 6h'} ({mon.elapsedLabel})</span>
                                         </span>
+                                      )}
+                                    {mon.pointsAwardingStatus === 'POINTS_AWAITING_RELEASE' && (
+                                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-50 text-sky-800 border border-sky-200">
+                                        Points Awaiting Release
                                       </span>
                                     )}
                                     {mon.hasIntegrityFlag && (

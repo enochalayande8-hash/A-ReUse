@@ -4868,6 +4868,7 @@ async function startServer() {
 
     res.json({
       success: true,
+      serverNowMs: Date.now(),
       releasedSubmissionIds: [],
       fallbackFinalizedIds: [],
       waitStartedSubmissionIds: [],

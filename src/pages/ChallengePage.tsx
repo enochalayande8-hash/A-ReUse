@@ -40,7 +40,10 @@ import {
 import { getDailyEnvironmentalFact } from '../utils/environmentalEducation';
 import {
   computeReviewerAvailabilityWaitInfo,
+  getSubmissionAnchorTimestampMs,
+  getTrustedNowMs,
   ReviewerAvailabilityWaitInfo,
+  syncServerClockOffset,
 } from '../utils/peerReviewUtils';
 import {
   Award,
@@ -425,18 +428,24 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
             );
           });
 
+          const trustedNowMs = getTrustedNowMs();
           const waitMap: Record<string, ReviewerAvailabilityWaitInfo> = {};
           for (const [cId, ob] of Object.entries(mergedObligations)) {
-            const availableForChallenge = sortedMerged.filter(
+            const availableForChallengeItems = sortedMerged.filter(
               (item) => item.submission.challengeId === cId
-            ).length;
+            );
+            const availableAnchorsMs = availableForChallengeItems.map((item) =>
+              getSubmissionAnchorTimestampMs(item.submission, trustedNowMs)
+            );
             const heldForChallenge = mySubs.filter((s) => s.challengeId === cId);
             waitMap[cId] = computeReviewerAvailabilityWaitInfo(
               cId,
               ob.challengeTitle,
               ob.completed,
-              availableForChallenge,
-              heldForChallenge
+              availableForChallengeItems.length,
+              heldForChallenge,
+              trustedNowMs,
+              availableAnchorsMs
             );
           }
 
@@ -448,6 +457,7 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
               api
                 .checkPeerReviewFallback()
                 .then((fbRes) => {
+                  syncServerClockOffset(fbRes?.serverNowMs);
                   if (
                     (fbRes?.releasedSubmissionIds?.length || 0) > 0 ||
                     (fbRes?.fallbackFinalizedIds?.length || 0) > 0
@@ -1504,11 +1514,19 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
                       <div className="mt-2 p-2 rounded-xl bg-white/80 border border-[#e8ce82] text-[10px] text-[#694c03] flex items-center gap-1.5">
                         <Clock className="w-3.5 h-3.5 text-[#8b6508] shrink-0" />
                         <span>
-                          Only {waitInfo.availableSubmissionsCount} peer submission(s) currently available.{' '}
-                          {waitInfo.waitStartedAt
-                            ? `If none become available within ${waitInfo.waitRemainingLabel} (6-hour wait), held points release automatically.`
-                            : '6-hour availability grace timer starts automatically if queue remains empty.'}
+                          {waitInfo.eligibleForRelease
+                            ? '6-hour availability window completed with no additional eligible work during the window — your completed-review points are queued for release.'
+                            : waitInfo.availableDuringWindowCount > 0
+                            ? `Complete the ${waitInfo.availableDuringWindowCount} available peer submission(s) below first; your 6-hour wait applies once all available work is completed.`
+                            : waitInfo.waitStartedAt
+                            ? `All currently available reviews completed. Waiting ${waitInfo.waitRemainingLabel} (6-hour window) for additional submissions before releasing completed-review points.`
+                            : 'All currently available reviews completed — 6-hour availability wait starts automatically.'}
                         </span>
+                      </div>
+                    )}
+                    {waitInfo?.hasNewWorkAfterDeadline && (
+                      <div className="mt-1.5 text-[10px] text-[#365646] font-medium">
+                        New submissions arrived after your 6-hour wait expired — your earned points remain qualified for release, and you can review the new work normally.
                       </div>
                     )}
                   </div>

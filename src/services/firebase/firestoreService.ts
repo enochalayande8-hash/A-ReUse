@@ -15,6 +15,7 @@ import {
   startAfter,
   runTransaction,
   arrayUnion,
+  serverTimestamp,
 } from 'firebase/firestore';
 import { db, auth, clearClientFirestorePersistenceOnSignOut } from './firebaseConfig';
 import { sharedFirestoreReadCache } from './firestorePersistenceClient';
@@ -111,6 +112,7 @@ import {
   resetQuotaCircuit,
   runIncrementalSync,
   setCachedCategory,
+  syncConnectPostsPage1,
   touchCachedCategoryFreshness,
   tripQuotaCircuit,
 } from '../localFirst';
@@ -1647,6 +1649,7 @@ export async function createSubmissionInFirestore(
       description: submission.description,
       evidenceUrl: submission.evidenceUrl,
       submittedAt: submission.submittedAt,
+      submittedAtServer: serverTimestamp(),
       status: submission.status,
       submissionCategory: submission.submissionCategory || (submission.challengeId ? 'CHALLENGE' : 'PERSONAL'),
       creditedPoints: submission.creditedPoints ?? 0,
@@ -2544,16 +2547,20 @@ export async function fetchCommunityPostsPageFromFirestore(options?: {
   pageSize?: number;
   cursor?: any | null;
   bypassCache?: boolean;
+  checkForUpdates?: boolean;
   throwOnError?: boolean;
 }): Promise<{ posts: CommunityPost[]; lastCursor: any | null; hasMore: boolean }> {
   const pageSize = Math.max(1, options?.pageSize ?? CONNECT_FEED_PAGE_SIZE);
   const cursor = options?.cursor ?? null;
   const bypassCache = Boolean(options?.bypassCache);
+  const checkForUpdates = Boolean(options?.checkForUpdates);
   const throwOnError = Boolean(options?.throwOnError);
 
   if (!db) {
     return { posts: [], lastCursor: null, hasMore: false };
   }
+
+  const cacheKey = `communityPosts_page1_${pageSize}`;
 
   const runPage1 = async () => {
     const pinnedPromise = getDocs(
@@ -2597,134 +2604,51 @@ export async function fetchCommunityPostsPageFromFirestore(options?: {
 
   try {
     if (!cursor) {
-      const cacheKey = `communityPosts_page1_${pageSize}`;
-      const l2Cached = await getCachedCategory<{ posts: CommunityPost[]; hasMore?: boolean }>(
-        'connectPostsPage1',
-        { allowExpired: true }
-      );
-      if (!bypassCache && l2Cached && l2Cached.freshness === 'fresh') {
-        const l1Cursor = fsValueCache.get('connectPostsPage1_cursor')?.value || null;
-        return {
-          posts: l2Cached.data.posts || [],
-          lastCursor: l1Cursor,
-          hasMore: Boolean(l2Cached.data.hasMore),
-        };
-      }
-      if ((!isDeviceOnline() || isQuotaCircuitOpen()) && l2Cached?.data?.posts?.length) {
-        return {
-          posts: l2Cached.data.posts,
-          lastCursor: null,
-          hasMore: Boolean(l2Cached.data.hasMore),
-        };
-      }
-
-      if (bypassCache) {
-        fsValueCache.delete(cacheKey);
-      }
-
-      try {
-        const checkpoint = await getSyncCheckpoint('connectPostsPage1');
-        const lastReconcileMs = checkpoint?.lastFullReconcileAt
-          ? Date.parse(checkpoint.lastFullReconcileAt)
-          : 0;
-        const deltaIndexDisabled =
-          Boolean(checkpoint?.compositeIndexUnsupported) &&
-          Number.isFinite(lastReconcileMs) &&
-          Date.now() - lastReconcileMs < 6 * 60 * 60 * 1000;
-        const canDeltaSyncPosts =
-          !deltaIndexDisabled &&
-          Boolean(l2Cached?.data?.posts?.length) &&
-          Boolean(checkpoint?.highWaterTimestamp) &&
-          Number.isFinite(lastReconcileMs) &&
-          Date.now() - lastReconcileMs < 20 * 60 * 1000;
-
-        if (canDeltaSyncPosts && checkpoint?.highWaterTimestamp && l2Cached?.data?.posts) {
-          try {
-            recordFirestoreRequest('communityPosts_delta');
-            const deltaSnap = await getDocs(
-              query(
-                collection(db!, 'communityPosts'),
-                where('createdAt', '>', checkpoint.highWaterTimestamp),
-                orderBy('createdAt', 'desc'),
-                limit(25)
-              )
-            );
-            recordFirestoreReadDocs(deltaSnap.size);
-            resetQuotaCircuit();
-
-            const rawDeltas = deltaSnap.docs.map((d) => ({ id: d.id, ...d.data() } as CommunityPost));
-            const enrichedDeltas =
-              rawDeltas.length > 0 ? await enrichCommunityPostAuthors(rawDeltas) : [];
-            const mergedPosts =
-              enrichedDeltas.length > 0
-                ? mergeCommunityPostsPage(l2Cached.data.posts, enrichedDeltas).slice(0, 40)
-                : l2Cached.data.posts;
-
-            let nextHw = checkpoint.highWaterTimestamp;
-            for (const p of mergedPosts) {
-              if (p.createdAt && Date.parse(p.createdAt) > Date.parse(nextHw || '')) {
-                nextHw = p.createdAt;
-              }
-            }
-
-            await setCachedCategory('connectPostsPage1', {
-              posts: mergedPosts,
-              hasMore: Boolean(l2Cached.data.hasMore),
-            }).catch(() => {});
-            await commitSyncCheckpoint('connectPostsPage1', {
-              highWaterTimestamp: nextHw,
-              itemCount: mergedPosts.length,
-              compositeIndexUnsupported: false,
+      const outcome = await syncConnectPostsPage1({
+        pageSize,
+        bypassCache,
+        checkForUpdates,
+        isMissingIndexError,
+        clearMemoryCache: () => {
+          fsValueCache.delete(cacheKey);
+        },
+        getMemoryCursor: () => fsValueCache.get('connectPostsPage1_cursor')?.value || null,
+        setMemoryCursor: (nextCursor) => {
+          if (nextCursor) {
+            fsValueCache.set('connectPostsPage1_cursor', {
+              value: nextCursor,
+              expiresAt: Date.now() + FS_CACHE_TTL_MS,
             });
-
-            return {
-              posts: mergedPosts,
-              lastCursor: fsValueCache.get('connectPostsPage1_cursor')?.value || null,
-              hasMore: Boolean(l2Cached.data.hasMore),
-            };
-          } catch (deltaErr) {
-            if (!isMissingIndexError(deltaErr)) {
-              throw deltaErr;
-            }
-            await commitSyncCheckpoint('connectPostsPage1', {
-              compositeIndexUnsupported: true,
-              lastFullReconcileAt: new Date().toISOString(),
-            }).catch(() => {});
+          } else {
+            fsValueCache.delete('connectPostsPage1_cursor');
           }
-        }
+        },
+        fetchDeltaSince: async (highWaterTimestamp) => {
+          recordFirestoreRequest('communityPosts_delta');
+          const deltaSnap = await getDocs(
+            query(
+              collection(db!, 'communityPosts'),
+              where('createdAt', '>', highWaterTimestamp),
+              orderBy('createdAt', 'desc'),
+              limit(pageSize)
+            )
+          );
+          recordFirestoreReadDocs(deltaSnap.size);
+          resetQuotaCircuit();
 
-        const pageResult = await cachedFirestoreRead(cacheKey, runPage1);
-        fsValueCache.set('connectPostsPage1_cursor', {
-          value: pageResult.lastCursor || null,
-          expiresAt: Date.now() + FS_CACHE_TTL_MS,
-        });
-        const topPosts = (pageResult.posts || []).slice(0, 40);
-        let maxCreatedAt = '';
-        for (const p of topPosts) {
-          if (p.createdAt && (!maxCreatedAt || Date.parse(p.createdAt) > Date.parse(maxCreatedAt))) {
-            maxCreatedAt = p.createdAt;
-          }
-        }
-        await setCachedCategory('connectPostsPage1', {
-          posts: topPosts,
-          hasMore: pageResult.hasMore,
-        }).catch(() => {});
-        await commitSyncCheckpoint('connectPostsPage1', {
-          highWaterTimestamp: maxCreatedAt || new Date().toISOString(),
-          lastFullReconcileAt: new Date().toISOString(),
-          itemCount: topPosts.length,
-        });
-        return pageResult;
-      } catch (fetchErr) {
-        if (l2Cached && Array.isArray(l2Cached.data?.posts) && l2Cached.data.posts.length > 0) {
-          return {
-            posts: l2Cached.data.posts,
-            lastCursor: null,
-            hasMore: Boolean(l2Cached.data.hasMore),
-          };
-        }
-        throw fetchErr;
-      }
+          const rawDeltas = deltaSnap.docs.map((d) => ({ id: d.id, ...d.data() } as CommunityPost));
+          const enrichedDeltas =
+            rawDeltas.length > 0 ? await enrichCommunityPostAuthors(rawDeltas) : [];
+          return { posts: enrichedDeltas };
+        },
+        fetchFullPage1: () => cachedFirestoreRead(cacheKey, runPage1),
+      });
+
+      return {
+        posts: outcome.posts,
+        lastCursor: outcome.lastCursor,
+        hasMore: outcome.hasMore,
+      };
     }
 
     recordFirestoreRequest('communityPosts_nextPage');
@@ -4231,6 +4155,9 @@ export async function submitPeerReviewInFirestore(
   if (!db || !submissionId || !reviewerUser?.id) {
     throw new Error('Authentication and submission ID are required.');
   }
+  if (auth && !auth.currentUser) {
+    throw new Error('Your login session expired or is still initializing. Please sign in again to submit your review.');
+  }
 
   const reviewerUid = auth?.currentUser?.uid || reviewerUser.id;
   const reviewerIds = new Set([reviewerUid, reviewerUser.id, reviewerUser.firebaseUid].filter(Boolean) as string[]);
@@ -4425,6 +4352,7 @@ export async function submitPeerReviewInFirestore(
     const completedCount = nextVotes.length;
     const approvalCount = nextVotes.filter((v) => v.decision === 'APPROVE').length;
     const rejectionCount = nextVotes.filter((v) => v.decision === 'REJECT').length;
+    const editSuffix = Number(currentSub.editCount || 0) > 0 ? `_e${Number(currentSub.editCount || 0)}` : '';
 
     const reviewersList = nextVotes.map((v) => ({
       id: v.reviewerId,
@@ -4508,7 +4436,7 @@ export async function submitPeerReviewInFirestore(
         });
 
         if (pointsDelta !== 0) {
-          const txId = `tx_peer_${submissionId}_1_${Date.now()}`;
+          const txId = `tx_peer_${submissionId}${editSuffix}_1`.slice(0, 128);
           transaction.set(
             doc(db, 'pointsLedger', txId),
             stripUndefinedFields({
@@ -4596,7 +4524,7 @@ export async function submitPeerReviewInFirestore(
           });
 
           if (pointsDelta !== 0) {
-            const txId = `tx_peer_${submissionId}_${completedCount}_${Date.now()}`;
+            const txId = `tx_peer_${submissionId}${editSuffix}_${completedCount}`.slice(0, 128);
             transaction.set(
               doc(db, 'pointsLedger', txId),
               stripUndefinedFields({
@@ -4723,7 +4651,8 @@ export async function submitPeerReviewInFirestore(
         );
 
         if (delta !== 0) {
-          const txId = `tx_release_${heldSub.id}_${Date.now()}`;
+          const heldEditSuffix = Number(heldSub.editCount || 0) > 0 ? `_e${Number(heldSub.editCount || 0)}` : '';
+          const txId = `tx_release_${heldSub.id}${heldEditSuffix}`.slice(0, 128);
           transaction.set(
             doc(db, 'pointsLedger', txId),
             stripUndefinedFields({

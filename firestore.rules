@@ -480,7 +480,8 @@ service cloud.firestore {
          incoming().diff(existing()).affectedKeys().hasOnly([
            'verifiedPoints', 'verifiedActionsCount', 'verifiedReusableBagUses',
            'verifiedBagsAvoided', 'verifiedCo2eAvoidedGramsMin', 'verifiedCo2eAvoidedGramsMax',
-           'fullName', 'profileImageUrl', 'membershipCategory', 'updatedAt'
+           'fullName', 'profileImageUrl', 'membershipCategory', 'updatedAt',
+           'lastPeerCreditedSubmissionId'
          ]) &&
          (!('verifiedPoints' in incoming()) || (incoming().verifiedPoints is number && incoming().verifiedPoints >= 0)) &&
          (!('verifiedActionsCount' in incoming()) || (incoming().verifiedActionsCount is number && incoming().verifiedActionsCount >= 0)) &&
@@ -490,7 +491,9 @@ service cloud.firestore {
          (!('verifiedCo2eAvoidedGramsMax' in incoming()) || (incoming().verifiedCo2eAvoidedGramsMax is number && incoming().verifiedCo2eAvoidedGramsMax >= 0)) &&
          (!('fullName' in incoming()) || (incoming().fullName is string && incoming().fullName.size() <= 100)) &&
          (!('membershipCategory' in incoming()) || incoming().membershipCategory == null ||
-          incoming().membershipCategory in ['High School Student', 'College Student', 'Community Individual'])) ||
+          incoming().membershipCategory in ['High School Student', 'College Student', 'Community Individual']) &&
+         (!('lastPeerCreditedSubmissionId' in incoming()) ||
+          (incoming().lastPeerCreditedSubmissionId is string && isValidId(incoming().lastPeerCreditedSubmissionId)))) ||
         // Regular Admins may moderate non-TOP_ADMIN accountStatus without modifying roles or points
         (isAdmin() &&
          'role' in existing() &&
@@ -551,11 +554,8 @@ service cloud.firestore {
            'membershipCategory', 'termsAccepted', 'termsVersion', 'termsAcceptedAt',
            'fcmTokens', 'pushNotificationsEnabled', 'updatedAt', 'firebaseUid'
          ])) ||
-        // Atomic peer-review points/impact update strictly bound to a real submission & reviewer vote
+        // Atomic peer-review points/impact update strictly bound to a real submission & reviewer vote (only impact counters + binding submission ID may change)
         (request.auth.uid != userId &&
-         isValidUserPayload(incoming()) &&
-         'role' in existing() &&
-         incoming().role == existing().role &&
          incoming().diff(existing()).affectedKeys().hasOnly([
            'verifiedPoints', 'verifiedActionsCount', 'verifiedReusableBagUses',
            'verifiedBagsAvoided', 'verifiedCo2eAvoidedGramsMin', 'verifiedCo2eAvoidedGramsMax',
@@ -575,16 +575,18 @@ service cloud.firestore {
          'verifiedPoints' in incoming() &&
          incoming().verifiedPoints is number &&
          incoming().verifiedPoints >= 0 &&
-         ((!('verifiedPoints' in existing()) &&
-           incoming().verifiedPoints <= getAfter(/databases/$(database)/documents/submissions/$(incoming().lastPeerCreditedSubmissionId)).data.creditedPoints) ||
+         (!('verifiedActionsCount' in incoming()) || (incoming().verifiedActionsCount is number && incoming().verifiedActionsCount >= 0)) &&
+         (!('verifiedReusableBagUses' in incoming()) || (incoming().verifiedReusableBagUses is number && incoming().verifiedReusableBagUses >= 0)) &&
+         (!('verifiedBagsAvoided' in incoming()) || (incoming().verifiedBagsAvoided is number && incoming().verifiedBagsAvoided >= 0)) &&
+         (!('verifiedCo2eAvoidedGramsMin' in incoming()) || (incoming().verifiedCo2eAvoidedGramsMin is number && incoming().verifiedCo2eAvoidedGramsMin >= 0)) &&
+         (!('verifiedCo2eAvoidedGramsMax' in incoming()) || (incoming().verifiedCo2eAvoidedGramsMax is number && incoming().verifiedCo2eAvoidedGramsMax >= 0)) &&
+         (((!('verifiedPoints' in existing()) || existing().verifiedPoints == null || !(existing().verifiedPoints is number)) &&
+           incoming().verifiedPoints <= getAfter(/databases/$(database)/documents/submissions/$(incoming().lastPeerCreditedSubmissionId)).data.creditedPoints + 0.02) ||
           ('verifiedPoints' in existing() &&
            existing().verifiedPoints is number &&
-           incoming().verifiedPoints <= existing().verifiedPoints + getAfter(/databases/$(database)/documents/submissions/$(incoming().lastPeerCreditedSubmissionId)).data.creditedPoints))) ||
+           incoming().verifiedPoints <= existing().verifiedPoints + getAfter(/databases/$(database)/documents/submissions/$(incoming().lastPeerCreditedSubmissionId)).data.creditedPoints + 0.02))) ||
         // Atomic self-unlock when completing 5th peer review releases own PENDING_OBLIGATION submission
         (request.auth.uid == userId &&
-         isValidUserPayload(incoming()) &&
-         'role' in existing() &&
-         incoming().role == existing().role &&
          incoming().diff(existing()).affectedKeys().hasOnly([
            'verifiedPoints', 'verifiedActionsCount', 'verifiedReusableBagUses',
            'verifiedBagsAvoided', 'verifiedCo2eAvoidedGramsMin', 'verifiedCo2eAvoidedGramsMax',
@@ -602,18 +604,20 @@ service cloud.firestore {
          getAfter(/databases/$(database)/documents/submissions/$(incoming().lastReleasedSubmissionId)).data.pointsEntitlementStatus in ['CREDITED', 'NONE'] &&
          'verifiedPoints' in incoming() &&
          incoming().verifiedPoints is number &&
-         ((!('verifiedPoints' in existing()) &&
+         (!('verifiedActionsCount' in incoming()) || (incoming().verifiedActionsCount is number && incoming().verifiedActionsCount >= 0)) &&
+         (!('verifiedReusableBagUses' in incoming()) || (incoming().verifiedReusableBagUses is number && incoming().verifiedReusableBagUses >= 0)) &&
+         (!('verifiedBagsAvoided' in incoming()) || (incoming().verifiedBagsAvoided is number && incoming().verifiedBagsAvoided >= 0)) &&
+         (!('verifiedCo2eAvoidedGramsMin' in incoming()) || (incoming().verifiedCo2eAvoidedGramsMin is number && incoming().verifiedCo2eAvoidedGramsMin >= 0)) &&
+         (!('verifiedCo2eAvoidedGramsMax' in incoming()) || (incoming().verifiedCo2eAvoidedGramsMax is number && incoming().verifiedCo2eAvoidedGramsMax >= 0)) &&
+         (((!('verifiedPoints' in existing()) || existing().verifiedPoints == null || !(existing().verifiedPoints is number)) &&
            incoming().verifiedPoints >= 0 &&
            incoming().verifiedPoints <= 10000) ||
           ('verifiedPoints' in existing() &&
            existing().verifiedPoints is number &&
-           incoming().verifiedPoints >= existing().verifiedPoints &&
+           incoming().verifiedPoints >= existing().verifiedPoints - 0.02 &&
            incoming().verifiedPoints <= existing().verifiedPoints + 10000))) ||
         // Atomic downward-only self-reversal when owner edits their own previously approved submission
         (request.auth.uid == userId &&
-         isValidUserPayload(incoming()) &&
-         'role' in existing() &&
-         incoming().role == existing().role &&
          incoming().diff(existing()).affectedKeys().hasOnly([
            'verifiedPoints', 'verifiedActionsCount', 'verifiedReusableBagUses',
            'verifiedBagsAvoided', 'verifiedCo2eAvoidedGramsMin', 'verifiedCo2eAvoidedGramsMax',
@@ -632,7 +636,7 @@ service cloud.firestore {
          'verifiedPoints' in incoming() &&
          incoming().verifiedPoints is number &&
          incoming().verifiedPoints >= 0 &&
-         (!('verifiedPoints' in existing()) ||
+         (!('verifiedPoints' in existing()) || existing().verifiedPoints == null ||
           (existing().verifiedPoints is number && incoming().verifiedPoints <= existing().verifiedPoints)))
       );
       allow delete: if isTopAdmin();
@@ -640,12 +644,14 @@ service cloud.firestore {
 
     // Proof Submissions Collection
     match /submissions/{submissionId} {
-      // Top Admin and Active Admins read all; users read their own; signed-in peers read peer-review-enabled submissions
+      // Top Admin and Active Admins read all; users read their own; signed-in peers read peer-review-enabled or personal submissions
       allow get, list: if isSignedIn() && (
         isAdmin() ||
         ('userId' in existing() && existing().userId == request.auth.uid) ||
         ('peerReviewEnabled' in existing() && existing().peerReviewEnabled == true) ||
-        ('submissionCategory' in existing() && existing().submissionCategory == 'PERSONAL' && !('peerReviewEnabled' in existing()))
+        ('submissionCategory' in existing() &&
+         existing().submissionCategory == 'PERSONAL' &&
+         (!('challengeId' in existing()) || existing().challengeId == null || existing().challengeId == ''))
       );
       // Authenticated users create submission with initial PENDING state, 0 awarded/credited/peer counts, and Master Challenge group/window verification
       allow create: if isSignedIn() &&
@@ -667,7 +673,9 @@ service cloud.firestore {
         isAdmin() ||
         ('userId' in existing() && existing().userId != request.auth.uid &&
          (('peerReviewEnabled' in existing() && existing().peerReviewEnabled == true) ||
-          ('submissionCategory' in existing() && existing().submissionCategory == 'PERSONAL' && !('peerReviewEnabled' in existing()))) &&
+          ('submissionCategory' in existing() &&
+           existing().submissionCategory == 'PERSONAL' &&
+           (!('challengeId' in existing()) || existing().challengeId == null || existing().challengeId == ''))) &&
          (!('peerReviewStatus' in existing()) || existing().peerReviewStatus != 'OVERRIDDEN') &&
          isAllowedPeerReviewTarget(existing()) &&
          !exists(/databases/$(database)/documents/peerReviews/$(submissionId + '_' + request.auth.uid)) &&
@@ -675,19 +683,23 @@ service cloud.firestore {
          'peerReviewCompletedCount' in incoming() &&
          incoming().peerReviewCompletedCount is number &&
          incoming().peerReviewCompletedCount <= 1000 &&
-         ((!('peerReviewCompletedCount' in existing()) && incoming().peerReviewCompletedCount == 1) ||
+         (((!('peerReviewCompletedCount' in existing()) || existing().peerReviewCompletedCount == null) && incoming().peerReviewCompletedCount == 1) ||
           ('peerReviewCompletedCount' in existing() &&
            existing().peerReviewCompletedCount is number &&
            incoming().peerReviewCompletedCount == existing().peerReviewCompletedCount + 1)) &&
          'creditedPoints' in incoming() && incoming().creditedPoints is number && incoming().creditedPoints >= 0 &&
          'pointsAwarded' in incoming() && incoming().pointsAwarded is number && incoming().pointsAwarded >= 0 &&
-         ((!('originalChallengePoints' in existing()) &&
-           incoming().creditedPoints <= 100 &&
-           (!('calculatedPeerPoints' in incoming()) || (incoming().calculatedPeerPoints is number && incoming().calculatedPeerPoints <= 100))) ||
-          ('originalChallengePoints' in existing() &&
-           existing().originalChallengePoints is number &&
-           incoming().creditedPoints <= existing().originalChallengePoints &&
-           (!('calculatedPeerPoints' in incoming()) || (incoming().calculatedPeerPoints is number && incoming().calculatedPeerPoints <= existing().originalChallengePoints)))) &&
+         (('submissionCategory' in existing() && existing().submissionCategory == 'PERSONAL' &&
+           (!('challengeId' in existing()) || existing().challengeId == null || existing().challengeId == '')) ?
+           (incoming().creditedPoints <= 100 &&
+            (!('calculatedPeerPoints' in incoming()) || (incoming().calculatedPeerPoints is number && incoming().calculatedPeerPoints <= 100))) :
+           (((!('originalChallengePoints' in existing()) || existing().originalChallengePoints == null || !(existing().originalChallengePoints is number)) &&
+             incoming().creditedPoints <= 100 &&
+             (!('calculatedPeerPoints' in incoming()) || (incoming().calculatedPeerPoints is number && incoming().calculatedPeerPoints <= 100))) ||
+            ('originalChallengePoints' in existing() &&
+             existing().originalChallengePoints is number &&
+             incoming().creditedPoints <= existing().originalChallengePoints + 0.02 &&
+             (!('calculatedPeerPoints' in incoming()) || (incoming().calculatedPeerPoints is number && incoming().calculatedPeerPoints <= existing().originalChallengePoints + 0.02))))) &&
          incoming().diff(existing()).affectedKeys().hasOnly([
            'status', 'peerReviewVotes', 'peerReviewCompletedCount',
            'peerReviewApprovalCount', 'peerReviewRejectionCount',
@@ -767,11 +779,15 @@ service cloud.firestore {
         exists(/databases/$(database)/documents/submissions/$(incoming().submissionId)) &&
         'userId' in get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data &&
         get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.userId != request.auth.uid &&
+        (!('peerReviewStatus' in get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data) ||
+         get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.peerReviewStatus != 'OVERRIDDEN') &&
         (('peerReviewEnabled' in get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data &&
           get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.peerReviewEnabled == true) ||
          ('submissionCategory' in get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data &&
           get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.submissionCategory == 'PERSONAL' &&
-          !('peerReviewEnabled' in get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data))) &&
+          (!('challengeId' in get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data) ||
+           get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.challengeId == null ||
+           get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.challengeId == ''))) &&
         isAllowedPeerReviewTarget(get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data);
       allow update, delete: if false;
     }
@@ -793,7 +809,7 @@ service cloud.firestore {
              getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.pointsEntitlementStatus == 'CREDITED' &&
              'calculatedPeerPoints' in getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data &&
              getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.calculatedPeerPoints is number &&
-             incoming().pointsDelta <= getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.calculatedPeerPoints) ||
+             incoming().pointsDelta <= getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.calculatedPeerPoints + 0.02) ||
             (incoming().userId == request.auth.uid &&
              incoming().type == 'AWARD' &&
              'pointsEntitlementStatus' in get(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data &&
@@ -801,7 +817,7 @@ service cloud.firestore {
              'pointsEntitlementStatus' in getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data &&
              getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.pointsEntitlementStatus == 'CREDITED' &&
              'creditedPoints' in getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data &&
-             incoming().pointsDelta == getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.creditedPoints))) ||
+             incoming().pointsDelta <= getAfter(/databases/$(database)/documents/submissions/$(incoming().submissionId)).data.creditedPoints + 0.02))) ||
           (incoming().userId == request.auth.uid &&
            incoming().type == 'REVERSAL' &&
            incoming().pointsDelta <= 0 &&

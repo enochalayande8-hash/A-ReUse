@@ -63,6 +63,7 @@ import {
 } from 'lucide-react';
 
 interface ConnectPageProps {
+  isActive?: boolean;
   posts?: CommunityPost[];
   isDataUnavailable?: boolean;
   hasMorePosts?: boolean;
@@ -75,6 +76,7 @@ interface ConnectPageProps {
 const REACTION_EMOJIS = ['👍', '❤️', '🌱', '👏', '🔥'] as const;
 
 export const ConnectPage: React.FC<ConnectPageProps> = ({
+  isActive = true,
   posts = [],
   isDataUnavailable = false,
   hasMorePosts = false,
