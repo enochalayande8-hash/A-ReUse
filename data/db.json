@@ -20,8 +20,8 @@
       "verifiedPoints": 40,
       "verifiedReusableBagUses": 4,
       "verifiedBagsAvoided": 4,
-      "verifiedCo2eAvoidedGramsMin": 100,
-      "verifiedCo2eAvoidedGramsMax": 200
+      "verifiedCo2eAvoidedGramsMin": 60,
+      "verifiedCo2eAvoidedGramsMax": 132
     }
   ],
   "sessions": [

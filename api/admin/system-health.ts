@@ -462,8 +462,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
             const reusable = Number(
               s.reusableUsesCredited ?? (s.actionType === 'USED_REUSABLE_BAG' ? 1 : 0)
             );
-            const co2Min = Number(s.co2eGramsMin ?? s.co2eMinCredited ?? bags * co2MinPerBag);
-            const co2Max = Number(s.co2eGramsMax ?? s.co2eMaxCredited ?? bags * co2MaxPerBag);
+            const co2Min = bags * co2MinPerBag;
+            const co2Max = bags * co2MaxPerBag;
             calcPoints += pts;
             calcActions += 1;
             calcReusable += reusable;
@@ -487,11 +487,21 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
           if (calcBags > (Number(baseUser.verifiedBagsAvoided) || 0)) {
             updates.verifiedBagsAvoided = calcBags;
           }
-          if (calcCo2Min > (Number(baseUser.verifiedCo2eAvoidedGramsMin) || 0)) {
-            updates.verifiedCo2eAvoidedGramsMin = calcCo2Min;
+          const resolvedBags =
+            updates.verifiedBagsAvoided ??
+            (Number(baseUser.verifiedBagsAvoided) > 0
+              ? Number(baseUser.verifiedBagsAvoided)
+              : updates.verifiedReusableBagUses ??
+                (Number(baseUser.verifiedReusableBagUses) > 0
+                  ? Number(baseUser.verifiedReusableBagUses)
+                  : updates.verifiedActionsCount ?? (Number(baseUser.verifiedActionsCount) || 0)));
+          const authoritativeCo2Min = Math.max(0, resolvedBags) * co2MinPerBag;
+          const authoritativeCo2Max = Math.max(0, resolvedBags) * co2MaxPerBag;
+          if (authoritativeCo2Min !== (Number(baseUser.verifiedCo2eAvoidedGramsMin) || 0)) {
+            updates.verifiedCo2eAvoidedGramsMin = authoritativeCo2Min;
           }
-          if (calcCo2Max > (Number(baseUser.verifiedCo2eAvoidedGramsMax) || 0)) {
-            updates.verifiedCo2eAvoidedGramsMax = calcCo2Max;
+          if (authoritativeCo2Max !== (Number(baseUser.verifiedCo2eAvoidedGramsMax) || 0)) {
+            updates.verifiedCo2eAvoidedGramsMax = authoritativeCo2Max;
           }
 
           if (isGenericMemberName(baseUser.fullName, cleanEmail)) {
@@ -542,6 +552,47 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
 
         for (let i = 0; i < userPatches.length; i += 400) {
           const chunk = userPatches.slice(i, i + 400);
+          const batch = db.batch();
+          for (const patch of chunk) {
+            batch.update(patch.ref, patch.updates);
+          }
+          await batch.commit();
+        }
+
+        const subPatches: Array<{ ref: FirebaseFirestore.DocumentReference; updates: Record<string, any> }> = [];
+        for (let i = 0; i < subDocs.length; i++) {
+          const sDoc = subDocs[i];
+          const s = subs[i];
+          if (!s || s.status !== 'APPROVED') continue;
+          const b = Math.max(0, Number(s.bagsAvoided ?? s.bagsCountCredited ?? 1) || 1);
+          const targetCo2Min = b * co2MinPerBag;
+          const targetCo2Max = b * co2MaxPerBag;
+          if (
+            Number(s.co2eGramsMin) !== targetCo2Min ||
+            Number(s.co2eGramsMax) !== targetCo2Max ||
+            Number(s.co2eMinCredited) !== targetCo2Min ||
+            Number(s.co2eMaxCredited) !== targetCo2Max
+          ) {
+            subs[i] = {
+              ...s,
+              co2eGramsMin: targetCo2Min,
+              co2eGramsMax: targetCo2Max,
+              co2eMinCredited: targetCo2Min,
+              co2eMaxCredited: targetCo2Max,
+            };
+            subPatches.push({
+              ref: sDoc.ref,
+              updates: {
+                co2eGramsMin: targetCo2Min,
+                co2eGramsMax: targetCo2Max,
+                co2eMinCredited: targetCo2Min,
+                co2eMaxCredited: targetCo2Max,
+              },
+            });
+          }
+        }
+        for (let i = 0; i < subPatches.length; i += 400) {
+          const chunk = subPatches.slice(i, i + 400);
           const batch = db.batch();
           for (const patch of chunk) {
             batch.update(patch.ref, patch.updates);
@@ -604,24 +655,31 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
           (sum, u) => sum + (Number(u.verifiedBagsAvoided) || 0),
           0
         );
+        const totalBagsVerified = Math.max(bagsFromSubs, bagsFromUsers);
         const co2MinSubs = approvedSubs.reduce((sum, s) => {
           const b = Number(s.bagsAvoided ?? s.bagsCountCredited ?? 1);
-          return sum + Number(s.co2eGramsMin ?? s.co2eMinCredited ?? b * co2MinPerBag);
+          return sum + Math.max(0, b) * co2MinPerBag;
         }, 0);
-        const co2MinUsers = repairedUsers.reduce(
-          (sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMin) || 0),
-          0
-        );
+        const co2MinUsers = repairedUsers.reduce((sum, u) => {
+          const b = Math.max(
+            0,
+            Number(u.verifiedBagsAvoided) || Number(u.verifiedReusableBagUses) || Number(u.verifiedActionsCount) || 0
+          );
+          return sum + b * co2MinPerBag;
+        }, 0);
         const co2MaxSubs = approvedSubs.reduce((sum, s) => {
           const b = Number(s.bagsAvoided ?? s.bagsCountCredited ?? 1);
-          return sum + Number(s.co2eGramsMax ?? s.co2eMaxCredited ?? b * co2MaxPerBag);
+          return sum + Math.max(0, b) * co2MaxPerBag;
         }, 0);
-        const co2MaxUsers = repairedUsers.reduce(
-          (sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMax) || 0),
-          0
-        );
-        const totalCo2MinGrams = Math.max(co2MinSubs, co2MinUsers);
-        const totalCo2MaxGrams = Math.max(co2MaxSubs, co2MaxUsers);
+        const co2MaxUsers = repairedUsers.reduce((sum, u) => {
+          const b = Math.max(
+            0,
+            Number(u.verifiedBagsAvoided) || Number(u.verifiedReusableBagUses) || Number(u.verifiedActionsCount) || 0
+          );
+          return sum + b * co2MaxPerBag;
+        }, 0);
+        const totalCo2MinGrams = Math.max(co2MinSubs, co2MinUsers, totalBagsVerified * co2MinPerBag);
+        const totalCo2MaxGrams = Math.max(co2MaxSubs, co2MaxUsers, totalBagsVerified * co2MaxPerBag, totalCo2MinGrams);
 
         const systemStats = {
           registeredUsersCount: repairedUsers.length,
@@ -633,8 +691,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
             repairedUsers.reduce((sum, u) => sum + (Number(u.verifiedActionsCount) || 0), 0)
           ),
           totalVerifiedBagsAvoided: Math.max(bagsFromSubs, bagsFromUsers),
-          totalCo2eAvoidedKgMin: Number((totalCo2MinGrams / 1000).toFixed(2)),
-          totalCo2eAvoidedKgMax: Number((totalCo2MaxGrams / 1000).toFixed(2)),
+          totalCo2eAvoidedKgMin: Number((totalCo2MinGrams / 1000).toFixed(3)),
+          totalCo2eAvoidedKgMax: Number((totalCo2MaxGrams / 1000).toFixed(3)),
           activeChallengesCount: challenges.filter((c: Record<string, any>) => c.status === 'ACTIVE').length,
           activePrizesCount: prizesSnap.docs.filter((d) => (d.data() || {}).status === 'ACTIVE').length,
         };

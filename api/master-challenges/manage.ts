@@ -109,7 +109,7 @@ async function syncHostedChallengesCount(db: Firestore, parentMasterChallengeId:
     .get();
   const count = snap.size;
   await db.collection('challenges').doc(parentMasterChallengeId).set(
-    { hostedChallengesCount: count },
+    { hostedChallengesCount: count, updatedAt: new Date().toISOString() },
     { merge: true }
   );
   return count;
@@ -152,15 +152,31 @@ async function syncChallengeGroupSummary(db: Firestore, challengeId: string): Pr
     })
     .sort((a, b) => a.groupName.localeCompare(b.groupName));
 
+  const nowIso = new Date().toISOString();
   await db.collection('challenges').doc(challengeId).set(
     {
       masterGroupsCount: summary.length,
       masterGroupsSummary: summary,
+      updatedAt: nowIso,
     },
     { merge: true }
   );
 
   return summary;
+}
+
+async function bumpChallengesCatalogVersion(db: Firestore, nowIso = new Date().toISOString()): Promise<void> {
+  await db
+    .collection('settings')
+    .doc('catalogVersions')
+    .set(
+      {
+        challengesUpdatedAt: nowIso,
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    )
+    .catch(() => {});
 }
 
 export default async function handler(req: ApiRequest, res: ApiResponse): Promise<void> {
@@ -515,6 +531,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         })),
         status,
         createdAt: nowIso,
+        updatedAt: nowIso,
         createdBy: caller.uid,
       };
 
@@ -537,6 +554,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       });
 
       await batch.commit();
+      await bumpChallengesCatalogVersion(adminDb, nowIso);
 
       sendJson(res, 200, {
         success: true,
@@ -612,6 +630,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       const nextObjectives =
         body.objectives !== undefined ? normalizeObjectives(body.objectives) : existing.objectives;
 
+      const nowIso = new Date(nowMs).toISOString();
       const updates: Record<string, any> = {
         title,
         description,
@@ -639,6 +658,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         status: nextStatus,
         isMasterChallenge: true,
         challengeType: 'MASTER',
+        updatedAt: nowIso,
       };
 
       await chRef.set(updates, { merge: true });
@@ -663,6 +683,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
                 patch.status = nextStatus;
               }
               if (Object.keys(patch).length > 0) {
+                patch.updatedAt = nowIso;
                 batch.update(docSnap.ref, patch);
                 dirty += 1;
               }
@@ -710,7 +731,6 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         }
       }
 
-      const nowIso = new Date().toISOString();
       const auditId = `audit_mc_upd_${Date.now()}_${randomBytes(2).toString('hex')}`;
       await adminDb.collection('auditLogs').doc(auditId).set({
         id: auditId,
@@ -723,6 +743,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         timestamp: nowIso,
       });
 
+      await bumpChallengesCatalogVersion(adminDb, nowIso);
       sendJson(res, 200, { success: true, challenge: { ...existing, ...updates, id: challengeId } });
       return;
     }
@@ -816,6 +837,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         masterChallengeTitle: String(parentData.title || ''),
         status,
         createdAt: nowIso,
+        updatedAt: nowIso,
         createdBy: caller.uid,
       };
 
@@ -834,6 +856,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         timestamp: nowIso,
       });
 
+      await bumpChallengesCatalogVersion(adminDb, nowIso);
       sendJson(res, 200, { success: true, challenge: childDoc, hostedChallengesCount });
       return;
     }
@@ -861,6 +884,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         const nextStatus = body.status === 'INACTIVE' ? 'INACTIVE' : 'COMPLETED';
         const nowIso = new Date().toISOString();
         await chRef.set({ status: nextStatus, updatedAt: nowIso }, { merge: true });
+        await bumpChallengesCatalogVersion(adminDb, nowIso);
         sendJson(res, 200, {
           success: true,
           challenge: { ...existing, id: challengeId, status: nextStatus, updatedAt: nowIso },
@@ -973,6 +997,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         }
       }
 
+      await bumpChallengesCatalogVersion(adminDb, new Date(nowMs).toISOString());
       sendJson(res, 200, { success: true, challenge: { ...existing, ...updates, id: challengeId } });
       return;
     }
@@ -996,6 +1021,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       await chRef.delete();
       const parentId = String(existing.parentMasterChallengeId || existing.masterChallengeId || '');
       const hostedChallengesCount = parentId ? await syncHostedChallengesCount(adminDb, parentId) : 0;
+      await bumpChallengesCatalogVersion(adminDb);
 
       sendJson(res, 200, { success: true, hostedChallengesCount });
       return;
@@ -1065,6 +1091,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         timestamp: nowIso,
       });
 
+      await bumpChallengesCatalogVersion(adminDb, nowIso);
       sendJson(res, 200, { success: true, group: groupDoc });
       return;
     }
@@ -1161,6 +1188,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         timestamp: nowIso,
       });
 
+      await bumpChallengesCatalogVersion(adminDb, nowIso);
       sendJson(res, 200, { success: true, group: { ...existing, ...updates, id: groupId } });
       return;
     }
@@ -1211,6 +1239,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         timestamp: nowIso,
       });
 
+      await bumpChallengesCatalogVersion(adminDb, nowIso);
       sendJson(res, 200, {
         success: true,
         group: { ...existing, id: groupId, status: nextStatus, updatedAt: nowIso },
@@ -1265,6 +1294,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         timestamp: nowIso,
       });
 
+      await bumpChallengesCatalogVersion(adminDb, nowIso);
       sendJson(res, 200, { success: true });
       return;
     }

@@ -130,3 +130,42 @@ test('Appearance Manager integrates securely with Organizational Profile, previe
     /match\s+\/settings\/\{settingId\}[\s\S]*?allow\s+list:\s*if\s+isTopAdmin\(\);[\s\S]*?allow\s+write:\s*if\s+isTopAdmin\(\);/
   );
 });
+
+test('Appearance Manager preserves preview draft edits, surfaces publish errors, and aligns save timestamps', () => {
+  const firestoreServiceSrc = fs.readFileSync(
+    path.resolve('src/services/firebase/firestoreService.ts'),
+    'utf8'
+  );
+  const managerSource = fs.readFileSync(
+    path.resolve('src/components/AppearanceManagerSection.tsx'),
+    'utf8'
+  );
+  const layerSource = fs.readFileSync(
+    path.resolve('src/components/AppearanceLayer.tsx'),
+    'utf8'
+  );
+  const appSource = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8');
+
+  // saveSettingToFirestore propagates write failures and aligns updatedAt with catalogVersions
+  assert.match(
+    firestoreServiceSrc,
+    /export async function saveSettingToFirestore[\s\S]*?requestedUpdatedAt[\s\S]*?bumpCatalogVersionInFirestore\(\{ appearanceUpdatedAt: requestedUpdatedAt \}\)[\s\S]*?throw err;/
+  );
+  assert.match(
+    firestoreServiceSrc,
+    /export async function saveAppearanceToFirestore[\s\S]*?const savedUpdatedAt = await saveSettingToFirestore\('appearance', normalized\)/
+  );
+
+  // AppearanceManagerSection avoids resetting draft on every live preview update
+  assert.match(managerSource, /wasPreviewingRef/);
+  assert.match(
+    managerSource,
+    /else if \(!wasPreviewingRef\.current && previewAppearance\) \{\s*setDraft\(cloneAppearanceConfig\(previewAppearance\)\);\s*\}/
+  );
+
+  // Floating preview bar and App surface publish errors instead of dropping rejections
+  assert.match(layerSource, /errorMessage\?: string \| null;/);
+  assert.match(appSource, /previewAppearanceError/);
+  assert.match(appSource, /errorMessage=\{previewAppearanceError\}/);
+});
+

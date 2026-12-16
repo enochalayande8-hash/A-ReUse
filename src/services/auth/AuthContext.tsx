@@ -6,6 +6,7 @@ import {
   evaluateReturningMemberEligibility,
 } from '../../utils/communityPolicy';
 import { pickEarliestValidIsoDate, toValidIsoTimestamp } from '../../utils/dateUtils';
+import { resolveUserCo2eGramsRange } from '../../utils/impactUtils';
 import { api, getStoredToken, setStoredToken } from '../api';
 import {
   auth,
@@ -574,6 +575,18 @@ async function resolveUserSession(
         resolvedUser = await reconcileUserStatsFromFirestore(resolvedUser, isPrivilegedAdmin);
       }
 
+      const authoritativeSessionCo2 = resolveUserCo2eGramsRange(resolvedUser);
+      const co2Drifted =
+        resolvedUser.verifiedCo2eAvoidedGramsMin !== authoritativeSessionCo2.co2eMinGrams ||
+        resolvedUser.verifiedCo2eAvoidedGramsMax !== authoritativeSessionCo2.co2eMaxGrams;
+      if (co2Drifted) {
+        resolvedUser = {
+          ...resolvedUser,
+          verifiedCo2eAvoidedGramsMin: authoritativeSessionCo2.co2eMinGrams,
+          verifiedCo2eAvoidedGramsMax: authoritativeSessionCo2.co2eMaxGrams,
+        };
+      }
+
       const needsSaveUser =
         !existingUser ||
         !existingUser.email ||
@@ -581,7 +594,8 @@ async function resolveUserSession(
         isGenericDisplayName(existingUser.fullName, cleanEmail) ||
         Boolean(effectiveExtraFields && (!existingUser.membershipCategory || existingUser.termsAccepted !== true)) ||
         (resolvedUser.fullName || '').trim() !== (existingUser.fullName || '').trim() ||
-        (resolvedUser.verifiedPoints || 0) > (existingUser.verifiedPoints || 0);
+        (resolvedUser.verifiedPoints || 0) > (existingUser.verifiedPoints || 0) ||
+        (isPrivilegedAdmin && co2Drifted);
 
       if (needsSaveUser && isSessionCurrent(capturedEpoch, fbUser?.uid)) {
         await saveUserToFirestore(resolvedUser, existingUser).catch(() => {});
@@ -661,14 +675,26 @@ async function resolveUserSession(
               res.user.verifiedReusableBagUses || 0
             ),
             verifiedBagsAvoided: Math.max(resolvedUser.verifiedBagsAvoided || 0, res.user.verifiedBagsAvoided || 0),
-            verifiedCo2eAvoidedGramsMin: Math.max(
-              resolvedUser.verifiedCo2eAvoidedGramsMin || 0,
-              res.user.verifiedCo2eAvoidedGramsMin || 0
-            ),
-            verifiedCo2eAvoidedGramsMax: Math.max(
-              resolvedUser.verifiedCo2eAvoidedGramsMax || 0,
-              res.user.verifiedCo2eAvoidedGramsMax || 0
-            ),
+            ...(() => {
+              const mergedBags = Math.max(resolvedUser.verifiedBagsAvoided || 0, res.user.verifiedBagsAvoided || 0);
+              const mergedReusable = Math.max(
+                resolvedUser.verifiedReusableBagUses || 0,
+                res.user.verifiedReusableBagUses || 0
+              );
+              const mergedActions = Math.max(
+                resolvedUser.verifiedActionsCount || 0,
+                res.user.verifiedActionsCount || 0
+              );
+              const mergedCo2 = resolveUserCo2eGramsRange({
+                verifiedBagsAvoided: mergedBags,
+                verifiedReusableBagUses: mergedReusable,
+                verifiedActionsCount: mergedActions,
+              });
+              return {
+                verifiedCo2eAvoidedGramsMin: mergedCo2.co2eMinGrams,
+                verifiedCo2eAvoidedGramsMax: mergedCo2.co2eMaxGrams,
+              };
+            })(),
           };
           if (isTopAdmin) mergedUser.role = 'TOP_ADMIN';
           if (isSessionCurrent(capturedEpoch, fbUser?.uid)) {
@@ -1113,6 +1139,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 Number(data.verifiedReusableBagUses) || 0
               );
 
+              const nextVerifiedCo2 = resolveUserCo2eGramsRange({
+                verifiedBagsAvoided: nextVerifiedBags,
+                verifiedReusableBagUses: nextVerifiedReusable,
+                verifiedActionsCount: nextVerifiedActions,
+                verifiedCo2eAvoidedGramsMin: data.verifiedCo2eAvoidedGramsMin,
+                verifiedCo2eAvoidedGramsMax: data.verifiedCo2eAvoidedGramsMax,
+              });
+              const nextVerifiedCo2Min = nextVerifiedCo2.co2eMinGrams;
+              const nextVerifiedCo2Max = nextVerifiedCo2.co2eMaxGrams;
+
               if (
                 prev.role !== nextRole ||
                 prev.fullName !== nextFullName ||
@@ -1131,7 +1167,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 prev.verifiedPoints !== nextVerifiedPoints ||
                 prev.verifiedActionsCount !== nextVerifiedActions ||
                 prev.verifiedBagsAvoided !== nextVerifiedBags ||
-                prev.verifiedReusableBagUses !== nextVerifiedReusable
+                prev.verifiedReusableBagUses !== nextVerifiedReusable ||
+                prev.verifiedCo2eAvoidedGramsMin !== nextVerifiedCo2Min ||
+                prev.verifiedCo2eAvoidedGramsMax !== nextVerifiedCo2Max
               ) {
                 const updatedSnapshot: User = {
                   ...prev,
@@ -1154,14 +1192,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                   verifiedActionsCount: nextVerifiedActions,
                   verifiedBagsAvoided: nextVerifiedBags,
                   verifiedReusableBagUses: nextVerifiedReusable,
-                  verifiedCo2eAvoidedGramsMin: Math.max(
-                    Number(prev.verifiedCo2eAvoidedGramsMin) || 0,
-                    Number(data.verifiedCo2eAvoidedGramsMin) || 0
-                  ),
-                  verifiedCo2eAvoidedGramsMax: Math.max(
-                    Number(prev.verifiedCo2eAvoidedGramsMax) || 0,
-                    Number(data.verifiedCo2eAvoidedGramsMax) || 0
-                  ),
+                  verifiedCo2eAvoidedGramsMin: nextVerifiedCo2Min,
+                  verifiedCo2eAvoidedGramsMax: nextVerifiedCo2Max,
                 };
                 persistVerifiedOnboardingSnapshot(updatedSnapshot);
                 persistActiveDisplayProfileHint(updatedSnapshot);

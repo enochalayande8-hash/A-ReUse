@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AppearanceConfig,
   AppearanceSnowIntensity,
@@ -53,6 +53,7 @@ export const AppearanceManagerSection: React.FC<AppearanceManagerSectionProps> =
   const [draft, setDraft] = useState<AppearanceConfig>(() =>
     cloneAppearanceConfig(previewAppearance || publishedAppearance)
   );
+  const wasPreviewingRef = useRef<boolean>(Boolean(previewAppearance));
   const [isSaving, setIsSaving] = useState(false);
   const [isUploadingBg, setIsUploadingBg] = useState(false);
   const [isUploadingCorner, setIsUploadingCorner] = useState(false);
@@ -62,11 +63,13 @@ export const AppearanceManagerSection: React.FC<AppearanceManagerSectionProps> =
   } | null>(null);
 
   useEffect(() => {
-    if (previewAppearance) {
-      setDraft(cloneAppearanceConfig(previewAppearance));
-    } else {
+    const isNowPreviewing = Boolean(previewAppearance);
+    if (!isNowPreviewing) {
       setDraft(cloneAppearanceConfig(publishedAppearance));
+    } else if (!wasPreviewingRef.current && previewAppearance) {
+      setDraft(cloneAppearanceConfig(previewAppearance));
     }
+    wasPreviewingRef.current = isNowPreviewing;
   }, [publishedAppearance, previewAppearance]);
 
   const isPreviewing = Boolean(previewAppearance);

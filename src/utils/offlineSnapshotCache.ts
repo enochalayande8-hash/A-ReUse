@@ -152,10 +152,14 @@ export function writePublicSnapshot(partial: Partial<PublicOfflineSnapshot>): vo
   };
 
   if (partial.challenges !== undefined) {
-    next.challenges = partial.challenges.slice(0, 60);
+    if (partial.challenges.length > 0 || !existing.challenges?.length) {
+      next.challenges = partial.challenges.slice(0, 60);
+    }
   }
   if (partial.prizes !== undefined) {
-    next.prizes = partial.prizes.slice(0, 40);
+    if (partial.prizes.length > 0 || !existing.prizes?.length) {
+      next.prizes = partial.prizes.slice(0, 40);
+    }
   }
   if (partial.leaderboard !== undefined) {
     next.leaderboard = partial.leaderboard.slice(0, 100).map((entry) => ({

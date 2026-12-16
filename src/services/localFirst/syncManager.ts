@@ -606,6 +606,10 @@ export interface IncrementalSyncOptions<T extends { id: string }> {
   ) => Promise<IncrementalDeltaResult<T>>;
   /** Optional version check before hitting delta/full queries (returns true if unchanged -> 0 collection reads) */
   checkVersionUnchanged?: (checkpoint: SyncCheckpointRecord) => Promise<boolean>;
+  /** When true, a version change triggers fetchFull so server deletions are reconciled too */
+  reconcileFullOnVersionChange?: boolean;
+  /** When false (default true), empty [] responses will not satisfy cache-hit/version-skip or overwrite non-empty cached collections */
+  emptyIsValid?: boolean;
 }
 
 export interface IncrementalSyncOutcome<T> {
@@ -633,6 +637,8 @@ export async function runIncrementalSync<T extends { id: string }>(
     fetchFull,
     fetchDelta,
     checkVersionUnchanged,
+    reconcileFullOnVersionChange = false,
+    emptyIsValid = true,
   } = options;
 
   const flightKey = `${buildCheckpointKey(category, { uid, subKey })}:${force ? 'f' : 'n'}:${forceFullReconcile ? 'r' : 'd'}`;
@@ -650,6 +656,12 @@ export async function runIncrementalSync<T extends { id: string }>(
     });
     const checkpoint = await getSyncCheckpoint(category, { uid, subKey });
     const cachedItems = Array.isArray(cached?.data) ? cached.data : null;
+    const cachedHasItems = Boolean(cachedItems && cachedItems.length > 0);
+    const cachedIsSuspiciouslyEmpty = Boolean(
+      cachedItems &&
+        cachedItems.length === 0 &&
+        (!emptyIsValid || (checkpoint?.itemCount ?? 0) > 0)
+    );
 
     if (!isDeviceOnline()) {
       if (cachedItems) {
@@ -677,7 +689,14 @@ export async function runIncrementalSync<T extends { id: string }>(
       };
     }
 
-    if (cached && cached.freshness === 'fresh' && cachedItems && !force && !forceFullReconcile) {
+    if (
+      cached &&
+      cached.freshness === 'fresh' &&
+      cachedItems &&
+      !cachedIsSuspiciouslyEmpty &&
+      !force &&
+      !forceFullReconcile
+    ) {
       return {
         data: cachedItems,
         fromCache: true,
@@ -688,7 +707,7 @@ export async function runIncrementalSync<T extends { id: string }>(
       };
     }
 
-    if (isQuotaCircuitOpen() && cachedItems) {
+    if (isQuotaCircuitOpen() && cachedItems && !cachedIsSuspiciouslyEmpty) {
       setCategoryFreshness(category, {
         freshness: 'stale',
         updatedAt: cached?.updatedAtIso,
@@ -705,25 +724,29 @@ export async function runIncrementalSync<T extends { id: string }>(
     }
 
     try {
-      // Optional lightweight static/manifest version check
+      // Optional lightweight static/manifest version check (never skip when cache is suspiciously empty)
+      let versionChanged = false;
       if (
         cachedItems &&
+        !cachedIsSuspiciouslyEmpty &&
         checkpoint &&
         !forceFullReconcile &&
-        checkVersionUnchanged &&
-        (await checkVersionUnchanged(checkpoint))
+        checkVersionUnchanged
       ) {
-        await touchCachedCategoryFreshness(category, { uid, subKey });
-        await commitSyncCheckpoint(category, { itemCount: cachedItems.length }, { uid, subKey });
-        recordStaticVersionSkip();
-        return {
-          data: cachedItems,
-          fromCache: true,
-          freshness: 'fresh',
-          mode: 'version-skip',
-          deltaCount: 0,
-          tombstonesCount: 0,
-        };
+        if (await checkVersionUnchanged(checkpoint)) {
+          await touchCachedCategoryFreshness(category, { uid, subKey });
+          await commitSyncCheckpoint(category, { itemCount: cachedItems.length }, { uid, subKey });
+          recordStaticVersionSkip();
+          return {
+            data: cachedItems,
+            fromCache: true,
+            freshness: 'fresh',
+            mode: 'version-skip',
+            deltaCount: 0,
+            tombstonesCount: 0,
+          };
+        }
+        versionChanged = true;
       }
 
       const lastReconcileMs = checkpoint?.lastFullReconcileAt
@@ -731,7 +754,9 @@ export async function runIncrementalSync<T extends { id: string }>(
         : 0;
       const needsReconcile =
         forceFullReconcile ||
+        (reconcileFullOnVersionChange && versionChanged) ||
         !cachedItems ||
+        cachedIsSuspiciouslyEmpty ||
         !checkpoint ||
         !checkpoint.highWaterTimestamp ||
         (reconcileIntervalMs > 0 &&
@@ -750,6 +775,21 @@ export async function runIncrementalSync<T extends { id: string }>(
         if (deltaRes.replacedAll) {
           // Authoritative replacement (e.g. index fallback full read) safely reconciles deletions
           merged = mergeRecordsById([], deltaRes.items, { sortBy, maxItems });
+          if (merged.length === 0 && cachedHasItems && !emptyIsValid) {
+            setCategoryFreshness(category, {
+              freshness: 'stale',
+              updatedAt: cached?.updatedAtIso,
+              source: cached?.source || 'indexeddb',
+            });
+            return {
+              data: cachedItems,
+              fromCache: true,
+              freshness: 'stale',
+              mode: 'stale-fallback',
+              deltaCount: 0,
+              tombstonesCount: 0,
+            };
+          }
           const nextIds = new Set(merged.map((i) => i.id));
           tombstonesCount = cachedItems.filter((old) => old?.id && !nextIds.has(old.id)).length;
         } else {
@@ -760,6 +800,17 @@ export async function runIncrementalSync<T extends { id: string }>(
             sortBy,
             maxItems,
           });
+        }
+
+        if (merged.length === 0 && !emptyIsValid && !cachedHasItems) {
+          return {
+            data: [],
+            fromCache: false,
+            freshness: 'stale',
+            mode: 'stale-fallback',
+            deltaCount: 0,
+            tombstonesCount: 0,
+          };
         }
 
         const nextHw =
@@ -801,6 +852,35 @@ export async function runIncrementalSync<T extends { id: string }>(
       // Cold start or periodic reconciliation
       const fullRes = await fetchFull(checkpoint);
       const sorted = mergeRecordsById([], fullRes.items, { sortBy, maxItems });
+
+      // CRITICAL GUARD: Never overwrite a populated catalog cache or lock a version-skip
+      // checkpoint with an empty array when !emptyIsValid (e.g. cold offline Firestore cache or transient failure).
+      if (sorted.length === 0 && (cachedHasItems || !emptyIsValid)) {
+        if (cachedHasItems && cachedItems) {
+          setCategoryFreshness(category, {
+            freshness: 'stale',
+            updatedAt: cached?.updatedAtIso,
+            source: cached?.source || 'indexeddb',
+          });
+          return {
+            data: cachedItems,
+            fromCache: true,
+            freshness: 'stale',
+            mode: 'stale-fallback',
+            deltaCount: 0,
+            tombstonesCount: 0,
+          };
+        }
+        return {
+          data: [],
+          fromCache: false,
+          freshness: 'stale',
+          mode: 'stale-fallback',
+          deltaCount: 0,
+          tombstonesCount: 0,
+        };
+      }
+
       const prevIds = new Set((cachedItems || []).map((i) => i.id));
       const nextIds = new Set(sorted.map((i) => i.id));
       let tombstonesCount = 0;
@@ -843,7 +923,7 @@ export async function runIncrementalSync<T extends { id: string }>(
       };
     } catch (err) {
       // CRITICAL FAILURE SAFETY: preserve existing cached data and DO NOT advance checkpoint or delete records
-      if (cachedItems) {
+      if (cachedItems && !cachedIsSuspiciouslyEmpty) {
         setCategoryFreshness(category, {
           freshness: 'stale',
           updatedAt: cached?.updatedAtIso,

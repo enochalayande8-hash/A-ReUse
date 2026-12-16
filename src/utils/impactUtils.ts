@@ -27,6 +27,17 @@ export function calculateCo2eAvoidedRange(
   };
 }
 
+let activeImpactSettings: ImpactSettings = normalizeImpactSettings();
+
+export function setActiveImpactSettings(raw?: Partial<ImpactSettings> | null): ImpactSettings {
+  activeImpactSettings = normalizeImpactSettings(raw);
+  return activeImpactSettings;
+}
+
+export function getActiveImpactSettings(): ImpactSettings {
+  return activeImpactSettings;
+}
+
 export function normalizeImpactSettings(
   raw?: Partial<ImpactSettings> | null
 ): ImpactSettings {
@@ -52,3 +63,64 @@ export function normalizeImpactSettings(
     updatedBy: typeof raw?.updatedBy === 'string' && raw.updatedBy ? raw.updatedBy : 'SYSTEM',
   };
 }
+
+export interface Co2eUserMetricsLike {
+  verifiedCo2eAvoidedGramsMin?: number | null;
+  verifiedCo2eAvoidedGramsMax?: number | null;
+  verifiedBagsAvoided?: number | null;
+  verifiedReusableBagUses?: number | null;
+  verifiedActionsCount?: number | null;
+}
+
+export function resolveUserCo2eGramsRange(
+  user?: Co2eUserMetricsLike | null,
+  impactSettings?: Partial<ImpactSettings> | null
+): { co2eMinGrams: number; co2eMaxGrams: number } {
+  const rawBags = Number(user?.verifiedBagsAvoided);
+  const rawUses = Number(user?.verifiedReusableBagUses);
+  const rawActions = Number(user?.verifiedActionsCount);
+  const safeBags = Number.isFinite(rawBags) && rawBags > 0 ? rawBags : 0;
+  const safeUses = Number.isFinite(rawUses) && rawUses > 0 ? rawUses : 0;
+  const safeActions = Number.isFinite(rawActions) && rawActions > 0 ? rawActions : 0;
+  const bagsOrActions = safeBags > 0 ? safeBags : safeUses > 0 ? safeUses : safeActions;
+
+  if (bagsOrActions <= 0) {
+    return { co2eMinGrams: 0, co2eMaxGrams: 0 };
+  }
+
+  const normalized = normalizeImpactSettings(impactSettings || activeImpactSettings);
+  const computed = calculateCo2eAvoidedRange(
+    bagsOrActions,
+    normalized.co2eMinGramsPerBag,
+    normalized.co2eMaxGramsPerBag
+  );
+
+  return {
+    co2eMinGrams: computed.co2eMin,
+    co2eMaxGrams: computed.co2eMax,
+  };
+}
+
+export function formatCo2eRangeNumbers(minGrams?: number | null, maxGrams?: number | null): string {
+  const safeMin = Number.isFinite(Number(minGrams)) ? Math.max(0, Number(minGrams)) : 0;
+  const safeMax = Number.isFinite(Number(maxGrams)) ? Math.max(safeMin, Number(maxGrams)) : safeMin;
+  if (safeMin === 0 && safeMax === 0) {
+    return '0.00–0.00';
+  }
+  const minKg = safeMin / 1000;
+  const maxKg = safeMax / 1000;
+  const decimals = maxKg < 0.1 || (minKg > 0 && minKg < 0.01) ? 3 : maxKg < 10 ? 2 : 1;
+  return `${minKg.toFixed(decimals)}–${maxKg.toFixed(decimals)}`;
+}
+
+export function formatCo2eRangeWithUnit(minGrams?: number | null, maxGrams?: number | null): string {
+  return `${formatCo2eRangeNumbers(minGrams, maxGrams)} kg`;
+}
+
+export function formatSingleCo2eKg(kgValue?: number | null): string {
+  const kg = Number.isFinite(Number(kgValue)) ? Math.max(0, Number(kgValue)) : 0;
+  if (kg === 0) return '0.00 kg';
+  const decimals = kg < 0.1 ? 3 : kg < 10 ? 2 : 1;
+  return `${kg.toFixed(decimals)} kg`;
+}
+

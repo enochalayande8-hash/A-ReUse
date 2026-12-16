@@ -30,6 +30,7 @@ import { AppearanceManagerSection } from '../components/AppearanceManagerSection
 import { MEMBERSHIP_CATEGORIES } from '../utils/communityPolicy';
 import {
   computeSevenDayEndDate,
+  formatLocalDateInputValue,
   isChallengeExpired,
   isChallengeUpcoming,
   getChallengeRemainingLabel,
@@ -38,6 +39,7 @@ import {
   isMasterHostedChildChallenge,
   formatDateTimeLocalValue,
   parseDateTimeLocalToIso,
+  resolveStandardChallengeSchedule,
 } from '../utils/challengeUtils';
 import {
   buildAdminPeerReviewMonitoringSummary,
@@ -50,7 +52,7 @@ import {
 import { PeerReviewMonitoringPanel } from '../components/PeerReviewMonitoringPanel';
 import { readSafeJson, writeSafeJson } from '../services/firebase/safeStorage';
 import { formatAccountCreatedDate, parseValidIsoTimestamp } from '../utils/dateUtils';
-import { normalizeImpactSettings } from '../utils/impactUtils';
+import { formatSingleCo2eKg, normalizeImpactSettings } from '../utils/impactUtils';
 import {
   ShieldAlert,
   Award,
@@ -115,6 +117,7 @@ import {
   syncChallengePeerReviewModeInFirestore,
   fetchImpactSettingsFromFirestore,
   computeAuthoritativeSystemStats,
+  reconcileAndRecoverUsersInFirestore,
   restoreSystemAndRosterInFirestore,
   getCurrentFirestoreServiceStatus,
   isQuotaCircuitOpen,
@@ -125,6 +128,7 @@ import {
   getFullTopAdminDiagnosticsReport,
   getLocalFirstDiagnostics,
   getSyncStatusSnapshot,
+  invalidateCachedCategory,
   isDeviceOnline,
   LocalFirstDiagnosticsSnapshot,
   markCategoryStale,
@@ -247,7 +251,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   const [challengeForm, setChallengeForm] = useState<Partial<Challenge>>({
     title: '',
     description: '',
-    startDate: new Date().toISOString().split('T')[0],
+    startDate: formatLocalDateInputValue(),
     pointsReward: 15,
     eligibleCategories: [...MEMBERSHIP_CATEGORIES],
     eligibilityRequirements: MEMBERSHIP_CATEGORIES.join(', '),
@@ -703,15 +707,21 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
           typeof window !== 'undefined' &&
           window.localStorage.getItem('areuse_user_recovery_done_v2') === '1';
         const approvedAuthorIds = new Set(
-          combinedSubs.filter((s) => s.status === 'APPROVED').map((s) => s.userId)
+          combinedSubs
+            .filter(
+              (s) =>
+                s.status === 'APPROVED' &&
+                Number(s.creditedPoints ?? s.pointsAwarded ?? s.calculatedPeerPoints ?? 1) > 0
+            )
+            .map((s) => s.userId)
         );
-        const needsRecovery = resolvedUsers.some(
-          (u) =>
-            !u.email?.trim() ||
-            parseValidIsoTimestamp(u.createdAt) === null ||
-            (approvedAuthorIds.has(u.id) && (Number(u.verifiedPoints) || 0) <= 0)
+        const hasZeroPointApprovedAuthor = resolvedUsers.some(
+          (u) => approvedAuthorIds.has(u.id) && (Number(u.verifiedPoints) || 0) <= 0
         );
-        if (needsRecovery && (!alreadyRecovered || approvedAuthorIds.size > 0)) {
+        const hasMissingAccountMeta = resolvedUsers.some(
+          (u) => !u.email?.trim() || parseValidIsoTimestamp(u.createdAt) === null
+        );
+        if (hasZeroPointApprovedAuthor || (hasMissingAccountMeta && !alreadyRecovered)) {
           autoRecoveryTriggeredRef.current = true;
           void handleRecoverUserAccounts(true);
         }
@@ -892,21 +902,23 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         ? challengeForm.eligibleCategories
         : [...MEMBERSHIP_CATEGORIES];
 
-    const startDateVal = challengeForm.startDate || new Date().toISOString().split('T')[0];
-    const endDateIso = computeSevenDayEndDate(startDateVal);
-    const isFuture = new Date(startDateVal).getTime() > Date.now();
+    const nowMs = Date.now();
+    const startDateVal = challengeForm.startDate || formatLocalDateInputValue(nowMs);
+    const schedule = resolveStandardChallengeSchedule(startDateVal, nowMs);
     const payload: Partial<Challenge> = {
       ...challengeForm,
       title: challengeForm.title.trim(),
       description: challengeForm.description,
-      startDate: startDateVal,
-      endDate: endDateIso,
+      startDate: schedule.startDate,
+      endDate: schedule.endDate,
+      startAtMs: schedule.startAtMs,
+      endAtMs: schedule.endAtMs,
       durationDays: 7,
       pointsReward: Number(challengeForm.pointsReward) || 15,
       eligibleCategories: selectedCategories,
       eligibilityRequirements: formatEligibleCategoriesLabel(selectedCategories),
       peerReviewEnabled: Boolean(challengeForm.peerReviewEnabled),
-      status: isFuture ? 'UPCOMING' : 'ACTIVE',
+      status: schedule.status,
     };
 
     try {
@@ -923,6 +935,10 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       if (createdChallenge) {
         await saveChallengeToFirestore({
           ...createdChallenge,
+          startDate: schedule.startDate,
+          endDate: schedule.endDate,
+          startAtMs: schedule.startAtMs,
+          endAtMs: schedule.endAtMs,
           peerReviewEnabled: payload.peerReviewEnabled === true,
         });
       } else {
@@ -931,14 +947,16 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
           id: 'ch_' + Date.now(),
           title: payload.title || '',
           description: payload.description || '',
-          startDate: startDateVal,
-          endDate: endDateIso,
+          startDate: schedule.startDate,
+          endDate: schedule.endDate,
+          startAtMs: schedule.startAtMs,
+          endAtMs: schedule.endAtMs,
           durationDays: 7,
           pointsReward: payload.pointsReward || 15,
           eligibleCategories: selectedCategories,
           eligibilityRequirements: formatEligibleCategoriesLabel(selectedCategories),
           peerReviewEnabled: payload.peerReviewEnabled === true,
-          status: isFuture ? 'UPCOMING' : 'ACTIVE',
+          status: schedule.status,
           rules: challengeForm.rules || ['Must use reusable bags during shopping'],
           requiredActions: challengeForm.requiredActions || ['Use reusable bag for shopping trip'],
           createdAt: now.toISOString(),
@@ -969,7 +987,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       setChallengeForm({
         title: '',
         description: '',
-        startDate: new Date().toISOString().split('T')[0],
+        startDate: formatLocalDateInputValue(),
         pointsReward: 15,
         eligibleCategories: [...MEMBERSHIP_CATEGORIES],
         eligibilityRequirements: MEMBERSHIP_CATEGORIES.join(', '),
@@ -1445,7 +1463,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
     setEditStandardForm({
       title: c.title || '',
       description: c.description || '',
-      startDate: (c.startDate ? new Date(c.startDate).toISOString() : new Date().toISOString()).split('T')[0],
+      startDate: formatLocalDateInputValue(c.startAtMs || c.startDate),
       pointsReward: Number(c.pointsReward) || 15,
       eligibleCategories:
         Array.isArray(c.eligibleCategories) && c.eligibleCategories.length > 0
@@ -1469,9 +1487,8 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
     }
     setIsSavingStandardEdit(true);
     try {
-      const startIso = editStandardForm.startDate
-        ? new Date(editStandardForm.startDate + 'T00:00:00.000Z').toISOString()
-        : new Date().toISOString();
+      const schedule = resolveStandardChallengeSchedule(editStandardForm.startDate);
+      const startIso = schedule.startDate;
       const parsedActions = editStandardForm.requiredActionsText
         .split('\n')
         .map((l) => l.trim())
@@ -1767,18 +1784,31 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   const handleSaveImpactSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!impactSettings) return;
-    const normalizedSettings: ImpactSettings = {
+    const normalizedSettings: ImpactSettings = normalizeImpactSettings({
       ...impactSettings,
       bagsInOneReusable: 1,
-    };
+    });
     setImpactSettings(normalizedSettings);
     try {
       await api.updateImpactSettings(normalizedSettings).catch(async (err) => {
         console.warn('Backend updateImpactSettings unavailable, saving to Firestore:', err);
       });
       await saveSettingToFirestore('impactSettings', normalizedSettings);
+      await Promise.all([
+        reconcileAndRecoverUsersInFirestore({
+          isTopAdmin: true,
+          impactSettingsOverride: normalizedSettings,
+          recalculateSubmissions: true,
+        }).catch(() => null),
+        invalidateCachedCategory('publicUserProfiles').catch(() => {}),
+        invalidateCachedCategory('registeredUsers').catch(() => {}),
+        invalidateCachedCategory('systemStats').catch(() => {}),
+        invalidateCachedCategory('adminSubmissions').catch(() => {}),
+        invalidateCachedCategory('rankings').catch(() => {}),
+      ]);
       showMsg('success', 'Impact calculation settings updated. All verified figures recalculated.');
-      loadAllAdminData();
+      await loadAllAdminData();
+      onRefreshData();
     } catch (err: any) {
       showMsg('error', err.message || 'Failed to update impact settings.');
     }
@@ -2320,7 +2350,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                   Global CO₂e Avoided
                 </span>
                 <span className="text-2xl font-black text-white">
-                  {(stats?.totalCo2eAvoidedKgMax || 0).toFixed(1)} kg
+                  {formatSingleCo2eKg(stats?.totalCo2eAvoidedKgMax)}
                 </span>
               </div>
               <span className="text-[11px] text-[#D7CCC8] block mt-2 border-t border-white/10 pt-2">
@@ -2435,13 +2465,13 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                 <div className="flex items-center justify-between p-2.5 rounded-xl bg-[#FDFBF7] border border-[#2C1810]/5">
                   <span className="font-medium text-[#795548]">Conservative Carbon Bound (Min):</span>
                   <span className="font-bold text-[#2C1810]">
-                    {(stats?.totalCo2eAvoidedKgMin || 0).toFixed(2)} kg CO₂e
+                    {formatSingleCo2eKg(stats?.totalCo2eAvoidedKgMin)} CO₂e
                   </span>
                 </div>
                 <div className="flex items-center justify-between p-2.5 rounded-xl bg-[#FDFBF7] border border-[#2C1810]/5">
                   <span className="font-medium text-[#795548]">Comprehensive Carbon Bound (Max):</span>
                   <span className="font-bold text-[#2C1810]">
-                    {(stats?.totalCo2eAvoidedKgMax || 0).toFixed(2)} kg CO₂e
+                    {formatSingleCo2eKg(stats?.totalCo2eAvoidedKgMax)} CO₂e
                   </span>
                 </div>
                 <div className="flex items-center justify-between p-2.5 rounded-xl bg-[#FDFBF7] border border-[#2C1810]/5">
@@ -2453,7 +2483,8 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
               </div>
 
               <div className="pt-1 text-[11px] text-[#8D6E63] leading-relaxed">
-                Calculations strictly follow verified scientific impact ranges (10g–33g CO₂e avoided per single-use grocery bag replaced).
+                Calculations strictly follow verified scientific impact ranges (
+                {impactSettings?.co2eMinGramsPerBag ?? 15}g–{impactSettings?.co2eMaxGramsPerBag ?? 33}g CO₂e avoided per single-use grocery bag replaced).
               </div>
             </div>
           </div>
@@ -3056,7 +3087,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                   <span className="text-[10px] text-[#795548] mt-1 block">
                     Auto-expires:{' '}
                     {new Date(
-                      computeSevenDayEndDate(challengeForm.startDate || new Date().toISOString())
+                      computeSevenDayEndDate(challengeForm.startDate || formatLocalDateInputValue())
                     ).toLocaleDateString()}
                   </span>
                 </div>

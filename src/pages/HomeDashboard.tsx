@@ -17,6 +17,7 @@ import {
   getMasterContainerId,
 } from '../utils/challengeUtils';
 import { getDailyEnvironmentalFact } from '../utils/environmentalEducation';
+import { formatCo2eRangeNumbers, resolveUserCo2eGramsRange } from '../utils/impactUtils';
 import {
   ShoppingBag,
   Trash2,
@@ -521,7 +522,10 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
               </div>
               <div>
                 <span className="font-serif-heading text-xl sm:text-2xl font-bold text-[#40281d]">
-                  {(user.verifiedCo2eAvoidedGramsMin / 1000).toFixed(1)}–{(user.verifiedCo2eAvoidedGramsMax / 1000).toFixed(1)}
+                  {(() => {
+                    const range = resolveUserCo2eGramsRange(user);
+                    return formatCo2eRangeNumbers(range.co2eMinGrams, range.co2eMaxGrams);
+                  })()}
                 </span>
                 <span className="text-[11px] text-[#5c463b] block mt-0.5">Kilograms CO₂e</span>
               </div>

@@ -50,13 +50,17 @@ import {
 } from '../../types';
 import { normalizeAppearanceConfig } from '../../utils/appearancePresets';
 import {
+  SEVEN_DAYS_MS,
   computeSevenDayEndDate,
+  getChallengeStartMs,
   getMasterContainerId,
   isAnyMasterScopeChallenge,
   isChallengeExpired,
   isChallengeExpiringSoon,
   getChallengeRemainingLabel,
   isMasterChallenge,
+  isMasterHostedChildChallenge,
+  resolveStandardChallengeSchedule,
 } from '../../utils/challengeUtils';
 import {
   filterAndSortPeerReviewCandidates,
@@ -70,7 +74,10 @@ import {
 import {
   BAGS_AVOIDED_PER_TRIP,
   calculateBagsAvoidedForSubmission,
+  calculateCo2eAvoidedRange,
   normalizeImpactSettings,
+  resolveUserCo2eGramsRange,
+  setActiveImpactSettings,
 } from '../../utils/impactUtils';
 import {
   parseValidIsoTimestamp,
@@ -98,7 +105,10 @@ import {
 } from '../../utils/firestoreErrors';
 
 import { readSafeJson, writeSafeJson } from './safeStorage';
-import { sanitizeMasterRegistrationsForCache } from '../../utils/offlineSnapshotCache';
+import {
+  readPublicSnapshot,
+  sanitizeMasterRegistrationsForCache,
+} from '../../utils/offlineSnapshotCache';
 import {
   CONNECT_FEED_PAGE_SIZE,
   mergeCommunityPostsPage,
@@ -169,7 +179,12 @@ async function fetchQueryDocsPaginated(
       ? query(baseQuery, startAfter(cursor), limit(batchSize))
       : query(baseQuery, limit(batchSize));
     const snap = await getDocs(q);
-    if (snap.empty) break;
+    if (snap.empty) {
+      if (docs.length === 0 && snap.metadata?.fromCache) {
+        throw new Error('Offline cache returned empty query snapshot while server sync pending.');
+      }
+      break;
+    }
     docs.push(...snap.docs);
     if (snap.docs.length < batchSize) break;
     cursor = snap.docs[snap.docs.length - 1];
@@ -452,7 +467,7 @@ export async function fetchImpactSettingsFromFirestore(bypassCache = false): Pro
   try {
     const cached = await getCachedCategory<ImpactSettings>('impactSettings', { allowExpired: true });
     if (cached && cached.freshness === 'fresh' && !bypassCache) {
-      return normalizeImpactSettings(cached.data);
+      return setActiveImpactSettings(cached.data);
     }
     if (cached && isDeviceOnline()) {
       const [checkpoint, versions] = await Promise.all([
@@ -467,7 +482,7 @@ export async function fetchImpactSettingsFromFirestore(bypassCache = false): Pro
         await touchCachedCategoryFreshness('impactSettings');
         await commitSyncCheckpoint('impactSettings', { itemCount: 1 });
         recordStaticVersionSkip();
-        return normalizeImpactSettings(cached.data);
+        return setActiveImpactSettings(cached.data);
       }
     }
 
@@ -486,7 +501,7 @@ export async function fetchImpactSettingsFromFirestore(bypassCache = false): Pro
           const primaryData = primarySnap?.exists() ? (primarySnap.data() as Partial<ImpactSettings>) : {};
           const legacyData = legacySnap?.exists() ? (legacySnap.data() as Partial<ImpactSettings>) : {};
           const merged = { ...legacyData, ...primaryData };
-          const result: ImpactSettings = normalizeImpactSettings(merged);
+          const result: ImpactSettings = setActiveImpactSettings(merged);
           const versions = await fetchCatalogVersionsFromFirestore();
           await commitSyncCheckpoint('impactSettings', {
             versionTag:
@@ -506,7 +521,7 @@ export async function fetchImpactSettingsFromFirestore(bypassCache = false): Pro
         }
       },
     });
-    return normalizeImpactSettings(res.data);
+    return setActiveImpactSettings(res.data);
   } catch (err) {
     warnFirestore('fetchImpactSettings error', err);
     return defaults;
@@ -1077,8 +1092,9 @@ function mergeDuplicateUserRecords(records: User[], preferredTermsVersion?: stri
     merged.verifiedPoints = Math.max(Number(merged.verifiedPoints) || 0, Number(candidate.verifiedPoints) || 0);
     merged.verifiedReusableBagUses = Math.max(Number(merged.verifiedReusableBagUses) || 0, Number(candidate.verifiedReusableBagUses) || 0);
     merged.verifiedBagsAvoided = Math.max(Number(merged.verifiedBagsAvoided) || 0, Number(candidate.verifiedBagsAvoided) || 0);
-    merged.verifiedCo2eAvoidedGramsMin = Math.max(Number(merged.verifiedCo2eAvoidedGramsMin) || 0, Number(candidate.verifiedCo2eAvoidedGramsMin) || 0);
-    merged.verifiedCo2eAvoidedGramsMax = Math.max(Number(merged.verifiedCo2eAvoidedGramsMax) || 0, Number(candidate.verifiedCo2eAvoidedGramsMax) || 0);
+    const mergedCo2 = resolveUserCo2eGramsRange(merged);
+    merged.verifiedCo2eAvoidedGramsMin = mergedCo2.co2eMinGrams;
+    merged.verifiedCo2eAvoidedGramsMax = mergedCo2.co2eMaxGrams;
   }
 
   return merged;
@@ -1333,8 +1349,13 @@ export async function reconcileUserStatsFromFirestore(
       const reusable = Number(
         s.reusableUsesCredited ?? (s.actionType === 'USED_REUSABLE_BAG' ? 1 : 0)
       );
-      const co2Min = Number(s.co2eGramsMin ?? s.co2eMinCredited ?? bags * settings.co2eMinGramsPerBag);
-      const co2Max = Number(s.co2eGramsMax ?? s.co2eMaxCredited ?? bags * settings.co2eMaxGramsPerBag);
+      const subCo2 = calculateCo2eAvoidedRange(
+        bags,
+        settings.co2eMinGramsPerBag,
+        settings.co2eMaxGramsPerBag
+      );
+      const co2Min = subCo2.co2eMin;
+      const co2Max = subCo2.co2eMax;
 
       calcPoints += pts;
       calcActions += 1;
@@ -1361,8 +1382,13 @@ export async function reconcileUserStatsFromFirestore(
     const nextActions = Math.max(Number(user.verifiedActionsCount) || 0, calcActions);
     const nextReusable = Math.max(Number(user.verifiedReusableBagUses) || 0, calcReusable);
     const nextBags = Math.max(Number(user.verifiedBagsAvoided) || 0, calcBags);
-    const nextCo2Min = Math.max(Number(user.verifiedCo2eAvoidedGramsMin) || 0, calcCo2Min);
-    const nextCo2Max = Math.max(Number(user.verifiedCo2eAvoidedGramsMax) || 0, calcCo2Max);
+    const authoritativeCo2 = calculateCo2eAvoidedRange(
+      nextBags > 0 ? nextBags : nextReusable > 0 ? nextReusable : nextActions,
+      settings.co2eMinGramsPerBag,
+      settings.co2eMaxGramsPerBag
+    );
+    const nextCo2Min = authoritativeCo2.co2eMin;
+    const nextCo2Max = authoritativeCo2.co2eMax;
 
     // Recover wiped profile fields (fullName, profileImageUrl, membershipCategory) from trusted records
     const posts = (postsSnap.docs || []).map((d) => d.data() as CommunityPost);
@@ -1407,13 +1433,14 @@ export async function reconcileUserStatsFromFirestore(
       verifiedCo2eAvoidedGramsMax: nextCo2Max,
     };
 
-    // Persist restored fields back to Firestore cleanly when appropriate
+    // Persist restored/normalized fields back to Firestore cleanly when appropriate
     const statsNeedRestore =
       nextPoints > (Number(user.verifiedPoints) || 0) ||
       nextActions > (Number(user.verifiedActionsCount) || 0) ||
       nextReusable > (Number(user.verifiedReusableBagUses) || 0) ||
       nextBags > (Number(user.verifiedBagsAvoided) || 0) ||
-      nextCo2Min > (Number(user.verifiedCo2eAvoidedGramsMin) || 0);
+      nextCo2Min !== (Number(user.verifiedCo2eAvoidedGramsMin) || 0) ||
+      nextCo2Max !== (Number(user.verifiedCo2eAvoidedGramsMax) || 0);
 
     const persistableRecoveredPhoto =
       recoveredPhoto && !recoveredPhoto.trim().startsWith('data:') ? recoveredPhoto : undefined;
@@ -1477,6 +1504,8 @@ export interface ReconcileAndRecoverRosterOutcome {
  */
 export async function reconcileAndRecoverUsersInFirestore(options?: {
   isTopAdmin?: boolean;
+  impactSettingsOverride?: Partial<ImpactSettings>;
+  recalculateSubmissions?: boolean;
 }): Promise<ReconcileAndRecoverRosterOutcome> {
   if (!db || !auth?.currentUser) {
     return {
@@ -1490,7 +1519,7 @@ export async function reconcileAndRecoverUsersInFirestore(options?: {
   }
   try {
     const [
-      settings,
+      fetchedSettings,
       userDocs,
       subDocs,
       ledgerDocs,
@@ -1499,7 +1528,9 @@ export async function reconcileAndRecoverUsersInFirestore(options?: {
       challengesList,
       adminsSnap,
     ] = await Promise.all([
-      fetchImpactSettingsFromFirestore(),
+      options?.impactSettingsOverride
+        ? Promise.resolve(setActiveImpactSettings(options.impactSettingsOverride))
+        : fetchImpactSettingsFromFirestore(),
       fetchQueryDocsPaginated(collection(db, 'users'), 300, 3000).catch(() => []),
       fetchQueryDocsPaginated(collection(db, 'submissions'), 400, 6000).catch(() => []),
       fetchQueryDocsPaginated(collection(db, 'pointsLedger'), 400, 6000).catch(() => []),
@@ -1521,6 +1552,8 @@ export async function reconcileAndRecoverUsersInFirestore(options?: {
         (adminsSnap.docs?.length || 0),
       true
     );
+
+    const settings = normalizeImpactSettings(fetchedSettings);
 
     const challengePointsMap = new Map<string, number>();
     challengesList.forEach((ch) => {
@@ -1627,8 +1660,13 @@ export async function reconcileAndRecoverUsersInFirestore(options?: {
         const reusable = Number(
           s.reusableUsesCredited ?? (s.actionType === 'USED_REUSABLE_BAG' ? 1 : 0)
         );
-        const co2Min = Number(s.co2eGramsMin ?? s.co2eMinCredited ?? bags * settings.co2eMinGramsPerBag);
-        const co2Max = Number(s.co2eGramsMax ?? s.co2eMaxCredited ?? bags * settings.co2eMaxGramsPerBag);
+        const subCo2 = calculateCo2eAvoidedRange(
+          bags,
+          settings.co2eMinGramsPerBag,
+          settings.co2eMaxGramsPerBag
+        );
+        const co2Min = subCo2.co2eMin;
+        const co2Max = subCo2.co2eMax;
 
         calcPoints += pts;
         calcActions += 1;
@@ -1745,11 +1783,24 @@ export async function reconcileAndRecoverUsersInFirestore(options?: {
       if (meta.calcBags > (Number(u.verifiedBagsAvoided) || 0)) {
         updates.verifiedBagsAvoided = meta.calcBags;
       }
-      if (meta.calcCo2Min > (Number(u.verifiedCo2eAvoidedGramsMin) || 0)) {
-        updates.verifiedCo2eAvoidedGramsMin = meta.calcCo2Min;
+      const resolvedUserBags =
+        updates.verifiedBagsAvoided ??
+        (Number(u.verifiedBagsAvoided) > 0
+          ? Number(u.verifiedBagsAvoided)
+          : updates.verifiedReusableBagUses ??
+            (Number(u.verifiedReusableBagUses) > 0
+              ? Number(u.verifiedReusableBagUses)
+              : updates.verifiedActionsCount ?? (Number(u.verifiedActionsCount) || 0)));
+      const authoritativeCo2 = calculateCo2eAvoidedRange(
+        resolvedUserBags,
+        settings.co2eMinGramsPerBag,
+        settings.co2eMaxGramsPerBag
+      );
+      if (authoritativeCo2.co2eMin !== (Number(u.verifiedCo2eAvoidedGramsMin) || 0)) {
+        updates.verifiedCo2eAvoidedGramsMin = authoritativeCo2.co2eMin;
       }
-      if (meta.calcCo2Max > (Number(u.verifiedCo2eAvoidedGramsMax) || 0)) {
-        updates.verifiedCo2eAvoidedGramsMax = meta.calcCo2Max;
+      if (authoritativeCo2.co2eMax !== (Number(u.verifiedCo2eAvoidedGramsMax) || 0)) {
+        updates.verifiedCo2eAvoidedGramsMax = authoritativeCo2.co2eMax;
       }
 
       if (isGenericDisplayName(u.fullName, meta.recoveredEmail) && meta.resolvedName && meta.resolvedName !== u.fullName) {
@@ -1805,6 +1856,46 @@ export async function reconcileAndRecoverUsersInFirestore(options?: {
       }
 
       repairedUsers.push(nextUser);
+    }
+
+    // Also normalize/repair drifted CO2e fields on approved submissions in Firestore so stored submission records match impactSettings
+    if (options?.isTopAdmin || options?.recalculateSubmissions) {
+      for (let i = 0; i < subDocs.length; i++) {
+        const sDoc = subDocs[i];
+        const s = subs[i];
+        if (!s || s.status !== 'APPROVED') continue;
+        const bags = Number(s.bagsAvoided ?? s.bagsCountCredited ?? BAGS_AVOIDED_PER_TRIP);
+        const targetCo2 = calculateCo2eAvoidedRange(
+          bags,
+          settings.co2eMinGramsPerBag,
+          settings.co2eMaxGramsPerBag
+        );
+        if (
+          Number(s.co2eGramsMin) !== targetCo2.co2eMin ||
+          Number(s.co2eGramsMax) !== targetCo2.co2eMax ||
+          Number(s.co2eMinCredited) !== targetCo2.co2eMin ||
+          Number(s.co2eMaxCredited) !== targetCo2.co2eMax
+        ) {
+          subs[i] = {
+            ...s,
+            co2eGramsMin: targetCo2.co2eMin,
+            co2eGramsMax: targetCo2.co2eMax,
+            co2eMinCredited: targetCo2.co2eMin,
+            co2eMaxCredited: targetCo2.co2eMax,
+          };
+          try {
+            await updateDoc(sDoc.ref, {
+              co2eGramsMin: targetCo2.co2eMin,
+              co2eGramsMax: targetCo2.co2eMax,
+              co2eMinCredited: targetCo2.co2eMin,
+              co2eMaxCredited: targetCo2.co2eMax,
+            });
+            recordFirestoreWriteOrigin('reconcileSubmissionCo2e', 1);
+          } catch {
+            // Non-fatal: still use recalculated values in memory and cache
+          }
+        }
+      }
     }
 
     // Reconstruct missing user documents for approved-submission authors whose user profile doc was lost
@@ -2336,12 +2427,12 @@ function applyLocalChallengeStatusTick(list: Challenge[], now = Date.now()): {
       swept.push(ch);
       continue;
     }
-    const isMaster = isMasterChallenge(ch);
-    const startMs = typeof ch.startAtMs === 'number' ? ch.startAtMs : new Date(ch.startDate).getTime();
-    const effectiveEndDate = isMaster
+    const isMasterScope = isAnyMasterScopeChallenge(ch);
+    const startMs = getChallengeStartMs(ch);
+    const effectiveEndDate = isMasterScope
       ? ch.endDate
-      : ch.startDate
-      ? computeSevenDayEndDate(ch.startDate)
+      : Number.isFinite(startMs) && startMs > 0
+      ? new Date(startMs + SEVEN_DAYS_MS).toISOString()
       : ch.endDate;
     let nextStatus = ch.status;
     const cycleKey = `${ch.id}_${ch.renewalCount || 0}`;
@@ -2354,7 +2445,7 @@ function applyLocalChallengeStatusTick(list: Challenge[], now = Date.now()): {
       ) {
         needsServerSweep.push(ch);
       }
-    } else if (!Number.isNaN(startMs) && startMs <= now && ch.status === 'UPCOMING') {
+    } else if (Number.isFinite(startMs) && startMs <= now && ch.status === 'UPCOMING') {
       nextStatus = 'ACTIVE';
       if (
         !sweptChallengeCycleKeys.has(`act_${cycleKey}`) &&
@@ -2385,6 +2476,8 @@ export async function fetchChallengesFromFirestore(
       category: 'challenges',
       force: bypassCache,
       reconcileIntervalMs: 6 * 60 * 60 * 1000,
+      reconcileFullOnVersionChange: true,
+      emptyIsValid: false,
       sortBy: sortCh,
       extractTimestamps: (c) => [c.updatedAt, c.renewedAt, c.expiredAt, c.createdAt],
       checkVersionUnchanged: async (checkpoint) => {
@@ -2398,6 +2491,9 @@ export async function fetchChallengesFromFirestore(
         recordFirestoreRequest('challenges');
         try {
           const snap = await getDocs(query(collection(db!, 'challenges'), limit(200)));
+          if (snap.empty && snap.metadata?.fromCache) {
+            throw new Error('Offline Firestore cache returned empty challenges while server sync pending.');
+          }
           recordFirestoreReadDocs(snap.size, 'challenges');
           resetQuotaCircuit();
           const docs = snap.docs.map((d) => ({ id: d.id, ...d.data() } as Challenge));
@@ -2406,7 +2502,9 @@ export async function fetchChallengesFromFirestore(
           const versions = await fetchCatalogVersionsFromFirestore();
           return {
             items: sorted,
-            versionTag: versions?.challengesUpdatedAt || computeStaticVersionTag(sorted),
+            ...(sorted.length > 0
+              ? { versionTag: versions?.challengesUpdatedAt || computeStaticVersionTag(sorted) }
+              : {}),
           };
         } catch (err) {
           if (isTransientOrQuotaFirestoreError(err)) {
@@ -2496,7 +2594,7 @@ export async function fetchChallengesFromFirestore(
     }
     warnFirestore('fetchChallenges error', err);
     if (throwOnError) throw err;
-    return [];
+    return readPublicSnapshot()?.challenges || [];
   }
 }
 
@@ -2532,12 +2630,14 @@ export async function sweepChallengeExpirationsInFirestore(challengesList?: Chal
   let didMutateChallenge = false;
 
   for (const ch of list) {
-    const isMaster = isMasterChallenge(ch);
-    const startMs = typeof ch.startAtMs === 'number' ? ch.startAtMs : new Date(ch.startDate).getTime();
-    const effectiveEndDate = isMaster
+    const isMasterScope = isAnyMasterScopeChallenge(ch);
+    const isMasterContainer = isMasterChallenge(ch);
+    const isHostedChild = isMasterHostedChildChallenge(ch);
+    const startMs = getChallengeStartMs(ch);
+    const effectiveEndDate = isMasterScope
       ? ch.endDate
-      : ch.startDate
-      ? computeSevenDayEndDate(ch.startDate)
+      : Number.isFinite(startMs) && startMs > 0
+      ? new Date(startMs + SEVEN_DAYS_MS).toISOString()
       : ch.endDate;
     let nextStatus = ch.status;
     const cycleKey = `${ch.id}_${ch.renewalCount || 0}`;
@@ -2551,8 +2651,9 @@ export async function sweepChallengeExpirationsInFirestore(challengesList?: Chal
             doc(db, 'challenges', ch.id),
             {
               status: 'COMPLETED',
-              ...(isMaster ? {} : { endDate: effectiveEndDate }),
+              ...(isMasterScope ? {} : { endDate: effectiveEndDate }),
               expiredAt: new Date(now).toISOString(),
+              updatedAt: new Date(now).toISOString(),
             },
             { merge: true }
           )
@@ -2566,7 +2667,9 @@ export async function sweepChallengeExpirationsInFirestore(challengesList?: Chal
             id: `notif_ALL_chal_expired_${ch.id}_${ch.renewalCount || 0}`,
             userId: 'ALL',
             title: `Challenge Ended: ${ch.title}`,
-            message: isMaster
+            message: isHostedChild
+              ? `The Master Event "${ch.title}" has ended and moved to challenge history.`
+              : isMasterContainer
               ? `The Master Challenge "${ch.title}" has ended and moved to challenge history.`
               : `The 7-day challenge "${ch.title}" has ended and moved to challenge history.`,
             type: 'CHALLENGE_EXPIRED',
@@ -2578,13 +2681,17 @@ export async function sweepChallengeExpirationsInFirestore(challengesList?: Chal
             metadata: { challengeId: ch.id },
           });
         }
-      } else if (!Number.isNaN(startMs) && startMs <= now && ch.status === 'UPCOMING') {
+      } else if (Number.isFinite(startMs) && startMs <= now && ch.status === 'UPCOMING') {
         nextStatus = 'ACTIVE';
         if (canPersistSweeps && !sweptChallengeCycleKeys.has(`act_${cycleKey}`)) {
           markChallengeCycleSwept(`act_${cycleKey}`);
           await setDoc(
             doc(db, 'challenges', ch.id),
-            { status: 'ACTIVE', ...(isMaster ? {} : { endDate: effectiveEndDate }) },
+            {
+              status: 'ACTIVE',
+              ...(isMasterScope ? {} : { endDate: effectiveEndDate }),
+              updatedAt: new Date(now).toISOString(),
+            },
             { merge: true }
           )
             .then(() => {
@@ -2607,7 +2714,7 @@ export async function sweepChallengeExpirationsInFirestore(challengesList?: Chal
           id: `notif_ALL_chal_expiring_${ch.id}_${ch.renewalCount || 0}`,
           userId: 'ALL',
           title: `Challenge Ending Soon: ${ch.title} ⏳`,
-          message: isMaster
+          message: isMasterScope
             ? `"${ch.title}" expires in ${remaining}. Submit your verified proof before it closes!`
             : `"${ch.title}" expires in ${remaining}. Submit your verified proof before the 7-day window closes!`,
           type: 'CHALLENGE_EXPIRING_SOON',
@@ -2638,24 +2745,42 @@ export async function sweepChallengeExpirationsInFirestore(challengesList?: Chal
 export async function saveChallengeToFirestore(challenge: Challenge): Promise<void> {
   if (!db || !challenge?.id) return;
   try {
-    const nowIso = new Date().toISOString();
-    const startIso = challenge.startDate || nowIso;
-    const isMaster = isMasterChallenge(challenge);
-    const resolvedEnd = isMaster
-      ? challenge.endDate || new Date(Date.parse(startIso) + 86400000).toISOString()
-      : computeSevenDayEndDate(startIso);
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const isMasterContainer = isMasterChallenge(challenge);
+    const isMasterScope = isAnyMasterScopeChallenge(challenge);
+    const stdSchedule = isMasterScope
+      ? null
+      : resolveStandardChallengeSchedule(challenge.startDate || nowIso, nowMs);
+    const startIso = isMasterScope
+      ? challenge.startDate || nowIso
+      : stdSchedule!.startDate;
+    const resolvedEnd = isMasterScope
+      ? challenge.endDate || new Date((challenge.startAtMs ?? Date.parse(startIso)) + 86400000).toISOString()
+      : stdSchedule!.endDate;
+    const resolvedStartMs = isMasterScope
+      ? (challenge.startAtMs ?? Date.parse(startIso))
+      : stdSchedule!.startAtMs;
+    const resolvedEndMs = isMasterScope
+      ? (challenge.endAtMs ?? Date.parse(resolvedEnd))
+      : stdSchedule!.endAtMs;
     const cRef = doc(db, 'challenges', challenge.id);
     const sanitized = stripUndefinedFields({
       ...challenge,
       startDate: startIso,
       endDate: resolvedEnd,
+      startAtMs: Number.isFinite(resolvedStartMs) ? resolvedStartMs : nowMs,
+      endAtMs: Number.isFinite(resolvedEndMs) ? resolvedEndMs : nowMs + SEVEN_DAYS_MS,
       updatedAt: nowIso,
-      ...(isMaster
+      ...(isMasterContainer
         ? {
             isMasterChallenge: true,
             challengeType: 'MASTER',
-            startAtMs: challenge.startAtMs ?? Date.parse(startIso),
-            endAtMs: challenge.endAtMs ?? Date.parse(resolvedEnd),
+          }
+        : isMasterScope
+        ? {
+            isMasterChallenge: false,
+            challengeType: 'MASTER_CHILD',
           }
         : {}),
       peerReviewEnabled: challenge.peerReviewEnabled === true,
@@ -2696,11 +2821,11 @@ export async function updateChallengeDetailsInFirestore(
     throw new Error('Challenge not found.');
   }
   const existing = { id: snap.id, ...snap.data() } as Challenge;
-  const isMaster = isMasterChallenge(existing);
+  const isMasterScope = isAnyMasterScopeChallenge(existing);
   const callerIsTopAdmin =
     options?.isTopAdmin === true || adminUser?.role === 'TOP_ADMIN';
 
-  if (isMaster && !callerIsTopAdmin) {
+  if (isMasterScope && !callerIsTopAdmin) {
     throw new Error('Only Top Admins can modify Master Challenges.');
   }
 
@@ -2724,21 +2849,33 @@ export async function updateChallengeDetailsInFirestore(
     throw new Error('Please select at least one eligible participant category.');
   }
 
-  const cleanStartIso = updates.startDate
-    ? new Date(updates.startDate).toISOString()
-    : existing.startDate || new Date().toISOString();
-  const cleanEndIso = isMaster
+  const nowMs = Date.now();
+  const resolvedStd = !isMasterScope
+    ? resolveStandardChallengeSchedule(updates.startDate || existing.startDate, nowMs)
+    : null;
+  const cleanStartIso = isMasterScope
+    ? updates.startDate
+      ? new Date(updates.startDate).toISOString()
+      : existing.startDate || new Date(nowMs).toISOString()
+    : resolvedStd!.startDate;
+  const cleanEndIso = isMasterScope
     ? existing.endDate
-    : computeSevenDayEndDate(cleanStartIso);
+    : resolvedStd!.endDate;
+  const cleanStartAtMs = isMasterScope
+    ? (updates.startDate ? Date.parse(cleanStartIso) : (existing.startAtMs ?? Date.parse(cleanStartIso)))
+    : resolvedStd!.startAtMs;
+  const cleanEndAtMs = isMasterScope
+    ? (existing.endAtMs ?? Date.parse(cleanEndIso))
+    : resolvedStd!.endAtMs;
 
   const nextStatus =
     updates.status === 'INACTIVE'
       ? 'INACTIVE'
-      : Date.parse(cleanStartIso) > Date.now()
+      : Date.parse(cleanStartIso) > nowMs
       ? 'UPCOMING'
       : updates.status || existing.status || 'ACTIVE';
 
-  const nowIso = new Date().toISOString();
+  const nowIso = new Date(nowMs).toISOString();
   // Strictly omit protected Master/peerReview keys when regular Admin edits a standard challenge
   const updatePayload: Record<string, any> = stripUndefinedFields({
     title: cleanTitle,
@@ -2756,6 +2893,8 @@ export async function updateChallengeDetailsInFirestore(
       : {}),
     startDate: cleanStartIso,
     endDate: cleanEndIso,
+    ...(Number.isFinite(cleanStartAtMs) ? { startAtMs: cleanStartAtMs } : {}),
+    ...(Number.isFinite(cleanEndAtMs) ? { endAtMs: cleanEndAtMs } : {}),
     status: nextStatus,
     updatedAt: nowIso,
   });
@@ -2851,17 +2990,21 @@ export async function renewChallengeInFirestore(
     if (!snap.exists()) return null;
 
     const current = { id: snap.id, ...snap.data() } as Challenge;
-    if (isMasterChallenge(current)) {
+    if (isAnyMasterScopeChallenge(current)) {
       throw new Error('Master Challenges use configured start and expiration dates rather than 7-day renewals.');
     }
-    const nowIso = new Date().toISOString();
-    const nextEnd = computeSevenDayEndDate(nowIso);
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const nextEndMs = nowMs + SEVEN_DAYS_MS;
+    const nextEnd = new Date(nextEndMs).toISOString();
     const nextRenewalCount = (current.renewalCount || 0) + 1;
 
     const updated: Challenge = {
       ...current,
       startDate: nowIso,
       endDate: nextEnd,
+      startAtMs: nowMs,
+      endAtMs: nextEndMs,
       status: 'ACTIVE',
       renewedAt: nowIso,
       renewedBy: adminUser?.email || adminUser?.id || 'admin',
@@ -2912,6 +3055,8 @@ export async function fetchPrizesFromFirestore(
       category: 'prizes',
       force: bypassCache,
       reconcileIntervalMs: 12 * 60 * 60 * 1000,
+      reconcileFullOnVersionChange: true,
+      emptyIsValid: false,
       sortBy: sortPrizes,
       extractTimestamps: (p) => [p.updatedAt, p.createdAt],
       checkVersionUnchanged: async (checkpoint) => {
@@ -2923,6 +3068,9 @@ export async function fetchPrizesFromFirestore(
         recordFirestoreRequest('prizes');
         try {
           const snap = await getDocs(query(collection(db!, 'prizes'), limit(200)));
+          if (snap.empty && snap.metadata?.fromCache) {
+            throw new Error('Offline Firestore cache returned empty prizes while server sync pending.');
+          }
           recordFirestoreReadDocs(snap.size, 'prizes');
           resetQuotaCircuit();
           const items = snap.docs
@@ -2931,7 +3079,9 @@ export async function fetchPrizesFromFirestore(
           const versions = await fetchCatalogVersionsFromFirestore();
           return {
             items,
-            versionTag: versions?.prizesUpdatedAt || computeStaticVersionTag(items),
+            ...(items.length > 0
+              ? { versionTag: versions?.prizesUpdatedAt || computeStaticVersionTag(items) }
+              : {}),
           };
         } catch (err) {
           if (isTransientOrQuotaFirestoreError(err)) {
@@ -2994,7 +3144,7 @@ export async function fetchPrizesFromFirestore(
     }
     warnFirestore('fetchPrizes error', err);
     if (throwOnError) throw err;
-    return [];
+    return readPublicSnapshot()?.prizes || [];
   }
 }
 
@@ -3429,14 +3579,19 @@ export async function deletePostCommentInFirestore(
 // SETTINGS COLLECTION
 // ----------------------------------------------------
 
-export async function saveSettingToFirestore(key: string, data: any): Promise<void> {
-  if (!db || !key) return;
+export async function saveSettingToFirestore(key: string, data: any): Promise<string> {
+  if (!db || !key) {
+    throw new Error('Database service is unavailable.');
+  }
   try {
-    const nowIso = new Date().toISOString();
+    const requestedUpdatedAt =
+      typeof data?.updatedAt === 'string' && toValidIsoTimestamp(data.updatedAt)
+        ? toValidIsoTimestamp(data.updatedAt)!
+        : new Date().toISOString();
     const rawPayload =
       key === 'impactSettings' || key === 'impact'
-        ? normalizeImpactSettings({ ...(data || {}), updatedAt: nowIso })
-        : { ...(data || {}), updatedAt: nowIso };
+        ? normalizeImpactSettings({ ...(data || {}), updatedAt: requestedUpdatedAt })
+        : { ...(data || {}), updatedAt: requestedUpdatedAt };
     const payload = stripOversizedDataUrls(rawPayload);
     const sRef = doc(db, 'settings', key);
     await setDoc(sRef, payload, { merge: true });
@@ -3448,36 +3603,39 @@ export async function saveSettingToFirestore(key: string, data: any): Promise<vo
       const mergedOrg = { ...DEFAULT_ORGANIZATION_PROFILE, ...payload } as OrganizationProfile;
       await setCachedCategory('orgProfile', mergedOrg).catch(() => {});
       await commitSyncCheckpoint('orgProfile', {
-        versionTag: nowIso,
-        highWaterTimestamp: nowIso,
-        lastFullReconcileAt: nowIso,
+        versionTag: requestedUpdatedAt,
+        highWaterTimestamp: requestedUpdatedAt,
+        lastFullReconcileAt: requestedUpdatedAt,
         itemCount: 1,
       }).catch(() => {});
-      void bumpCatalogVersionInFirestore({ orgProfileUpdatedAt: nowIso });
+      await bumpCatalogVersionInFirestore({ orgProfileUpdatedAt: requestedUpdatedAt }).catch(() => {});
     }
     if (key === 'appearance') {
       const normalized = normalizeAppearanceConfig(payload as Partial<AppearanceConfig>);
       await setCachedCategory('appearance', normalized).catch(() => {});
       await commitSyncCheckpoint('appearance', {
-        versionTag: nowIso,
-        highWaterTimestamp: nowIso,
-        lastFullReconcileAt: nowIso,
+        versionTag: requestedUpdatedAt,
+        highWaterTimestamp: requestedUpdatedAt,
+        lastFullReconcileAt: requestedUpdatedAt,
         itemCount: 1,
       }).catch(() => {});
-      void bumpCatalogVersionInFirestore({ appearanceUpdatedAt: nowIso });
+      await bumpCatalogVersionInFirestore({ appearanceUpdatedAt: requestedUpdatedAt }).catch(() => {});
     }
     if (key === 'impactSettings' || key === 'impact') {
-      await setCachedCategory('impactSettings', payload).catch(() => {});
+      const normalizedImpact = setActiveImpactSettings(payload as Partial<ImpactSettings>);
+      await setCachedCategory('impactSettings', normalizedImpact).catch(() => {});
       await commitSyncCheckpoint('impactSettings', {
-        versionTag: nowIso,
-        highWaterTimestamp: nowIso,
-        lastFullReconcileAt: nowIso,
+        versionTag: requestedUpdatedAt,
+        highWaterTimestamp: requestedUpdatedAt,
+        lastFullReconcileAt: requestedUpdatedAt,
         itemCount: 1,
       }).catch(() => {});
-      void bumpCatalogVersionInFirestore({ impactSettingsUpdatedAt: nowIso });
+      await bumpCatalogVersionInFirestore({ impactSettingsUpdatedAt: requestedUpdatedAt }).catch(() => {});
     }
+    return requestedUpdatedAt;
   } catch (err) {
     warnFirestore('saveSetting error', err);
+    throw err;
   }
 }
 
@@ -3504,7 +3662,7 @@ export async function saveOrgProfileToFirestore(profile: OrganizationProfile): P
     !profile.logoUrl.trim().startsWith('blob:')
       ? profile.logoUrl.trim()
       : DEFAULT_ORGANIZATION_PROFILE.logoUrl;
-  return saveSettingToFirestore('orgProfile', {
+  await saveSettingToFirestore('orgProfile', {
     ...profile,
     logoUrl: cleanLogo,
   });
@@ -3602,8 +3760,10 @@ export async function saveAppearanceToFirestore(
     ...config,
     updatedAt: nowIso,
   });
-  await saveSettingToFirestore('appearance', normalized);
-  return normalized;
+  const savedUpdatedAt = await saveSettingToFirestore('appearance', normalized);
+  return savedUpdatedAt === normalized.updatedAt
+    ? normalized
+    : normalizeAppearanceConfig({ ...normalized, updatedAt: savedUpdatedAt });
 }
 
 export async function fetchAppearanceFromFirestore(
@@ -5116,7 +5276,10 @@ export async function submitPeerReviewInFirestore(
       nextCo2eGramsMin = targetCo2Min;
       nextCo2eGramsMax = targetCo2Max;
 
-      if (submitterUserSnap.exists() && (pointsDelta !== 0 || actionDelta !== 0)) {
+      if (
+        submitterUserSnap.exists() &&
+        (pointsDelta !== 0 || actionDelta !== 0 || bagsDelta !== 0 || co2MinDelta !== 0 || co2MaxDelta !== 0)
+      ) {
         const u = submitterUserSnap.data() as User;
         const prevBal = Number(u.verifiedPoints) || 0;
         const nextBal = Math.max(0, Number((prevBal + pointsDelta).toFixed(2)));
@@ -5199,7 +5362,10 @@ export async function submitPeerReviewInFirestore(
         nextCo2eGramsMin = targetCo2Min;
         nextCo2eGramsMax = targetCo2Max;
 
-        if (submitterUserSnap.exists() && (pointsDelta !== 0 || actionDelta !== 0)) {
+        if (
+          submitterUserSnap.exists() &&
+          (pointsDelta !== 0 || actionDelta !== 0 || bagsDelta !== 0 || co2MinDelta !== 0 || co2MaxDelta !== 0)
+        ) {
           const u = submitterUserSnap.data() as User;
           const prevBal = Number(u.verifiedPoints) || 0;
           const nextBal = Math.max(0, Number((prevBal + pointsDelta).toFixed(2)));
@@ -5670,6 +5836,7 @@ export async function fetchRegisteredUsersFromFirestore(
       category: 'registeredUsers',
       force: bypassCache,
       reconcileIntervalMs: 6 * 60 * 60 * 1000,
+      emptyIsValid: false,
       extractTimestamps: (u) => [u.updatedAt, u.createdAt],
       fetchFull: async () => {
         recordFirestoreRequest('registeredUsers');
@@ -7240,31 +7407,37 @@ export function computeAuthoritativeSystemStats(params: {
 
   const co2MinSubs = approvedSubs.reduce((sum, s) => {
     const bags = Number(s.bagsAvoided ?? s.bagsCountCredited ?? BAGS_AVOIDED_PER_TRIP);
-    return sum + Number(s.co2eGramsMin ?? s.co2eMinCredited ?? bags * effectiveImpact.co2eMinGramsPerBag);
+    const fallbackCo2Min = Number(s.co2eGramsMin ?? s.co2eMinCredited ?? bags * effectiveImpact.co2eMinGramsPerBag);
+    const expectedCo2 = bags * effectiveImpact.co2eMinGramsPerBag;
+    return sum + (expectedCo2 > 0 ? expectedCo2 : fallbackCo2Min);
   }, 0);
   const co2MinUsers = resolvedUsers.reduce(
-    (sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMin) || 0),
+    (sum, u) => sum + resolveUserCo2eGramsRange(u, effectiveImpact).co2eMinGrams,
     0
   );
-  const totalCo2MinGrams = Math.max(
-    co2MinSubs,
-    co2MinUsers,
-    Math.round((params.baseStats?.totalCo2eAvoidedKgMin || 0) * 1000)
+  const authoritativeTotalCo2 = calculateCo2eAvoidedRange(
+    totalVerifiedBagsAvoided,
+    effectiveImpact.co2eMinGramsPerBag,
+    effectiveImpact.co2eMaxGramsPerBag
   );
+  const hasLiveRosterOrSubs = approvedSubs.length > 0 || resolvedUsers.length > 0;
+  const totalCo2MinGrams = hasLiveRosterOrSubs
+    ? Math.max(co2MinSubs, co2MinUsers, authoritativeTotalCo2.co2eMin)
+    : Math.round((params.baseStats?.totalCo2eAvoidedKgMin || 0) * 1000);
 
   const co2MaxSubs = approvedSubs.reduce((sum, s) => {
     const bags = Number(s.bagsAvoided ?? s.bagsCountCredited ?? BAGS_AVOIDED_PER_TRIP);
-    return sum + Number(s.co2eGramsMax ?? s.co2eMaxCredited ?? bags * effectiveImpact.co2eMaxGramsPerBag);
+    const fallbackCo2Max = Number(s.co2eGramsMax ?? s.co2eMaxCredited ?? bags * effectiveImpact.co2eMaxGramsPerBag);
+    const expectedCo2 = bags * effectiveImpact.co2eMaxGramsPerBag;
+    return sum + (expectedCo2 > 0 ? expectedCo2 : fallbackCo2Max);
   }, 0);
   const co2MaxUsers = resolvedUsers.reduce(
-    (sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMax) || 0),
+    (sum, u) => sum + resolveUserCo2eGramsRange(u, effectiveImpact).co2eMaxGrams,
     0
   );
-  const totalCo2MaxGrams = Math.max(
-    co2MaxSubs,
-    co2MaxUsers,
-    Math.round((params.baseStats?.totalCo2eAvoidedKgMax || 0) * 1000)
-  );
+  const totalCo2MaxGrams = hasLiveRosterOrSubs
+    ? Math.max(co2MaxSubs, co2MaxUsers, authoritativeTotalCo2.co2eMax, totalCo2MinGrams)
+    : Math.round((params.baseStats?.totalCo2eAvoidedKgMax || 0) * 1000);
 
   const totalVerifiedActions = Math.max(
     approvedCount,
@@ -7294,8 +7467,8 @@ export function computeAuthoritativeSystemStats(params: {
       resolvedSubs.length > 0 ? rejectedCount : params.baseStats?.rejectedSubmissionsCount || 0,
     totalVerifiedActions,
     totalVerifiedBagsAvoided,
-    totalCo2eAvoidedKgMin: Number((totalCo2MinGrams / 1000).toFixed(2)),
-    totalCo2eAvoidedKgMax: Number((totalCo2MaxGrams / 1000).toFixed(2)),
+    totalCo2eAvoidedKgMin: Number((totalCo2MinGrams / 1000).toFixed(3)),
+    totalCo2eAvoidedKgMax: Number((totalCo2MaxGrams / 1000).toFixed(3)),
     activeChallengesCount,
     activePrizesCount,
   };

@@ -1,4 +1,5 @@
 import { User } from '../types';
+import { formatCo2eRangeNumbers, resolveUserCo2eGramsRange } from './impactUtils';
 
 export interface AchievementCardOptions {
   user: User;
@@ -224,9 +225,10 @@ export async function generateAchievementCardPng(
     },
     {
       label: 'CO2E OFFSET (KG)',
-      value: `${((user.verifiedCo2eAvoidedGramsMin || 0) / 1000).toFixed(1)}–${(
-        (user.verifiedCo2eAvoidedGramsMax || 0) / 1000
-      ).toFixed(1)}`,
+      value: (() => {
+        const range = resolveUserCo2eGramsRange(user);
+        return formatCo2eRangeNumbers(range.co2eMinGrams, range.co2eMaxGrams);
+      })(),
       bg: '#e8e1ef',
       border: '#d6cde0',
       accent: '#4d3a68',

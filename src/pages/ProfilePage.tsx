@@ -34,6 +34,7 @@ import {
   sanitizeSocialLinks,
   sanitizeSocialUrl,
 } from '../utils/profileUtils';
+import { formatCo2eRangeWithUnit, resolveUserCo2eGramsRange } from '../utils/impactUtils';
 import {
   User as UserIcon,
   Mail,
@@ -1259,7 +1260,10 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                 CO₂e Avoided
               </span>
               <span className="font-serif-heading text-xl font-bold text-[#40281d]">
-                {(user.verifiedCo2eAvoidedGramsMin / 1000).toFixed(1)}–{(user.verifiedCo2eAvoidedGramsMax / 1000).toFixed(1)} kg
+                {(() => {
+                  const range = resolveUserCo2eGramsRange(user);
+                  return formatCo2eRangeWithUnit(range.co2eMinGrams, range.co2eMaxGrams);
+                })()}
               </span>
               <span className="text-[11px] text-[#5c463b] block mt-0.5">Carbon offset</span>
             </div>

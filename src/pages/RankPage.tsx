@@ -21,6 +21,7 @@ import {
   sortAndRankGlobalLeaderboard,
   sortAndRankMasterGroupScoreboard,
 } from '../utils/rankingUtils';
+import { calculateCo2eAvoidedRange, getActiveImpactSettings } from '../utils/impactUtils';
 import { TrendingUp, Sparkles, Award, KeyRound, Clock, Users, RotateCcw } from 'lucide-react';
 
 interface RankPageProps {
@@ -156,6 +157,13 @@ export const RankPage: React.FC<RankPageProps> = ({
         : entry.verifiedActionsCount;
     const bagsAvoided =
       'bagsAvoided' in entry ? entry.bagsAvoided : entry.verifiedBagsAvoided;
+    const effectiveBags = Math.max(0, Number(bagsAvoided) || Number(actionsCount) || 0);
+    const activeImpact = getActiveImpactSettings();
+    const co2Fallback = calculateCo2eAvoidedRange(
+      effectiveBags,
+      activeImpact.co2eMinGramsPerBag,
+      activeImpact.co2eMaxGramsPerBag
+    );
     setSelectedUser({
       id: entry.userId,
       user: {
@@ -171,7 +179,10 @@ export const RankPage: React.FC<RankPageProps> = ({
             ? entry.verifiedPoints
             : entry.challengePoints,
         verifiedActionsCount: actionsCount,
+        verifiedReusableBagUses: actionsCount,
         verifiedBagsAvoided: bagsAvoided,
+        verifiedCo2eAvoidedGramsMin: co2Fallback.co2eMin,
+        verifiedCo2eAvoidedGramsMax: co2Fallback.co2eMax,
       },
     });
   };

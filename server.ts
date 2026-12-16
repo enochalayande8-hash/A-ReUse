@@ -867,16 +867,23 @@ function sweepChallengeExpirations() {
   let changed = false;
 
   for (const ch of db.challenges) {
-    const isMaster = ch.isMasterChallenge === true || ch.challengeType === 'MASTER';
+    const isMasterScope =
+      ch.isMasterChallenge === true ||
+      ch.challengeType === 'MASTER' ||
+      ch.challengeType === 'MASTER_CHILD' ||
+      Boolean(ch.parentMasterChallengeId);
+    const isHostedChild =
+      ch.challengeType === 'MASTER_CHILD' || Boolean(ch.parentMasterChallengeId);
     const startMs = typeof ch.startAtMs === 'number' ? ch.startAtMs : new Date(ch.startDate).getTime();
     const customEndMs = typeof ch.endAtMs === 'number' ? ch.endAtMs : new Date(ch.endDate).getTime();
-    const effectiveEndMs = isMaster && !Number.isNaN(customEndMs)
-      ? customEndMs
-      : Number.isNaN(startMs)
-      ? customEndMs
-      : startMs + SEVEN_DAYS_MS;
+    const effectiveEndMs =
+      isMasterScope && !Number.isNaN(customEndMs)
+        ? customEndMs
+        : Number.isNaN(startMs)
+        ? customEndMs
+        : startMs + SEVEN_DAYS_MS;
 
-    if (!isMaster) {
+    if (!isMasterScope) {
       const canonicalEndDate = Number.isNaN(startMs)
         ? ch.endDate
         : new Date(effectiveEndMs).toISOString();
@@ -893,12 +900,15 @@ function sweepChallengeExpirations() {
       if (ch.status !== 'COMPLETED') {
         ch.status = 'COMPLETED';
         ch.expiredAt = new Date(now).toISOString();
+        (ch as any).updatedAt = ch.expiredAt;
         changed = true;
 
         dispatchNotification(
           'ALL',
           `Challenge Ended: ${ch.title}`,
-          isMaster
+          isHostedChild
+            ? `The Master Event "${ch.title}" has ended and is preserved in challenge history.`
+            : isMasterScope
             ? `The Master Challenge "${ch.title}" has ended and is preserved in challenge history.`
             : `The 7-day challenge "${ch.title}" has ended and is preserved in challenge history.`,
           'CHALLENGE_EXPIRED',
@@ -1040,12 +1050,14 @@ async function startServer() {
             return user;
           }
         }
+        return null;
       } catch {
-        // Fall through to JWT payload inspection
+        // Never fall back to unverified JWT payload inspection when Firebase Admin Auth rejects a token
+        return null;
       }
     }
 
-    // 3. Fallback: Parse JWT payload when Admin SDK credentials are not provisioned
+    // 3. Fallback: Only reachable if adminAuth itself failed to initialize; never elevate roles from unverified claims
     try {
       const parts = token.split('.');
       if (parts.length === 3) {
@@ -1058,8 +1070,7 @@ async function startServer() {
           const isTopAdmin =
             uid === DESIGNATED_TOP_ADMIN_UID ||
             email === 'enochalay8@gmail.com' ||
-            email === 'enochalayande8@gmail.com' ||
-            decoded.role === 'TOP_ADMIN';
+            email === 'enochalayande8@gmail.com';
 
           const isAppointedAdmin =
             isTopAdmin ||
@@ -1377,12 +1388,14 @@ async function startServer() {
         if (typeof verifiedBagsAvoided === 'number') {
           user.verifiedBagsAvoided = Math.max(user.verifiedBagsAvoided || 0, verifiedBagsAvoided);
         }
-        if (typeof verifiedCo2eAvoidedGramsMin === 'number') {
-          user.verifiedCo2eAvoidedGramsMin = Math.max(user.verifiedCo2eAvoidedGramsMin || 0, verifiedCo2eAvoidedGramsMin);
-        }
-        if (typeof verifiedCo2eAvoidedGramsMax === 'number') {
-          user.verifiedCo2eAvoidedGramsMax = Math.max(user.verifiedCo2eAvoidedGramsMax || 0, verifiedCo2eAvoidedGramsMax);
-        }
+        const effectiveBags = Math.max(
+          0,
+          Number(user.verifiedBagsAvoided) || Number(user.verifiedReusableBagUses) || Number(user.verifiedActionsCount) || 0
+        );
+        const co2MinPerBag = Math.max(1, Number(db.impactSettings?.co2eMinGramsPerBag) || 15);
+        const co2MaxPerBag = Math.max(co2MinPerBag, Number(db.impactSettings?.co2eMaxGramsPerBag) || 33);
+        user.verifiedCo2eAvoidedGramsMin = effectiveBags * co2MinPerBag;
+        user.verifiedCo2eAvoidedGramsMax = effectiveBags * co2MaxPerBag;
         if (user.accountStatus !== 'ACTIVE') {
           return res.status(403).json({ error: 'Your account is inactive or suspended. Please contact support.' });
         }
@@ -3169,8 +3182,19 @@ async function startServer() {
         return res.status(400).json({ error: 'Challenge title and description are required.' });
       }
 
-      const startIso = startDate ? new Date(startDate).toISOString() : new Date().toISOString();
-      const sevenDayEndIso = new Date(new Date(startIso).getTime() + SEVEN_DAYS_MS).toISOString();
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const rawStartStr = typeof startDate === 'string' ? startDate.trim() : '';
+      const dateOnlyMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(rawStartStr);
+      const parsedStartMs = dateOnlyMatch
+        ? new Date(Number(dateOnlyMatch[1]), Number(dateOnlyMatch[2]) - 1, Number(dateOnlyMatch[3]), 0, 0, 0, 0).getTime()
+        : rawStartStr
+        ? new Date(rawStartStr).getTime()
+        : nowMs;
+      const startMs = Number.isFinite(parsedStartMs) && parsedStartMs > 0 ? parsedStartMs : nowMs;
+      const endMs = startMs + SEVEN_DAYS_MS;
+      const startIso = new Date(startMs).toISOString();
+      const sevenDayEndIso = new Date(endMs).toISOString();
       const parsedCategories = Array.isArray(eligibleCategories)
         ? eligibleCategories.filter((c) => VALID_MEMBERSHIP_CATEGORIES.includes(c))
         : [...VALID_MEMBERSHIP_CATEGORIES];
@@ -3178,11 +3202,10 @@ async function startServer() {
       // Feature 7: Only Top Admin can enable peer review on creation
       const canEnablePeerReview = admin.role === 'TOP_ADMIN' ? Boolean(peerReviewEnabled) : false;
 
-      const startMs = new Date(startIso).getTime();
       const initialStatus =
         status === 'INACTIVE'
           ? 'INACTIVE'
-          : startMs > Date.now()
+          : startMs > nowMs
           ? 'UPCOMING'
           : 'ACTIVE';
 
@@ -3192,6 +3215,8 @@ async function startServer() {
         description: String(description),
         startDate: startIso,
         endDate: sevenDayEndIso,
+        startAtMs: startMs,
+        endAtMs: endMs,
         rules: Array.isArray(rules) ? rules : (rules ? String(rules).split('\n').filter(Boolean) : []),
         requiredActions: Array.isArray(requiredActions) ? requiredActions : (requiredActions ? String(requiredActions).split('\n').filter(Boolean) : []),
         pointsReward: Number(pointsReward) || 50,
@@ -3201,10 +3226,11 @@ async function startServer() {
         eligibleCategories: parsedCategories.length > 0 ? parsedCategories : [...VALID_MEMBERSHIP_CATEGORIES],
         peerReviewEnabled: canEnablePeerReview,
         status: initialStatus,
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
         createdBy: admin.email,
         renewalCount: 0,
-      };
+      } as any;
 
       db.challenges.unshift(newChallenge);
 
@@ -3245,8 +3271,12 @@ async function startServer() {
       return res.status(404).json({ error: 'Challenge not found.' });
     }
 
-    const isMaster = challenge.isMasterChallenge === true || challenge.challengeType === 'MASTER';
-    if (isMaster && admin.role !== 'TOP_ADMIN') {
+    const isMasterScope =
+      challenge.isMasterChallenge === true ||
+      challenge.challengeType === 'MASTER' ||
+      challenge.challengeType === 'MASTER_CHILD' ||
+      Boolean(challenge.parentMasterChallengeId);
+    if (isMasterScope && admin.role !== 'TOP_ADMIN') {
       return res.status(403).json({ error: 'Only Top Admins can modify Master Challenges.' });
     }
 
@@ -3267,13 +3297,22 @@ async function startServer() {
     if (title) challenge.title = String(title).trim();
     if (description) challenge.description = String(description);
     if (startDate) {
-      challenge.startDate = new Date(startDate).toISOString();
-      challenge.startAtMs = new Date(challenge.startDate).getTime();
-      if (!isMaster) {
-        challenge.endDate = new Date(challenge.startAtMs + SEVEN_DAYS_MS).toISOString();
+      const rawStartStr = typeof startDate === 'string' ? startDate.trim() : '';
+      const dateOnlyMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(rawStartStr);
+      const nextStartMs = dateOnlyMatch
+        ? new Date(Number(dateOnlyMatch[1]), Number(dateOnlyMatch[2]) - 1, Number(dateOnlyMatch[3]), 0, 0, 0, 0).getTime()
+        : new Date(rawStartStr).getTime();
+      if (Number.isFinite(nextStartMs) && nextStartMs > 0) {
+        challenge.startDate = new Date(nextStartMs).toISOString();
+        challenge.startAtMs = nextStartMs;
+        if (!isMasterScope) {
+          const nextEndMs = nextStartMs + SEVEN_DAYS_MS;
+          challenge.endDate = new Date(nextEndMs).toISOString();
+          challenge.endAtMs = nextEndMs;
+        }
       }
     }
-    if (isMaster && endDate) {
+    if (isMasterScope && endDate) {
       const nextEndMs = new Date(endDate).getTime();
       const refStartMs = challenge.startAtMs ?? new Date(challenge.startDate).getTime();
       if (Number.isNaN(nextEndMs) || nextEndMs <= refStartMs) {
@@ -3322,6 +3361,7 @@ async function startServer() {
       });
     }
     if (status) challenge.status = status;
+    (challenge as any).updatedAt = new Date().toISOString();
 
     logAudit(
       admin.id,
@@ -3346,17 +3386,27 @@ async function startServer() {
       return res.status(404).json({ error: 'Challenge not found.' });
     }
 
-    if (challenge.isMasterChallenge === true || challenge.challengeType === 'MASTER') {
+    if (
+      challenge.isMasterChallenge === true ||
+      challenge.challengeType === 'MASTER' ||
+      challenge.challengeType === 'MASTER_CHILD' ||
+      Boolean(challenge.parentMasterChallengeId)
+    ) {
       return res.status(400).json({
         error: 'Master Challenges use configured start and expiration dates rather than 7-day renewals. Edit the Master Challenge schedule instead.',
       });
     }
 
-    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const nextEndMs = nowMs + SEVEN_DAYS_MS;
     challenge.startDate = nowIso;
-    challenge.endDate = new Date(Date.now() + SEVEN_DAYS_MS).toISOString();
+    challenge.endDate = new Date(nextEndMs).toISOString();
+    challenge.startAtMs = nowMs;
+    challenge.endAtMs = nextEndMs;
     challenge.status = 'ACTIVE';
     challenge.renewedAt = nowIso;
+    (challenge as any).updatedAt = nowIso;
     challenge.renewedBy = admin.email;
     challenge.renewalCount = (challenge.renewalCount || 0) + 1;
 
@@ -3896,17 +3946,40 @@ async function startServer() {
       db.users.reduce((sum, u) => sum + (Number(u.verifiedActionsCount) || 0), 0)
     );
 
-    const bagsFromSubs = approvedSubmissions.reduce((sum, s) => sum + (Number(s.bagsAvoided) || 0), 0);
-    const bagsFromUsers = db.users.reduce((sum, u) => sum + (Number(u.verifiedBagsAvoided) || 0), 0);
+    const minGramsPerBag = Math.max(1, Number(db.impactSettings?.co2eMinGramsPerBag) || 15);
+    const maxGramsPerBag = Math.max(minGramsPerBag, Number(db.impactSettings?.co2eMaxGramsPerBag) || 33);
+
+    const bagsFromSubs = approvedSubmissions.reduce((sum, s) => {
+      const bags = Number(s.bagsAvoided ?? s.bagsCountCredited ?? 1);
+      return sum + (Number.isFinite(bags) && bags > 0 ? bags : 1);
+    }, 0);
+    const bagsFromUsers = db.users.reduce((sum, u) => {
+      const bags = Number(u.verifiedBagsAvoided || u.verifiedReusableBagUses || u.verifiedActionsCount || 0);
+      return sum + (Number.isFinite(bags) && bags > 0 ? bags : 0);
+    }, 0);
     const totalVerifiedBagsAvoided = Math.max(bagsFromSubs, bagsFromUsers);
 
-    const co2MinFromSubs = approvedSubmissions.reduce((sum, s) => sum + (Number(s.co2eGramsMin) || 0), 0);
-    const co2MinFromUsers = db.users.reduce((sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMin) || 0), 0);
-    const totalCo2eGramsMin = Math.max(co2MinFromSubs, co2MinFromUsers);
+    const co2MinFromSubs = approvedSubmissions.reduce((sum, s) => {
+      const bags = Number(s.bagsAvoided ?? s.bagsCountCredited ?? 1);
+      const safeBags = Number.isFinite(bags) && bags > 0 ? bags : 1;
+      return sum + safeBags * minGramsPerBag;
+    }, 0);
+    const co2MinFromUsers = db.users.reduce((sum, u) => {
+      const bags = Number(u.verifiedBagsAvoided || u.verifiedReusableBagUses || u.verifiedActionsCount || 0);
+      return sum + (Number.isFinite(bags) && bags > 0 ? bags * minGramsPerBag : 0);
+    }, 0);
+    const totalCo2eGramsMin = Math.max(co2MinFromSubs, co2MinFromUsers, totalVerifiedBagsAvoided * minGramsPerBag);
 
-    const co2MaxFromSubs = approvedSubmissions.reduce((sum, s) => sum + (Number(s.co2eGramsMax) || 0), 0);
-    const co2MaxFromUsers = db.users.reduce((sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMax) || 0), 0);
-    const totalCo2eGramsMax = Math.max(co2MaxFromSubs, co2MaxFromUsers);
+    const co2MaxFromSubs = approvedSubmissions.reduce((sum, s) => {
+      const bags = Number(s.bagsAvoided ?? s.bagsCountCredited ?? 1);
+      const safeBags = Number.isFinite(bags) && bags > 0 ? bags : 1;
+      return sum + safeBags * maxGramsPerBag;
+    }, 0);
+    const co2MaxFromUsers = db.users.reduce((sum, u) => {
+      const bags = Number(u.verifiedBagsAvoided || u.verifiedReusableBagUses || u.verifiedActionsCount || 0);
+      return sum + (Number.isFinite(bags) && bags > 0 ? bags * maxGramsPerBag : 0);
+    }, 0);
+    const totalCo2eGramsMax = Math.max(co2MaxFromSubs, co2MaxFromUsers, totalVerifiedBagsAvoided * maxGramsPerBag, totalCo2eGramsMin);
 
     const activeChallengesCount = db.challenges.filter(c => c.status === 'ACTIVE').length;
     const activePrizesCount = db.prizes.filter(p => p.status === 'ACTIVE').length;
@@ -3919,8 +3992,8 @@ async function startServer() {
         rejectedSubmissionsCount,
         totalVerifiedActions,
         totalVerifiedBagsAvoided,
-        totalCo2eAvoidedKgMin: Number((totalCo2eGramsMin / 1000).toFixed(2)),
-        totalCo2eAvoidedKgMax: Number((totalCo2eGramsMax / 1000).toFixed(2)),
+        totalCo2eAvoidedKgMin: Number((totalCo2eGramsMin / 1000).toFixed(3)),
+        totalCo2eAvoidedKgMax: Number((totalCo2eGramsMax / 1000).toFixed(3)),
         activeChallengesCount,
         activePrizesCount,
       },
@@ -3941,17 +4014,40 @@ async function startServer() {
       db.users.reduce((sum, u) => sum + (Number(u.verifiedActionsCount) || 0), 0)
     );
 
-    const bagsFromSubs = approvedSubmissions.reduce((sum, s) => sum + (Number(s.bagsAvoided) || 0), 0);
-    const bagsFromUsers = db.users.reduce((sum, u) => sum + (Number(u.verifiedBagsAvoided) || 0), 0);
+    const minGramsPerBag = Math.max(1, Number(db.impactSettings?.co2eMinGramsPerBag) || 15);
+    const maxGramsPerBag = Math.max(minGramsPerBag, Number(db.impactSettings?.co2eMaxGramsPerBag) || 33);
+
+    const bagsFromSubs = approvedSubmissions.reduce((sum, s) => {
+      const bags = Number(s.bagsAvoided ?? s.bagsCountCredited ?? 1);
+      return sum + (Number.isFinite(bags) && bags > 0 ? bags : 1);
+    }, 0);
+    const bagsFromUsers = db.users.reduce((sum, u) => {
+      const bags = Number(u.verifiedBagsAvoided || u.verifiedReusableBagUses || u.verifiedActionsCount || 0);
+      return sum + (Number.isFinite(bags) && bags > 0 ? bags : 0);
+    }, 0);
     const totalVerifiedBagsAvoided = Math.max(bagsFromSubs, bagsFromUsers);
 
-    const co2MinFromSubs = approvedSubmissions.reduce((sum, s) => sum + (Number(s.co2eGramsMin) || 0), 0);
-    const co2MinFromUsers = db.users.reduce((sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMin) || 0), 0);
-    const totalCo2eGramsMin = Math.max(co2MinFromSubs, co2MinFromUsers);
+    const co2MinFromSubs = approvedSubmissions.reduce((sum, s) => {
+      const bags = Number(s.bagsAvoided ?? s.bagsCountCredited ?? 1);
+      const safeBags = Number.isFinite(bags) && bags > 0 ? bags : 1;
+      return sum + safeBags * minGramsPerBag;
+    }, 0);
+    const co2MinFromUsers = db.users.reduce((sum, u) => {
+      const bags = Number(u.verifiedBagsAvoided || u.verifiedReusableBagUses || u.verifiedActionsCount || 0);
+      return sum + (Number.isFinite(bags) && bags > 0 ? bags * minGramsPerBag : 0);
+    }, 0);
+    const totalCo2eGramsMin = Math.max(co2MinFromSubs, co2MinFromUsers, totalVerifiedBagsAvoided * minGramsPerBag);
 
-    const co2MaxFromSubs = approvedSubmissions.reduce((sum, s) => sum + (Number(s.co2eGramsMax) || 0), 0);
-    const co2MaxFromUsers = db.users.reduce((sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMax) || 0), 0);
-    const totalCo2eGramsMax = Math.max(co2MaxFromSubs, co2MaxFromUsers);
+    const co2MaxFromSubs = approvedSubmissions.reduce((sum, s) => {
+      const bags = Number(s.bagsAvoided ?? s.bagsCountCredited ?? 1);
+      const safeBags = Number.isFinite(bags) && bags > 0 ? bags : 1;
+      return sum + safeBags * maxGramsPerBag;
+    }, 0);
+    const co2MaxFromUsers = db.users.reduce((sum, u) => {
+      const bags = Number(u.verifiedBagsAvoided || u.verifiedReusableBagUses || u.verifiedActionsCount || 0);
+      return sum + (Number.isFinite(bags) && bags > 0 ? bags * maxGramsPerBag : 0);
+    }, 0);
+    const totalCo2eGramsMax = Math.max(co2MaxFromSubs, co2MaxFromUsers, totalVerifiedBagsAvoided * maxGramsPerBag, totalCo2eGramsMin);
 
     const activeChallengesCount = db.challenges.filter(c => c.status === 'ACTIVE').length;
     const activePrizesCount = db.prizes.filter(p => p.status === 'ACTIVE').length;
@@ -3964,8 +4060,8 @@ async function startServer() {
         rejectedSubmissionsCount,
         totalVerifiedActions,
         totalVerifiedBagsAvoided,
-        totalCo2eAvoidedKgMin: Number((totalCo2eGramsMin / 1000).toFixed(2)),
-        totalCo2eAvoidedKgMax: Number((totalCo2eGramsMax / 1000).toFixed(2)),
+        totalCo2eAvoidedKgMin: Number((totalCo2eGramsMin / 1000).toFixed(3)),
+        totalCo2eAvoidedKgMax: Number((totalCo2eGramsMax / 1000).toFixed(3)),
         activeChallengesCount,
         activePrizesCount,
       },
@@ -4801,8 +4897,8 @@ async function startServer() {
     const prevActions = Number(sub.actionCredited ?? (sub.status === 'APPROVED' ? 1 : 0));
     const prevBags = Number(sub.bagsCountCredited ?? (sub.status === 'APPROVED' ? sub.bagsAvoided || 0 : 0));
     const prevReusable = Number(sub.reusableUsesCredited ?? 0);
-    const prevCo2Min = Number(sub.co2eMinCredited ?? 0);
-    const prevCo2Max = Number(sub.co2eMaxCredited ?? 0);
+    const prevCo2Min = Number(sub.co2eMinCredited ?? (sub.status === 'APPROVED' ? sub.co2eGramsMin || 0 : 0));
+    const prevCo2Max = Number(sub.co2eMaxCredited ?? (sub.status === 'APPROVED' ? sub.co2eGramsMax || 0 : 0));
 
     sub.editHistory = [
       ...(sub.editHistory || []),
@@ -4861,7 +4957,7 @@ async function startServer() {
     db.peerReviews = (db.peerReviews || []).filter((v) => v.submissionId !== submissionId);
 
     const owner = db.users.find((u) => u.id === sub.userId);
-    if (owner && (prevCredited > 0 || prevActions > 0)) {
+    if (owner && (prevCredited > 0 || prevActions > 0 || prevBags > 0 || prevCo2Min > 0 || prevCo2Max > 0)) {
       const prevBal = Number(owner.verifiedPoints) || 0;
       const nextBal = Math.max(0, Number((prevBal - prevCredited).toFixed(2)));
       owner.verifiedPoints = nextBal;
@@ -5193,6 +5289,7 @@ async function startServer() {
           }
         });
       }
+      const nowIso = new Date().toISOString();
       ch.status =
         body.status === 'INACTIVE'
           ? 'INACTIVE'
@@ -5201,13 +5298,18 @@ async function startServer() {
           : Date.now() < startMs
           ? 'UPCOMING'
           : 'ACTIVE';
+      (ch as any).updatedAt = nowIso;
 
       const shouldCloseChildren = ch.status === 'COMPLETED' || ch.status === 'INACTIVE';
       db.challenges.forEach((child) => {
         if (child.parentMasterChallengeId === challengeId) {
-          if (ch.title !== prevTitle) child.masterChallengeTitle = ch.title;
+          if (ch.title !== prevTitle) {
+            child.masterChallengeTitle = ch.title;
+            (child as any).updatedAt = nowIso;
+          }
           if (shouldCloseChildren && (child.status === 'ACTIVE' || child.status === 'UPCOMING')) {
             child.status = ch.status;
+            (child as any).updatedAt = nowIso;
           }
         }
       });
@@ -5274,6 +5376,7 @@ async function startServer() {
       if (!ch) return res.status(404).json({ error: 'Hosted challenge not found.' });
       if (action === 'close-hosted-challenge') {
         ch.status = body.status === 'INACTIVE' ? 'INACTIVE' : 'COMPLETED';
+        (ch as any).updatedAt = new Date().toISOString();
         saveDatabase(db);
         return res.json({ success: true, challenge: ch });
       }
@@ -5319,6 +5422,7 @@ async function startServer() {
           : Date.now() < startMs
           ? 'UPCOMING'
           : 'ACTIVE';
+      (ch as any).updatedAt = new Date().toISOString();
       saveDatabase(db);
       return res.json({ success: true, challenge: ch });
     }

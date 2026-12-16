@@ -38,18 +38,12 @@ function buildSnowParticles(count: number): SnowFlakeSpec[] {
 export const AppearanceBackdrop: React.FC<{ config: AppearanceConfig }> = ({ config }) => {
   const active = isAppearanceEffectivelyActive(config);
   const [bgLoadError, setBgLoadError] = useState(false);
-  const [cornerLoadError, setCornerLoadError] = useState(false);
 
   const bgImageUrl = config.artwork?.backgroundImageUrl?.trim() || '';
-  const cornerAccentUrl = config.artwork?.cornerAccentUrl?.trim() || '';
 
   useEffect(() => {
     setBgLoadError(false);
   }, [bgImageUrl]);
-
-  useEffect(() => {
-    setCornerLoadError(false);
-  }, [cornerAccentUrl]);
 
   if (!active) return null;
 
@@ -408,6 +402,7 @@ export const AppearanceBanner: React.FC<AppearanceBannerProps> = ({ config, onNa
 interface AppearancePreviewBarProps {
   previewConfig: AppearanceConfig;
   isSaving: boolean;
+  errorMessage?: string | null;
   onCancelPreview: () => void;
   onPublishPreview: () => void;
 }
@@ -415,6 +410,7 @@ interface AppearancePreviewBarProps {
 export const AppearancePreviewBar: React.FC<AppearancePreviewBarProps> = ({
   previewConfig,
   isSaving,
+  errorMessage,
   onCancelPreview,
   onPublishPreview,
 }) => {
@@ -429,8 +425,8 @@ export const AppearancePreviewBar: React.FC<AppearancePreviewBarProps> = ({
             <p className="text-xs font-bold text-[#D4AF37] truncate">
               Preview Mode: {previewConfig.displayName}
             </p>
-            <p className="text-[11px] text-[#fffdf8]/80 truncate">
-              Visible only to you until activated for all users.
+            <p className={`text-[11px] truncate ${errorMessage ? 'text-rose-300 font-semibold' : 'text-[#fffdf8]/80'}`}>
+              {errorMessage || 'Visible only to you until activated for all users.'}
             </p>
           </div>
         </div>

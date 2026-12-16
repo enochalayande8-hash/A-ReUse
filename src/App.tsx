@@ -57,6 +57,7 @@ import {
   getCachedCategory,
   getStartupStatusSnapshot,
   isDeviceOnline,
+  isQuotaCircuitOpen,
   markCategoryStale,
   markStartupReady,
   readActiveDisplayProfileHint,
@@ -182,6 +183,7 @@ const MainContent: React.FC = () => {
   );
   const [previewAppearance, setPreviewAppearance] = useState<AppearanceConfig | null>(null);
   const [isSavingPreviewAppearance, setIsSavingPreviewAppearance] = useState<boolean>(false);
+  const [previewAppearanceError, setPreviewAppearanceError] = useState<string | null>(null);
   const [challengesUnavailable, setChallengesUnavailable] = useState<boolean>(false);
   const [prizesUnavailable, setPrizesUnavailable] = useState<boolean>(false);
   const [rankingsUnavailable, setRankingsUnavailable] = useState<boolean>(false);
@@ -622,16 +624,23 @@ const MainContent: React.FC = () => {
 
           const safeOrgProfile = fsOrg || orgRes.profile || DEFAULT_ORGANIZATION_PROFILE;
 
+          const liveFirestoreHealthy =
+            isDeviceOnline() &&
+            !isQuotaCircuitOpen() &&
+            !getCurrentFirestoreServiceStatus()?.isQuota;
+
           if (shouldFetchChallenges) {
             setChallenges((prev) => {
-              const next = fsChallengesOk || safeChallenges.length > 0 ? safeChallenges : prev;
+              const canAcceptEmpty = fsChallengesOk && liveFirestoreHealthy && prev.length === 0;
+              const next = safeChallenges.length > 0 || canAcceptEmpty ? safeChallenges : prev;
               setChallengesUnavailable(!fsChallengesOk && next.length === 0);
               return next;
             });
           }
           if (shouldFetchPrizes) {
             setPrizes((prev) => {
-              const next = fsPrizesOk || safePrizes.length > 0 ? safePrizes : prev;
+              const canAcceptEmpty = fsPrizesOk && liveFirestoreHealthy && prev.length === 0;
+              const next = safePrizes.length > 0 || canAcceptEmpty ? safePrizes : prev;
               setPrizesUnavailable(!fsPrizesOk && next.length === 0);
               return next;
             });
@@ -691,12 +700,12 @@ const MainContent: React.FC = () => {
             setPublishedAppearance(normalizeAppearanceConfig(fsAppearance));
           }
 
-          // Persist fresh public snapshot slices for offline/quota resilience
+          // Persist fresh public snapshot slices for offline/quota resilience (never overwrite with empty catalogs)
           const snapshotUpdates: Parameters<typeof writePublicSnapshot>[0] = {};
-          if (shouldFetchChallenges && (fsChallengesOk || safeChallenges.length > 0)) {
+          if (shouldFetchChallenges && safeChallenges.length > 0) {
             snapshotUpdates.challenges = safeChallenges;
           }
-          if (shouldFetchPrizes && (fsPrizesOk || safePrizes.length > 0)) {
+          if (shouldFetchPrizes && safePrizes.length > 0) {
             snapshotUpdates.prizes = safePrizes;
           }
           if (
@@ -1592,6 +1601,7 @@ const MainContent: React.FC = () => {
     const saved = await saveAppearanceToFirestore(config);
     setPublishedAppearance(saved);
     setPreviewAppearance(null);
+    setPreviewAppearanceError(null);
     writePublicSnapshot({ appearance: saved });
   }, []);
 
@@ -1794,8 +1804,14 @@ const MainContent: React.FC = () => {
               onRankingsRestored={handleRankingsRestored}
               publishedAppearance={publishedAppearance}
               previewAppearance={previewAppearance}
-              onStartAppearancePreview={setPreviewAppearance}
-              onCancelAppearancePreview={() => setPreviewAppearance(null)}
+              onStartAppearancePreview={(config) => {
+                setPreviewAppearanceError(null);
+                setPreviewAppearance(config);
+              }}
+              onCancelAppearancePreview={() => {
+                setPreviewAppearanceError(null);
+                setPreviewAppearance(null);
+              }}
               onPublishAppearance={handlePublishAppearance}
               onRefreshData={() => {
                 void Promise.all([
@@ -1818,11 +1834,20 @@ const MainContent: React.FC = () => {
         <AppearancePreviewBar
           previewConfig={previewAppearance}
           isSaving={isSavingPreviewAppearance}
-          onCancelPreview={() => setPreviewAppearance(null)}
+          errorMessage={previewAppearanceError}
+          onCancelPreview={() => {
+            setPreviewAppearanceError(null);
+            setPreviewAppearance(null);
+          }}
           onPublishPreview={async () => {
             setIsSavingPreviewAppearance(true);
+            setPreviewAppearanceError(null);
             try {
               await handlePublishAppearance(previewAppearance);
+            } catch (err: any) {
+              setPreviewAppearanceError(
+                err?.message || 'Unable to activate appearance right now. Please try again.'
+              );
             } finally {
               setIsSavingPreviewAppearance(false);
             }

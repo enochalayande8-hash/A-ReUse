@@ -5,16 +5,88 @@ export const SEVEN_DAYS_MS = CHALLENGE_DURATION_DAYS * 24 * 60 * 60 * 1000;
 export const EXPIRING_SOON_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const INELIGIBLE_CHALLENGE_MESSAGE = 'You are not eligible to participate in this challenge.';
 
-export function parseStartTimestamp(startDate?: string): number {
-  if (!startDate) return Date.now();
-  // Support date-only strings like YYYY-MM-DD by anchoring start of UTC day or local midnight cleanly
-  const parsed = new Date(startDate).getTime();
-  return Number.isNaN(parsed) ? Date.now() : parsed;
+const DATE_ONLY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+export function formatLocalDateInputValue(value?: string | number | Date): string {
+  if (typeof value === 'string' && DATE_ONLY_PATTERN.test(value.trim())) {
+    return value.trim();
+  }
+  const d =
+    value instanceof Date
+      ? value
+      : value !== undefined && value !== null && value !== ''
+      ? new Date(value)
+      : new Date();
+  if (Number.isNaN(d.getTime())) {
+    const fallback = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${fallback.getFullYear()}-${pad(fallback.getMonth() + 1)}-${pad(fallback.getDate())}`;
+  }
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-export function computeSevenDayEndDate(startDate: string): string {
-  const startMs = parseStartTimestamp(startDate);
-  return new Date(startMs + SEVEN_DAYS_MS).toISOString();
+export function parseStartTimestamp(startDate?: string): number {
+  if (!startDate || typeof startDate !== 'string') return Number.NaN;
+  const trimmed = startDate.trim();
+  if (!trimmed) return Number.NaN;
+  const dateOnlyMatch = DATE_ONLY_PATTERN.exec(trimmed);
+  if (dateOnlyMatch) {
+    const year = Number(dateOnlyMatch[1]);
+    const month = Number(dateOnlyMatch[2]);
+    const day = Number(dateOnlyMatch[3]);
+    return new Date(year, month - 1, day, 0, 0, 0, 0).getTime();
+  }
+  const parsed = Date.parse(trimmed);
+  return Number.isNaN(parsed) ? Number.NaN : parsed;
+}
+
+export function resolveStandardChallengeSchedule(
+  startInput?: string,
+  nowMs: number = Date.now()
+): {
+  startDate: string;
+  endDate: string;
+  startAtMs: number;
+  endAtMs: number;
+  status: 'ACTIVE' | 'UPCOMING';
+} {
+  const trimmed = typeof startInput === 'string' ? startInput.trim() : '';
+  const todayLocal = formatLocalDateInputValue(nowMs);
+  let startAtMs: number;
+
+  if (!trimmed) {
+    startAtMs = nowMs;
+  } else if (DATE_ONLY_PATTERN.test(trimmed)) {
+    // Selecting today launches immediately for a full 7-day window; future/past dates anchor to local midnight
+    startAtMs = trimmed === todayLocal ? nowMs : parseStartTimestamp(trimmed);
+  } else {
+    const parsed = parseStartTimestamp(trimmed);
+    startAtMs = Number.isFinite(parsed) ? parsed : nowMs;
+  }
+
+  if (!Number.isFinite(startAtMs) || startAtMs <= 0) {
+    startAtMs = nowMs;
+  }
+
+  const endAtMs = startAtMs + SEVEN_DAYS_MS;
+  return {
+    startDate: new Date(startAtMs).toISOString(),
+    endDate: new Date(endAtMs).toISOString(),
+    startAtMs,
+    endAtMs,
+    status: startAtMs > nowMs ? 'UPCOMING' : 'ACTIVE',
+  };
+}
+
+export function computeSevenDayEndDate(startDate?: string, nowMs: number = Date.now()): string {
+  const trimmed = typeof startDate === 'string' ? startDate.trim() : '';
+  if (!trimmed || DATE_ONLY_PATTERN.test(trimmed)) {
+    return resolveStandardChallengeSchedule(trimmed, nowMs).endDate;
+  }
+  const startMs = parseStartTimestamp(trimmed);
+  const safeStartMs = Number.isFinite(startMs) && startMs > 0 ? startMs : nowMs;
+  return new Date(safeStartMs + SEVEN_DAYS_MS).toISOString();
 }
 
 export function isMasterChallenge(
@@ -56,35 +128,60 @@ export function getChallengeStartMs(challenge: Pick<Challenge, 'startDate' | 'cr
   if (typeof challenge.startAtMs === 'number' && Number.isFinite(challenge.startAtMs) && challenge.startAtMs > 0) {
     return challenge.startAtMs;
   }
-  return parseStartTimestamp(challenge.startDate || challenge.createdAt);
+  const fromStart = parseStartTimestamp(challenge.startDate);
+  if (Number.isFinite(fromStart) && fromStart > 0) {
+    return fromStart;
+  }
+  const fromCreated = parseStartTimestamp(challenge.createdAt);
+  if (Number.isFinite(fromCreated) && fromCreated > 0) {
+    return fromCreated;
+  }
+  return Number.NaN;
 }
 
 export function getChallengeExpirationMs(challenge: Challenge): number {
   const startMs = getChallengeStartMs(challenge);
   if (isAnyMasterScopeChallenge(challenge)) {
-    if (typeof challenge.endAtMs === 'number' && Number.isFinite(challenge.endAtMs) && challenge.endAtMs > startMs) {
+    if (
+      typeof challenge.endAtMs === 'number' &&
+      Number.isFinite(challenge.endAtMs) &&
+      challenge.endAtMs > 0 &&
+      (!Number.isFinite(startMs) || challenge.endAtMs > startMs)
+    ) {
       return challenge.endAtMs;
     }
     if (challenge.endDate) {
       const parsedEnd = Date.parse(challenge.endDate);
-      if (!Number.isNaN(parsedEnd) && parsedEnd > startMs) {
+      if (Number.isFinite(parsedEnd) && parsedEnd > 0 && (!Number.isFinite(startMs) || parsedEnd > startMs)) {
         return parsedEnd;
       }
     }
   }
   // Standard challenges strictly have a duration of seven days from their configured start date
-  return startMs + SEVEN_DAYS_MS;
+  if (Number.isFinite(startMs) && startMs > 0) {
+    return startMs + SEVEN_DAYS_MS;
+  }
+  if (typeof challenge.endAtMs === 'number' && Number.isFinite(challenge.endAtMs) && challenge.endAtMs > 0) {
+    return challenge.endAtMs;
+  }
+  if (challenge.endDate) {
+    const parsedEnd = Date.parse(challenge.endDate);
+    if (Number.isFinite(parsedEnd) && parsedEnd > 0) return parsedEnd;
+  }
+  return Number.NaN;
 }
 
 export function isChallengeUpcoming(challenge: Challenge, nowMs: number = Date.now()): boolean {
   if (!challenge.startDate && !challenge.startAtMs) return false;
   const startMs = getChallengeStartMs(challenge);
+  if (!Number.isFinite(startMs) || startMs <= 0) return false;
   return nowMs < startMs && challenge.status !== 'COMPLETED' && challenge.status !== 'INACTIVE';
 }
 
 export function isChallengeExpired(challenge: Challenge, nowMs: number = Date.now()): boolean {
   if (challenge.status === 'COMPLETED') return true;
   const expMs = getChallengeExpirationMs(challenge);
+  if (!Number.isFinite(expMs) || expMs <= 0) return false;
   return nowMs >= expMs;
 }
 
@@ -130,6 +227,7 @@ export function canParticipateOrSubmitChallenge(
 export function isChallengeExpiringSoon(challenge: Challenge, nowMs: number = Date.now()): boolean {
   if (!isChallengeActive(challenge, nowMs)) return false;
   const expMs = getChallengeExpirationMs(challenge);
+  if (!Number.isFinite(expMs)) return false;
   const remaining = expMs - nowMs;
   return remaining > 0 && remaining <= EXPIRING_SOON_WINDOW_MS;
 }
@@ -152,6 +250,7 @@ export function getChallengeRemainingLabel(challenge: Challenge, nowMs: number =
     return `Starts in ${minsUntil}m`;
   }
   const expMs = getChallengeExpirationMs(challenge);
+  if (!Number.isFinite(expMs)) return 'Active';
   const remainingMs = Math.max(0, expMs - nowMs);
   const days = Math.floor(remainingMs / (24 * 60 * 60 * 1000));
   const hours = Math.floor((remainingMs % (24 * 60 * 60 * 1000)) / (60 * 60 * 1000));

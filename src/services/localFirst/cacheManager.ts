@@ -248,7 +248,7 @@ function sanitizeCategoryData<T>(category: CacheCategory, data: T): T {
     return sanitizeUserForPublicProfileCache(data as Partial<User>) as T;
   }
   if (category === 'registeredUsers' && Array.isArray(data)) {
-    return (data as User[]).slice(0, 350).map((u) => sanitizeRegisteredUserForCache(u)) as T;
+    return (data as User[]).slice(0, 2000).map((u) => sanitizeRegisteredUserForCache(u)) as T;
   }
   if (category === 'userProfile' && typeof data === 'object') {
     const u = data as Partial<User>;
@@ -259,7 +259,7 @@ function sanitizeCategoryData<T>(category: CacheCategory, data: T): T {
     } as T;
   }
   if (category === 'notifications' && Array.isArray(data)) {
-    return (data as AppNotification[]).slice(0, 80).map((n) => ({
+    return (data as AppNotification[]).slice(0, 200).map((n) => ({
       ...n,
       actorPhotoUrl: sanitizeMediaUrl(n.actorPhotoUrl),
     })) as T;
@@ -267,7 +267,7 @@ function sanitizeCategoryData<T>(category: CacheCategory, data: T): T {
   if (category === 'connectPostsPage1' && typeof data === 'object') {
     const page = data as { posts?: CommunityPost[]; hasMore?: boolean };
     const safePosts = Array.isArray(page.posts)
-      ? page.posts.slice(0, 60).map((p) => ({
+      ? page.posts.slice(0, 100).map((p) => ({
           ...p,
           imageUrl: sanitizeMediaUrl(p.imageUrl),
           videoUrl: sanitizeMediaUrl(p.videoUrl),
@@ -278,13 +278,13 @@ function sanitizeCategoryData<T>(category: CacheCategory, data: T): T {
     return { ...page, posts: safePosts } as T;
   }
   if (category === 'postComments' && Array.isArray(data)) {
-    return (data as Array<Record<string, any>>).slice(0, 200).map((c) => ({
+    return (data as Array<Record<string, any>>).slice(0, 300).map((c) => ({
       ...c,
       ...(c.authorPhotoUrl ? { authorPhotoUrl: sanitizeMediaUrl(c.authorPhotoUrl) } : {}),
     })) as T;
   }
   if (category === 'userSubmissions' && Array.isArray(data)) {
-    return (data as ProofSubmission[]).slice(0, 200).map((s) => ({
+    return (data as ProofSubmission[]).slice(0, 1000).map((s) => ({
       ...s,
       userEmail: '',
       userProfileImageUrl: sanitizeMediaUrl(s.userProfileImageUrl),
@@ -294,7 +294,7 @@ function sanitizeCategoryData<T>(category: CacheCategory, data: T): T {
     })) as T;
   }
   if (category === 'adminSubmissions' && Array.isArray(data)) {
-    return (data as ProofSubmission[]).slice(0, 250).map((s) => ({
+    return (data as ProofSubmission[]).slice(0, 1500).map((s) => ({
       ...s,
       userProfileImageUrl: sanitizeMediaUrl(s.userProfileImageUrl),
       evidenceUrl: sanitizeMediaUrl(s.evidenceUrl) || '',
@@ -310,26 +310,33 @@ function sanitizeCategoryData<T>(category: CacheCategory, data: T): T {
 
 function mirrorToSyncSnapshot(category: CacheCategory, data: any, uid?: string): void {
   try {
+    const existingPub = readPublicSnapshot();
     if (category === 'challenges' && Array.isArray(data)) {
-      writePublicSnapshot({ challenges: data as Challenge[] });
+      if (data.length > 0 || !existingPub?.challenges?.length) {
+        writePublicSnapshot({ challenges: data as Challenge[] });
+      }
     } else if (category === 'prizes' && Array.isArray(data)) {
-      writePublicSnapshot({ prizes: data as Prize[] });
+      if (data.length > 0 || !existingPub?.prizes?.length) {
+        writePublicSnapshot({ prizes: data as Prize[] });
+      }
     } else if (category === 'orgProfile' && data && typeof data === 'object') {
       writePublicSnapshot({ orgProfile: data as OrganizationProfile });
     } else if (category === 'appearance' && data && typeof data === 'object') {
       writePublicSnapshot({ appearance: normalizeAppearanceConfig(data as Partial<AppearanceConfig>) });
     } else if (category === 'rankings' && data && typeof data === 'object') {
       const r = data as RankingsResponse;
-      writePublicSnapshot({
-        leaderboard: r.globalLeaderboard,
-        challengeLeaderboards: r.challengeLeaderboards,
-        masterChallengeLeaderboards: r.masterChallengeLeaderboards,
-        masterGroupScoreboards: r.masterGroupScoreboards,
-        participantCounts: r.participantCounts,
-      });
+      if ((r.globalLeaderboard && r.globalLeaderboard.length > 0) || !existingPub?.leaderboard?.length) {
+        writePublicSnapshot({
+          leaderboard: r.globalLeaderboard,
+          challengeLeaderboards: r.challengeLeaderboards,
+          masterChallengeLeaderboards: r.masterChallengeLeaderboards,
+          masterGroupScoreboards: r.masterGroupScoreboards,
+          participantCounts: r.participantCounts,
+        });
+      }
     } else if (category === 'connectPostsPage1' && data && typeof data === 'object') {
       const page = data as { posts?: CommunityPost[] };
-      if (Array.isArray(page.posts)) {
+      if (Array.isArray(page.posts) && (page.posts.length > 0 || !existingPub?.communityPosts?.length)) {
         writePublicSnapshot({ communityPosts: page.posts });
       }
     } else if (uid && category === 'userSubmissions' && Array.isArray(data)) {
@@ -758,7 +765,12 @@ export async function readOrFetchCategory<T>(
   const key = buildKey(policy.store, category, uid, subKey);
 
   const cached = await getCachedCategory<T>(category, { uid, subKey });
-  if (cached && cached.freshness === 'fresh' && !force) {
+  const isCachedValid = cached
+    ? isValidResult
+      ? isValidResult(cached.data)
+      : defaultIsValidResult(cached.data, emptyIsValid)
+    : false;
+  if (cached && cached.freshness === 'fresh' && isCachedValid && !force) {
     return {
       data: cached.data,
       fromCache: true,

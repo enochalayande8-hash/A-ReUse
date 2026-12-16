@@ -37,13 +37,20 @@ import { ImageModal } from '../components/ImageModal';
 import { FormattedDescription } from '../components/FormattedDescription';
 import { MEMBERSHIP_CATEGORIES } from '../utils/communityPolicy';
 import {
-  computeSevenDayEndDate,
+  formatLocalDateInputValue,
   isAnyMasterScopeChallenge,
   isChallengeExpired,
   isMasterHostedChildChallenge,
   getChallengeRemainingLabel,
   formatEligibleCategoriesLabel,
+  resolveStandardChallengeSchedule,
 } from '../utils/challengeUtils';
+import {
+  BAGS_AVOIDED_PER_TRIP,
+  calculateCo2eAvoidedRange,
+  getActiveImpactSettings,
+  resolveUserCo2eGramsRange,
+} from '../utils/impactUtils';
 import {
   buildAdminPeerReviewMonitoringSummary,
   classifySubmissionMonitoringState,
@@ -133,8 +140,8 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
   const [challengeTitle, setChallengeTitle] = useState('');
   const [challengeDescription, setChallengeDescription] = useState('');
   const [challengePoints, setChallengePoints] = useState<number>(15);
-  const [challengeStartDate, setChallengeStartDate] = useState<string>(
-    new Date().toISOString().split('T')[0]
+  const [challengeStartDate, setChallengeStartDate] = useState<string>(() =>
+    formatLocalDateInputValue()
   );
   const [eligibleCategories, setEligibleCategories] = useState<MembershipCategory[]>([
     ...MEMBERSHIP_CATEGORIES,
@@ -152,7 +159,7 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
     title: '',
     description: '',
     pointsReward: 15,
-    startDate: new Date().toISOString().split('T')[0],
+    startDate: formatLocalDateInputValue(),
     eligibleCategories: [...MEMBERSHIP_CATEGORIES] as MembershipCategory[],
     requiredActionsText: '',
     rulesText: '',
@@ -243,12 +250,42 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
           const pendingCount = combined.filter((s) => s.status === 'PENDING').length;
           const approvedSubs = combined.filter((s) => s.status === 'APPROVED');
           const rejectedCount = combined.filter((s) => s.status === 'REJECTED').length;
-          const bagsFromSubmissions = approvedSubs.reduce((sum, s) => sum + (Number(s.bagsAvoided) || 0), 0);
+          const bagsFromSubmissions = approvedSubs.reduce(
+            (sum, s) => sum + Number(s.bagsAvoided ?? s.bagsCountCredited ?? BAGS_AVOIDED_PER_TRIP),
+            0
+          );
           const bagsFromUsers = registeredUsers.reduce((sum, u) => sum + (Number(u.verifiedBagsAvoided) || 0), 0);
-          const co2MinSubs = approvedSubs.reduce((sum, s) => sum + (Number(s.co2eGramsMin) || 0), 0);
-          const co2MaxSubs = approvedSubs.reduce((sum, s) => sum + (Number(s.co2eGramsMax) || 0), 0);
-          const co2MinUsers = registeredUsers.reduce((sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMin) || 0), 0);
-          const co2MaxUsers = registeredUsers.reduce((sum, u) => sum + (Number(u.verifiedCo2eAvoidedGramsMax) || 0), 0);
+          const effectiveImpact = getActiveImpactSettings();
+          const co2MinSubs = approvedSubs.reduce((sum, s) => {
+            const bags = Number(s.bagsAvoided ?? s.bagsCountCredited ?? BAGS_AVOIDED_PER_TRIP);
+            return (
+              sum +
+              calculateCo2eAvoidedRange(
+                bags,
+                effectiveImpact.co2eMinGramsPerBag,
+                effectiveImpact.co2eMaxGramsPerBag
+              ).co2eMin
+            );
+          }, 0);
+          const co2MaxSubs = approvedSubs.reduce((sum, s) => {
+            const bags = Number(s.bagsAvoided ?? s.bagsCountCredited ?? BAGS_AVOIDED_PER_TRIP);
+            return (
+              sum +
+              calculateCo2eAvoidedRange(
+                bags,
+                effectiveImpact.co2eMinGramsPerBag,
+                effectiveImpact.co2eMaxGramsPerBag
+              ).co2eMax
+            );
+          }, 0);
+          const co2MinUsers = registeredUsers.reduce(
+            (sum, u) => sum + resolveUserCo2eGramsRange(u, effectiveImpact).co2eMinGrams,
+            0
+          );
+          const co2MaxUsers = registeredUsers.reduce(
+            (sum, u) => sum + resolveUserCo2eGramsRange(u, effectiveImpact).co2eMaxGrams,
+            0
+          );
           const totalCo2MinGrams = Math.max(co2MinSubs, co2MinUsers);
           const totalCo2MaxGrams = Math.max(co2MaxSubs, co2MaxUsers);
           const base = priorCachedStats?.stats;
@@ -271,11 +308,11 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
               ),
               totalCo2eAvoidedKgMin:
                 totalCo2MinGrams > 0
-                  ? Number((totalCo2MinGrams / 1000).toFixed(2))
+                  ? Number((totalCo2MinGrams / 1000).toFixed(3))
                   : base?.totalCo2eAvoidedKgMin || 0,
               totalCo2eAvoidedKgMax:
                 totalCo2MaxGrams > 0
-                  ? Number((totalCo2MaxGrams / 1000).toFixed(2))
+                  ? Number((totalCo2MaxGrams / 1000).toFixed(3))
                   : base?.totalCo2eAvoidedKgMax || 0,
               activeChallengesCount:
                 challengesListRef.current.filter((c) => c.status === 'ACTIVE').length ||
@@ -628,10 +665,8 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
     setFeedback(null);
 
     try {
-      const startIso = challengeStartDate
-        ? new Date(`${challengeStartDate}T00:00:00.000Z`).toISOString()
-        : new Date().toISOString();
-      const endIso = computeSevenDayEndDate(startIso);
+      const nowMs = Date.now();
+      const schedule = resolveStandardChallengeSchedule(challengeStartDate, nowMs);
       const parsedActions = requiredActionsText
         .split('\n')
         .map((s) => s.trim())
@@ -646,14 +681,16 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
         title: challengeTitle.trim(),
         description: challengeDescription,
         pointsReward: Math.max(1, Number(challengePoints) || 15),
-        startDate: startIso,
-        endDate: endIso,
+        startDate: schedule.startDate,
+        endDate: schedule.endDate,
+        startAtMs: schedule.startAtMs,
+        endAtMs: schedule.endAtMs,
         eligibleCategories,
         eligibilityRequirements: eligibleCategories.join(', '),
         requiredActions: parsedActions,
         rules: parsedRules,
         durationDays: 7,
-        status: new Date(startIso).getTime() > Date.now() ? 'UPCOMING' : 'ACTIVE',
+        status: schedule.status,
       };
 
       let createdChallenge: Challenge | null = null;
@@ -669,6 +706,10 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
       if (createdChallenge) {
         await saveChallengeToFirestore({
           ...createdChallenge,
+          startDate: schedule.startDate,
+          endDate: schedule.endDate,
+          startAtMs: schedule.startAtMs,
+          endAtMs: schedule.endAtMs,
           peerReviewEnabled: false,
         });
       } else {
@@ -676,8 +717,10 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
           id: 'ch_' + Date.now(),
           title: payload.title || '',
           description: payload.description || '',
-          startDate: startIso,
-          endDate: endIso,
+          startDate: schedule.startDate,
+          endDate: schedule.endDate,
+          startAtMs: schedule.startAtMs,
+          endAtMs: schedule.endAtMs,
           pointsReward: payload.pointsReward || 15,
           eligibleCategories,
           eligibilityRequirements: eligibleCategories.join(', '),
@@ -686,7 +729,7 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
           durationDays: 7,
           peerReviewEnabled: false,
           status: payload.status || 'ACTIVE',
-          createdAt: new Date().toISOString(),
+          createdAt: new Date(nowMs).toISOString(),
           createdBy: user?.id || 'admin',
         };
         await saveChallengeToFirestore(newChallenge);
@@ -762,7 +805,7 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
       title: c.title || '',
       description: c.description || '',
       pointsReward: Number(c.pointsReward) || 15,
-      startDate: (c.startDate ? new Date(c.startDate).toISOString() : new Date().toISOString()).split('T')[0],
+      startDate: formatLocalDateInputValue(c.startAtMs || c.startDate),
       eligibleCategories:
         Array.isArray(c.eligibleCategories) && c.eligibleCategories.length > 0
           ? c.eligibleCategories
@@ -791,9 +834,7 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
     setIsSavingChallengeEdit(true);
     setFeedback(null);
     try {
-      const startIso = editChallengeForm.startDate
-        ? new Date(editChallengeForm.startDate + 'T00:00:00.000Z').toISOString()
-        : new Date().toISOString();
+      const startIso = resolveStandardChallengeSchedule(editChallengeForm.startDate).startDate;
       const parsedActions = editChallengeForm.requiredActionsText
         .split('\n')
         .map((l) => l.trim())
