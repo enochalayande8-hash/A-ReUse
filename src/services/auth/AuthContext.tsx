@@ -33,6 +33,7 @@ import {
   ensureAdminRecordInFirestore,
   invalidateFirestoreCache,
   clearClientFirestoreCacheOnSignOut,
+  isQuotaCircuitOpen,
 } from '../firebase/firestoreService';
 import { removeUserSnapshot, clearAllUserSnapshots } from '../../utils/offlineSnapshotCache';
 import { doc, onSnapshot } from 'firebase/firestore';
@@ -40,6 +41,7 @@ import { db, getFirestoreInstanceEpoch } from '../firebase/firebaseConfig';
 import { resetLocalPushSessionCache, unregisterDevicePushOnLogout } from '../firebase/messagingService';
 import { isAndroidAppOrWebView, readSafeJson, writeSafeJson } from '../firebase/safeStorage';
 import {
+  cleanupAllActiveFirestoreListeners,
   coordinateAccountTransition,
   getActiveSessionUid,
   getSessionEpoch,
@@ -1022,18 +1024,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Real-time synchronization of profile fields, stats, terms, and administrative status
   useEffect(() => {
     if (!user || !db || isOptimisticSession) return;
+    const authUid = auth?.currentUser?.uid;
+    if (!authUid) return;
+    if (!isDeviceOnline() || isQuotaCircuitOpen()) return;
     const resolvedEmail = latestUserRef.current?.email || auth?.currentUser?.email || '';
-    const isOwner = isDesignatedTopAdmin(resolvedEmail, auth?.currentUser?.uid || user.id || (user as any).firebaseUid);
-    const userId = auth?.currentUser?.uid || user.id || (user as any).firebaseUid;
+    const isOwner = isDesignatedTopAdmin(resolvedEmail, authUid);
+    const userId = authUid;
     if (!userId) return;
 
     let isListenerActive = true;
     let unsubUser: (() => void) | null = null;
-    try {
-      const uRef = doc(db, 'users', userId);
-      unsubUser = registerActiveFirestoreListener(
-        onSnapshot(
-          uRef,
+    const attachTimer = setTimeout(() => {
+      if (!isListenerActive || !db || !auth?.currentUser?.uid || isQuotaCircuitOpen()) return;
+      try {
+        const uRef = doc(db, 'users', userId);
+        unsubUser = registerActiveFirestoreListener(
+          onSnapshot(
+            uRef,
           (snap) => {
             if (!isListenerActive) return;
             const currentUid = getActiveSessionUid();
@@ -1180,18 +1187,32 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         (err) => {
           if (!isListenerActive) return;
           console.warn('[AuthContext] User doc snapshot listener error:', err);
+          if ((err as { code?: string })?.code === 'permission-denied') {
+            isListenerActive = false;
+            if (unsubUser) {
+              try {
+                unsubUser();
+              } catch {
+                // ignore unsubscribe cleanup errors
+              }
+              unsubUser = null;
+            }
+            return;
+          }
           if (isTransientOrQuotaFirestoreError(err)) {
             reportFirestoreError(err, 'AuthContext.onSnapshot');
           }
         }
       )
       );
-    } catch (err) {
-      console.warn('[AuthContext] Note subscribing to user doc:', err);
-    }
+      } catch (err) {
+        console.warn('[AuthContext] Note subscribing to user doc:', err);
+      }
+    }, 150);
 
     return () => {
       isListenerActive = false;
+      clearTimeout(attachTimer);
       if (unsubUser) unsubUser();
     };
   }, [user?.id, isOptimisticSession, firestoreEpoch]);
@@ -1543,6 +1564,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       user?.id || user?.firebaseUid || auth?.currentUser?.uid || getActiveSessionUid();
     setIsLoading(true);
     try {
+      // Unsubscribe all active Watch listeners BEFORE clearing Auth credentials so Firestore
+      // never receives a token-clear while an onSnapshot target is active.
+      cleanupAllActiveFirestoreListeners();
       await unregisterDevicePushOnLogout(logoutUid || undefined).catch(() => {});
       if (auth) {
         await firebaseSignOut(auth).catch(() => {});

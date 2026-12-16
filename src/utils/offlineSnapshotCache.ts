@@ -1,5 +1,6 @@
 import { readSafeJson, removeSafeKey, writeSafeJson } from '../services/firebase/safeStorage';
 import {
+  AppearanceConfig,
   Challenge,
   ChallengeLeaderboardEntry,
   CommunityPost,
@@ -11,6 +12,7 @@ import {
   Prize,
   ProofSubmission,
 } from '../types';
+import { normalizeAppearanceConfig } from './appearancePresets';
 
 const PUBLIC_SNAPSHOT_KEY = 'areuse_snapshot_public_v1';
 const USER_SNAPSHOT_KEY_PREFIX = 'areuse_snapshot_user_v1_';
@@ -30,6 +32,7 @@ export interface PublicOfflineSnapshot {
   participantCounts?: Record<string, number>;
   communityPosts?: CommunityPost[];
   orgProfile?: OrganizationProfile;
+  appearance?: AppearanceConfig;
   savedAt?: string;
 }
 
@@ -202,6 +205,9 @@ export function writePublicSnapshot(partial: Partial<PublicOfflineSnapshot>): vo
       ...partial.orgProfile,
       logoUrl: sanitizeMediaUrl(partial.orgProfile.logoUrl) || '',
     };
+  }
+  if (partial.appearance !== undefined) {
+    next.appearance = normalizeAppearanceConfig(partial.appearance);
   }
 
   writeSafeJson(PUBLIC_SNAPSHOT_KEY, next);

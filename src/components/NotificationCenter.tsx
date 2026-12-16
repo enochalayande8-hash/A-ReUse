@@ -9,6 +9,7 @@ import {
 } from '../services/firebase/firestoreService';
 import { mergeAndSortNotifications } from '../utils/notificationUtils';
 import { useAuth } from '../services/auth/AuthContext';
+import { auth } from '../services/firebase/firebaseConfig';
 import {
   enqueueOfflineAction,
   getCachedCategory,
@@ -90,7 +91,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
   onNavigateTab,
   onUnreadCountChange,
 }) => {
-  const { user, isAuthenticated } = useAuth();
+  const { user, isAuthenticated, isOptimisticSession } = useAuth();
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [filter, setFilter] = useState<'all' | 'unread'>('all');
   const [isLoading, setIsLoading] = useState(false);
@@ -488,6 +489,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
   }, [user?.id, user?.firebaseUid, isAuthenticated, loadNotifications, onUnreadCountChange, refreshDiagnostics, applyPendingReadOverlay]);
 
   // Attach live Firestore notification listeners ONLY while the notification drawer is open
+  // and Firebase Auth is active (non-optimistic)
   useEffect(() => {
     const requestUid = isAuthenticated ? user?.id || user?.firebaseUid || '' : '';
     if (!requestUid || !isOpen) {
@@ -495,17 +497,30 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
     }
 
     void loadApiNotifications(false);
-    const userIds = [user?.id, user?.firebaseUid].filter((v): v is string => Boolean(v && v.trim()));
-    const unsubscribeFirestore = subscribeToUserNotificationsInFirestore(userIds, (fsNotifs) => {
-      if (activeUidRef.current !== requestUid) return;
-      fsListRef.current = fsNotifs;
-      mergeAndEmitNotifications(true);
-    });
+    if (isOptimisticSession || !auth?.currentUser?.uid) {
+      return;
+    }
+
+    let cancelled = false;
+    let unsubscribeFirestore: (() => void) | null = null;
+    const attachTimer = setTimeout(() => {
+      if (cancelled || !auth?.currentUser?.uid) return;
+      const userIds = [user?.id, user?.firebaseUid].filter((v): v is string => Boolean(v && v.trim()));
+      unsubscribeFirestore = subscribeToUserNotificationsInFirestore(userIds, (fsNotifs) => {
+        if (cancelled || activeUidRef.current !== requestUid) return;
+        fsListRef.current = fsNotifs;
+        mergeAndEmitNotifications(true);
+      });
+    }, 150);
 
     return () => {
-      unsubscribeFirestore();
+      cancelled = true;
+      clearTimeout(attachTimer);
+      if (unsubscribeFirestore) {
+        unsubscribeFirestore();
+      }
     };
-  }, [user?.id, user?.firebaseUid, isAuthenticated, isOpen, loadApiNotifications, mergeAndEmitNotifications]);
+  }, [user?.id, user?.firebaseUid, isAuthenticated, isOptimisticSession, isOpen, loadApiNotifications, mergeAndEmitNotifications]);
 
   // Request browser / phone notifications permission and register FCM push token
   const handleRequestPhonePermission = async () => {

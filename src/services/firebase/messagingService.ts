@@ -553,10 +553,64 @@ export const registerAppShellServiceWorker = async (): Promise<ServiceWorkerRegi
   return registerMessagingServiceWorker().catch(() => null);
 };
 
+let messagingIndexedDbHealthy: boolean | null = null;
+
+const canOpenIndexedDbForMessaging = async (): Promise<boolean> => {
+  if (messagingIndexedDbHealthy === false) return false;
+  if (typeof window === 'undefined' || typeof indexedDB === 'undefined' || !indexedDB) {
+    messagingIndexedDbHealthy = false;
+    return false;
+  }
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (!ok) messagingIndexedDbHealthy = false;
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), 1200);
+    try {
+      const req = indexedDB.open('agm_push_idb_check', 1);
+      req.onerror = () => {
+        clearTimeout(timer);
+        finish(false);
+      };
+      req.onblocked = () => {
+        clearTimeout(timer);
+        finish(false);
+      };
+      req.onsuccess = () => {
+        clearTimeout(timer);
+        try {
+          req.result.close();
+        } catch {
+          // ignore close errors
+        }
+        finish(true);
+      };
+    } catch {
+      clearTimeout(timer);
+      finish(false);
+    }
+  });
+};
+
 const getMessagingInstance = async (): Promise<Messaging | null> => {
   if (!app || typeof window === 'undefined') return null;
+  if (isEmbeddedIframe() || !hasBasicPushApis() || isIosDeviceNonStandalone()) {
+    browserPushSupported = false;
+    return null;
+  }
   try {
-    const supported = await isSupported();
+    const idbOk = await canOpenIndexedDbForMessaging();
+    if (!idbOk) {
+      browserPushSupported = false;
+      lastFcmError = 'Browser local storage for push notifications is unavailable.';
+      notifyDiagnosticsListeners();
+      return null;
+    }
+    const supported = await isSupported().catch(() => false);
     browserPushSupported = supported && hasBasicPushApis();
     if (!supported) {
       lastFcmError = 'Firebase Cloud Messaging is not supported in this browser.';
@@ -770,7 +824,13 @@ export const requestAndRegisterPushNotifications = async (
       };
     }
 
-    if (typeof window === 'undefined' || !('Notification' in window) || !('serviceWorker' in navigator)) {
+    if (
+      typeof window === 'undefined' ||
+      !('Notification' in window) ||
+      !('serviceWorker' in navigator) ||
+      !hasBasicPushApis() ||
+      inIframe
+    ) {
       browserPushSupported = false;
       clearStaleCachedToken();
       notifyDiagnosticsListeners();
@@ -788,8 +848,9 @@ export const requestAndRegisterPushNotifications = async (
     }
 
     // Check messaging support before requesting permission if PushManager is missing
-    const fcmSupported = await isSupported().catch(() => false);
-    browserPushSupported = fcmSupported && hasBasicPushApis();
+    const idbOk = await canOpenIndexedDbForMessaging();
+    const fcmSupported = idbOk ? await isSupported().catch(() => false) : false;
+    browserPushSupported = idbOk && fcmSupported && hasBasicPushApis();
     if (!browserPushSupported) {
       clearStaleCachedToken();
       notifyDiagnosticsListeners();
@@ -906,8 +967,15 @@ export const syncExistingPushRegistration = async (
   }
 
   const syncPromise = (async () => {
-    const fcmSupported = await isSupported().catch(() => false);
-    browserPushSupported = fcmSupported && hasBasicPushApis();
+    if (isEmbeddedIframe() || !hasBasicPushApis() || isIosDeviceNonStandalone()) {
+      browserPushSupported = false;
+      clearStaleCachedToken();
+      notifyDiagnosticsListeners();
+      return null;
+    }
+    const idbOk = await canOpenIndexedDbForMessaging();
+    const fcmSupported = idbOk ? await isSupported().catch(() => false) : false;
+    browserPushSupported = idbOk && fcmSupported && hasBasicPushApis();
     if (!browserPushSupported || isIosDeviceNonStandalone()) {
       clearStaleCachedToken();
       notifyDiagnosticsListeners();
@@ -951,15 +1019,16 @@ export const refreshPushDiagnosticsAsync = async (
     return getPushDiagnostics();
   }
 
-  if (!hasBasicPushApis()) {
+  if (isEmbeddedIframe() || !hasBasicPushApis() || isIosDeviceNonStandalone()) {
     browserPushSupported = false;
     clearStaleCachedToken();
     notifyDiagnosticsListeners();
     return getPushDiagnostics();
   }
 
-  const fcmSupported = await isSupported().catch(() => false);
-  browserPushSupported = fcmSupported && hasBasicPushApis();
+  const idbOk = await canOpenIndexedDbForMessaging();
+  const fcmSupported = idbOk ? await isSupported().catch(() => false) : false;
+  browserPushSupported = idbOk && fcmSupported && hasBasicPushApis();
 
   const permission = getPushPermissionStatus();
   if (permission !== 'granted' || !browserPushSupported || isIosDeviceNonStandalone()) {
@@ -1032,18 +1101,26 @@ export const unregisterDevicePushOnLogout = async (userId?: string): Promise<voi
 export const subscribeForegroundPushMessages = (
   callback: (payload: { title: string; body: string; linkTab?: string }) => void
 ): (() => void) => {
+  // Never initialize Firebase Messaging on boot inside iframes or when permission is not granted;
+  // getMessaging() triggers an unawaited isWindowSupported() promise that rejects on unsupported/full-disk browsers.
+  if (isEmbeddedIframe() || !hasBasicPushApis() || getPushPermissionStatus() !== 'granted') {
+    return () => {};
+  }
+
   let unsubscribe = () => {};
   let active = true;
 
-  getMessagingInstance().then((messaging) => {
-    if (!active || !messaging) return;
-    unsubscribe = onMessage(messaging, (payload) => {
-      const title = payload?.notification?.title || payload?.data?.title || 'A-ReUse Alert';
-      const body = payload?.notification?.body || payload?.data?.body || '';
-      const linkTab = payload?.data?.linkTab;
-      callback({ title, body, linkTab });
-    });
-  });
+  getMessagingInstance()
+    .then((messaging) => {
+      if (!active || !messaging) return;
+      unsubscribe = onMessage(messaging, (payload) => {
+        const title = payload?.notification?.title || payload?.data?.title || 'A-ReUse Alert';
+        const body = payload?.notification?.body || payload?.data?.body || '';
+        const linkTab = payload?.data?.linkTab;
+        callback({ title, body, linkTab });
+      });
+    })
+    .catch(() => {});
 
   return () => {
     active = false;

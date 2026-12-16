@@ -29,6 +29,8 @@ import {
   ImpactSettings,
   OrganizationProfile,
   DEFAULT_ORGANIZATION_PROFILE,
+  AppearanceConfig,
+  DEFAULT_ORIGINAL_APPEARANCE,
   PaymentSettings,
   LeaderboardEntry,
   ChallengeLeaderboardEntry,
@@ -46,6 +48,7 @@ import {
   MasterChallengeRegistration,
   MasterGroupScoreboardEntry,
 } from '../../types';
+import { normalizeAppearanceConfig } from '../../utils/appearancePresets';
 import {
   computeSevenDayEndDate,
   getMasterContainerId,
@@ -207,6 +210,7 @@ const fsInFlightCache = new Map<string, Promise<any>>();
 
 interface CatalogVersionsDoc {
   orgProfileUpdatedAt?: string;
+  appearanceUpdatedAt?: string;
   impactSettingsUpdatedAt?: string;
   prizesUpdatedAt?: string;
   challengesUpdatedAt?: string;
@@ -297,6 +301,7 @@ export function invalidateFirestoreCache(keyPrefix?: string): void {
       markCategoryStale('rankings'),
       markCategoryStale('connectPostsPage1'),
       markCategoryStale('orgProfile'),
+      markCategoryStale('appearance'),
       markCategoryStale('impactSettings'),
       markCategoryStale('registeredUsers'),
       markCategoryStale('systemStats'),
@@ -319,6 +324,7 @@ export function invalidateFirestoreCache(keyPrefix?: string): void {
   if (keyPrefix.startsWith('registeredUsers')) void markCategoryStale('registeredUsers');
   if (keyPrefix.startsWith('communityPosts')) void markCategoryStale('connectPostsPage1');
   if (keyPrefix.startsWith('orgProfile')) void markCategoryStale('orgProfile');
+  if (keyPrefix.startsWith('appearance')) void markCategoryStale('appearance');
   if (keyPrefix.startsWith('impactSettings')) void markCategoryStale('impactSettings');
   if (keyPrefix.startsWith('userSubmissions_')) {
     sharedFirestoreReadCache.invalidate('submissions');
@@ -1941,6 +1947,7 @@ export async function getCachedPublicUserFromFirestore(
     emptyIsValid: true,
     isValidResult: (u) => u !== null,
     fetcher: async () => {
+      if (!auth?.currentUser) return previousCached?.data ?? null;
       const remote = await getUserFromFirestore(userId, bypassCache);
       if (remote && remote.bio === undefined && previousCached?.data?.bio !== undefined) {
         return { ...remote, bio: previousCached.data.bio };
@@ -1983,7 +1990,7 @@ export async function batchGetPublicUsersFromFirestore(
     })
   );
 
-  if (missingIds.length === 0 || !db || isQuotaCircuitOpen()) {
+  if (missingIds.length === 0 || !db || !auth?.currentUser || isQuotaCircuitOpen()) {
     // Serve stale cache gracefully if circuit is open or offline
     for (const uid of missingIds) {
       const fallback = previousCachedMap.get(uid);
@@ -2036,7 +2043,7 @@ export async function batchGetPublicUsersFromFirestore(
 }
 
 export function subscribeToUserDoc(userId: string, callback: (user: Partial<User> | null) => void) {
-  if (!db || !userId) return () => {};
+  if (!db || !userId || !auth?.currentUser?.uid) return () => {};
   let isActive = true;
   try {
     const userRef = doc(db, 'users', userId);
@@ -3448,6 +3455,17 @@ export async function saveSettingToFirestore(key: string, data: any): Promise<vo
       }).catch(() => {});
       void bumpCatalogVersionInFirestore({ orgProfileUpdatedAt: nowIso });
     }
+    if (key === 'appearance') {
+      const normalized = normalizeAppearanceConfig(payload as Partial<AppearanceConfig>);
+      await setCachedCategory('appearance', normalized).catch(() => {});
+      await commitSyncCheckpoint('appearance', {
+        versionTag: nowIso,
+        highWaterTimestamp: nowIso,
+        lastFullReconcileAt: nowIso,
+        itemCount: 1,
+      }).catch(() => {});
+      void bumpCatalogVersionInFirestore({ appearanceUpdatedAt: nowIso });
+    }
     if (key === 'impactSettings' || key === 'impact') {
       await setCachedCategory('impactSettings', payload).catch(() => {});
       await commitSyncCheckpoint('impactSettings', {
@@ -3573,6 +3591,89 @@ export async function fetchOrgProfileFromFirestore(
     warnFirestore('fetchOrgProfile error', err);
     if (throwOnError) throw err;
     return DEFAULT_ORGANIZATION_PROFILE;
+  }
+}
+
+export async function saveAppearanceToFirestore(
+  config: AppearanceConfig
+): Promise<AppearanceConfig> {
+  const nowIso = new Date().toISOString();
+  const normalized = normalizeAppearanceConfig({
+    ...config,
+    updatedAt: nowIso,
+  });
+  await saveSettingToFirestore('appearance', normalized);
+  return normalized;
+}
+
+export async function fetchAppearanceFromFirestore(
+  throwOnError = false,
+  bypassCache = false
+): Promise<AppearanceConfig> {
+  if (!db) return normalizeAppearanceConfig(DEFAULT_ORIGINAL_APPEARANCE);
+  try {
+    const cached = await getCachedCategory<AppearanceConfig>('appearance', {
+      allowExpired: true,
+    });
+    if (cached && cached.freshness === 'fresh' && !bypassCache) {
+      return normalizeAppearanceConfig(cached.data);
+    }
+    if (cached && isDeviceOnline()) {
+      const [checkpoint, versions] = await Promise.all([
+        getSyncCheckpoint('appearance'),
+        fetchCatalogVersionsFromFirestore(bypassCache),
+      ]);
+      if (
+        versions?.appearanceUpdatedAt &&
+        checkpoint?.versionTag &&
+        checkpoint.versionTag === versions.appearanceUpdatedAt
+      ) {
+        await touchCachedCategoryFreshness('appearance');
+        await commitSyncCheckpoint('appearance', { itemCount: 1 });
+        recordStaticVersionSkip();
+        return normalizeAppearanceConfig(cached.data);
+      }
+    }
+
+    const res = await readOrFetchCategory<AppearanceConfig>({
+      category: 'appearance',
+      force: bypassCache,
+      isValidResult: (a) => Boolean(a && typeof a.themeId === 'string'),
+      fetcher: async () => {
+        recordFirestoreRequest('appearance');
+        try {
+          const snap = await getDoc(doc(db!, 'settings', 'appearance'));
+          recordFirestoreReadDocs(1, 'appearance');
+          resetQuotaCircuit();
+          const raw = snap.exists() ? (snap.data() as Partial<AppearanceConfig>) : null;
+          const resolved = normalizeAppearanceConfig(raw);
+          const versions = await fetchCatalogVersionsFromFirestore();
+          await commitSyncCheckpoint('appearance', {
+            versionTag:
+              versions?.appearanceUpdatedAt ||
+              resolved.updatedAt ||
+              computeStaticVersionTag(resolved),
+            highWaterTimestamp: resolved.updatedAt || new Date().toISOString(),
+            lastFullReconcileAt: new Date().toISOString(),
+            itemCount: 1,
+          });
+          return resolved;
+        } catch (err) {
+          if (isTransientOrQuotaFirestoreError(err)) {
+            tripQuotaCircuit();
+          }
+          throw err;
+        }
+      },
+    });
+    return normalizeAppearanceConfig(res.data);
+  } catch (err) {
+    if (isTransientOrQuotaFirestoreError(err)) {
+      reportFirestoreError(err, 'fetchAppearanceFromFirestore');
+    }
+    warnFirestore('fetchAppearance error', err);
+    if (throwOnError) throw err;
+    return normalizeAppearanceConfig(DEFAULT_ORIGINAL_APPEARANCE);
   }
 }
 
@@ -6505,16 +6606,17 @@ export function subscribeToUserNotificationsInFirestore(
   onUpdate: (notifications: AppNotification[]) => void
 ): () => void {
   if (!db) return () => {};
-  const cleanIds = Array.from(
-    new Set([...userIds, auth?.currentUser?.uid].filter((v): v is string => Boolean(v && v.trim())))
+  const authUid = auth?.currentUser?.uid?.trim() || '';
+  const requestedIds = Array.from(
+    new Set([...userIds, authUid].filter((v): v is string => Boolean(v && v.trim())))
   );
-  if (cleanIds.length === 0) return () => {};
+  if (requestedIds.length === 0) return () => {};
 
-  const primaryOwnerUid = cleanIds[0];
+  const primaryOwnerUid = authUid || requestedIds[0];
   let isListenerActive = true;
 
-  // Guard: If offline or quota circuit is open, hydrate from cached notifications without attaching live listeners
-  if (!isDeviceOnline() || isQuotaCircuitOpen()) {
+  // Guard: If Firebase Auth is not active, offline, or quota circuit is open, hydrate from cached notifications without attaching live listeners
+  if (!authUid || !isDeviceOnline() || isQuotaCircuitOpen()) {
     void getCachedCategory<AppNotification[]>('notifications', {
       uid: primaryOwnerUid,
       allowExpired: true,
@@ -6530,16 +6632,19 @@ export function subscribeToUserNotificationsInFirestore(
     };
   }
 
+  // Only subscribe via Firestore Watch for 'ALL' and the authenticated user's own UID so non-admin
+  // security rules never reject legacy/canonical ID queries on the Watch stream.
+  const cleanIds = [authUid];
   const notifCol = collection(db, 'notifications');
   const sourceMaps = new Map<string, Map<string, AppNotification>>();
 
   const emitMerged = () => {
     if (!isListenerActive) return;
     const activeUid = getActiveSessionUid();
-    if (activeUid && !cleanIds.includes(activeUid)) return;
+    if (activeUid && !requestedIds.includes(activeUid) && activeUid !== authUid) return;
     const combined = new Map<string, AppNotification>();
     sourceMaps.forEach((m) => {
-      m.forEach((val, key) => combined.set(key, normalizeNotificationReadState(val, cleanIds)));
+      m.forEach((val, key) => combined.set(key, normalizeNotificationReadState(val, requestedIds)));
     });
     const sorted = Array.from(combined.values()).sort(
       (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()

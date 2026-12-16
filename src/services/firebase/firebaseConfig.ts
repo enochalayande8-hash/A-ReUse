@@ -2,7 +2,6 @@ import './safeStorage';
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
   terminate,
-  clearIndexedDbPersistence,
   Firestore,
 } from 'firebase/firestore';
 import {
@@ -97,9 +96,6 @@ export async function clearClientFirestorePersistenceOnSignOut(): Promise<void> 
     const previousDb = db;
     try {
       await terminate(previousDb);
-      await clearIndexedDbPersistence(previousDb).catch(() => {
-        // Expected when another open tab holds the persistentMultipleTabManager lock
-      });
     } catch {
       // Ignore cleanup errors on restricted environments
     } finally {

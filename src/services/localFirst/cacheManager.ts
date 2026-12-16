@@ -1,4 +1,5 @@
 import {
+  AppearanceConfig,
   AppNotification,
   Challenge,
   CommunityPost,
@@ -11,6 +12,7 @@ import {
   RankingsResponse,
   User,
 } from '../../types';
+import { normalizeAppearanceConfig } from '../../utils/appearancePresets';
 import { readSafeJson, removeSafeKey, writeSafeJson } from '../firebase/safeStorage';
 import {
   clearAllUserSnapshots,
@@ -49,6 +51,7 @@ export type PublicCacheCategory =
   | 'challenges'
   | 'prizes'
   | 'orgProfile'
+  | 'appearance'
   | 'impactSettings'
   | 'educationCatalog'
   | 'rankings'
@@ -88,6 +91,7 @@ export const CACHE_POLICIES: Record<CacheCategory, CategoryPolicy> = {
   challenges: { store: 'publicCache', softTtlMs: 30 * MINUTE, maxRetentionMs: 14 * DAY, priority: 'critical', version: 1 },
   prizes: { store: 'publicCache', softTtlMs: 60 * MINUTE, maxRetentionMs: 14 * DAY, priority: 'normal', version: 1 },
   orgProfile: { store: 'publicCache', softTtlMs: 12 * HOUR, maxRetentionMs: 30 * DAY, priority: 'critical', version: 1 },
+  appearance: { store: 'publicCache', softTtlMs: 12 * HOUR, maxRetentionMs: 30 * DAY, priority: 'critical', version: 1 },
   impactSettings: { store: 'publicCache', softTtlMs: 12 * HOUR, maxRetentionMs: 30 * DAY, priority: 'normal', version: 1 },
   educationCatalog: { store: 'publicCache', softTtlMs: 30 * DAY, maxRetentionMs: 90 * DAY, priority: 'normal', version: 1 },
   rankings: { store: 'publicCache', softTtlMs: 30 * MINUTE, maxRetentionMs: 24 * HOUR, priority: 'normal', version: 1 },
@@ -298,6 +302,9 @@ function sanitizeCategoryData<T>(category: CacheCategory, data: T): T {
       videoUrl: sanitizeMediaUrl(s.videoUrl),
     })) as T;
   }
+  if (category === 'appearance' && typeof data === 'object') {
+    return normalizeAppearanceConfig(data as Partial<AppearanceConfig>) as T;
+  }
   return data;
 }
 
@@ -309,6 +316,8 @@ function mirrorToSyncSnapshot(category: CacheCategory, data: any, uid?: string):
       writePublicSnapshot({ prizes: data as Prize[] });
     } else if (category === 'orgProfile' && data && typeof data === 'object') {
       writePublicSnapshot({ orgProfile: data as OrganizationProfile });
+    } else if (category === 'appearance' && data && typeof data === 'object') {
+      writePublicSnapshot({ appearance: normalizeAppearanceConfig(data as Partial<AppearanceConfig>) });
     } else if (category === 'rankings' && data && typeof data === 'object') {
       const r = data as RankingsResponse;
       writePublicSnapshot({
@@ -343,6 +352,9 @@ function hydrateFromLegacySnapshot<T>(category: CacheCategory, uid?: string): T 
       if (category === 'challenges' && Array.isArray(pub.challenges)) return pub.challenges as T;
       if (category === 'prizes' && Array.isArray(pub.prizes)) return pub.prizes as T;
       if (category === 'orgProfile' && pub.orgProfile) return pub.orgProfile as T;
+      if (category === 'appearance' && pub.appearance) {
+        return normalizeAppearanceConfig(pub.appearance) as T;
+      }
       if (category === 'connectPostsPage1' && Array.isArray(pub.communityPosts)) {
         return { posts: pub.communityPosts, hasMore: false } as T;
       }

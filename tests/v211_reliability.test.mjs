@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import {
   advanceSessionEpoch,
@@ -535,3 +537,84 @@ test('offlineSnapshotCache + quota status isolate per-user cached snapshots and 
   assert.equal(getCurrentFirestoreServiceStatus()?.isQuota, true);
   clearFirestoreServiceStatus();
 });
+
+test('Firestore client avoids multi-tab persistentMultipleTabManager crash (#10558 / b815) and guards onSnapshot listeners behind Firebase Auth UID', () => {
+  const persistenceClientSrc = fs.readFileSync(
+    path.resolve('src/services/firebase/firestorePersistenceClient.ts'),
+    'utf8'
+  );
+  const authContextSrc = fs.readFileSync(path.resolve('src/services/auth/AuthContext.tsx'), 'utf8');
+  const notificationCenterSrc = fs.readFileSync(
+    path.resolve('src/components/NotificationCenter.tsx'),
+    'utf8'
+  );
+  const firestoreServiceSrc = fs.readFileSync(
+    path.resolve('src/services/firebase/firestoreService.ts'),
+    'utf8'
+  );
+
+  // Must not configure persistentMultipleTabManager() which triggers removeAndCleanupTarget -> b815 in Firebase 12.19.0
+  assert.equal(/\bpersistentMultipleTabManager\s*\(/.test(persistenceClientSrc), false);
+  assert.match(persistenceClientSrc, /localCache:\s*memoryLocalCache\(\)/);
+  assert.match(persistenceClientSrc, /isBrowserEnv[\s\S]*experimentalForceLongPolling:\s*true/);
+
+  // Must require auth.currentUser.uid before attaching Firestore onSnapshot listeners
+  assert.match(authContextSrc, /const authUid = auth\?\.currentUser\?\.uid;\s*if \(!authUid\) return;/);
+  assert.match(authContextSrc, /permission-denied/);
+  assert.match(
+    notificationCenterSrc,
+    /if\s*\(\s*isOptimisticSession\s*\|\|\s*!auth\?\.currentUser\?\.uid\s*\)\s*\{\s*return;\s*\}/
+  );
+  assert.match(
+    firestoreServiceSrc,
+    /export function subscribeToUserDoc[\s\S]*?!auth\?\.currentUser\?\.uid/
+  );
+  assert.match(
+    firestoreServiceSrc,
+    /export function subscribeToUserNotificationsInFirestore[\s\S]*?const cleanIds = \[authUid\];/
+  );
+});
+
+test('Messaging, IndexedDB fallback, and listener teardown prevent b815, messaging/unsupported-browser, and IDB full-disk crashes', () => {
+  const messagingSrc = fs.readFileSync(path.resolve('src/services/firebase/messagingService.ts'), 'utf8');
+  const idbStoreSrc = fs.readFileSync(path.resolve('src/services/localFirst/indexedDbStore.ts'), 'utf8');
+  const authContextSrc = fs.readFileSync(path.resolve('src/services/auth/AuthContext.tsx'), 'utf8');
+  const firebaseConfigSrc = fs.readFileSync(path.resolve('src/services/firebase/firebaseConfig.ts'), 'utf8');
+  const firestoreServiceSrc = fs.readFileSync(
+    path.resolve('src/services/firebase/firestoreService.ts'),
+    'utf8'
+  );
+
+  // Messaging must not initialize Firebase Messaging in iframes or without granted permission or failing IDB
+  assert.match(
+    messagingSrc,
+    /subscribeForegroundPushMessages[\s\S]*?if\s*\(\s*isEmbeddedIframe\(\)\s*\|\|\s*!hasBasicPushApis\(\)\s*\|\|\s*getPushPermissionStatus\(\)\s*!==\s*'granted'\s*\)/
+  );
+  assert.match(messagingSrc, /canOpenIndexedDbForMessaging/);
+
+  // IndexedDB store must disable IDB on connection close/error/abort and avoid localStorage writes in diagnostics
+  assert.match(idbStoreSrc, /db\.onclose\s*=\s*\(\)\s*=>\s*\{\s*disableIndexedDb\(\);\s*\}/);
+  assert.match(idbStoreSrc, /tx\.onerror\s*=\s*\(\)\s*=>\s*\{\s*disableIndexedDb\(\);/);
+  assert.match(idbStoreSrc, /putDiagnosticRecord[\s\S]*?memoryFallback\.set\(/);
+
+  // firebaseConfig must not invoke clearIndexedDbPersistence when running memoryLocalCache()
+  assert.equal(/\bclearIndexedDbPersistence\b/.test(firebaseConfigSrc), false);
+
+  // AuthContext must defer onSnapshot for StrictMode & clean up listeners before firebaseSignOut(auth)
+  assert.match(authContextSrc, /const attachTimer = setTimeout\([\s\S]*?clearTimeout\(attachTimer\)/);
+  assert.match(
+    authContextSrc,
+    /const logout = async \(\) => \{[\s\S]*?cleanupAllActiveFirestoreListeners\(\);[\s\S]*?firebaseSignOut\(auth\)/
+  );
+
+  // Public user reads must short-circuit when auth.currentUser is null
+  assert.match(
+    firestoreServiceSrc,
+    /getCachedPublicUserFromFirestore[\s\S]*?if\s*\(\s*!auth\?\.currentUser\s*\)\s*return\s+previousCached\?\.data\s*\?\?\s*null;/
+  );
+  assert.match(
+    firestoreServiceSrc,
+    /batchGetPublicUsersFromFirestore[\s\S]*?if\s*\(\s*missingIds\.length\s*===\s*0\s*\|\|\s*!db\s*\|\|\s*!auth\?\.currentUser\s*\|\|\s*isQuotaCircuitOpen\(\)\s*\)/
+  );
+});
+

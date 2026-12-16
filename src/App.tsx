@@ -23,6 +23,17 @@ import { NotificationCenter } from './components/NotificationCenter';
 import { MembershipAndTermsModal } from './components/MembershipAndTermsModal';
 import { ServiceUnavailableBanner } from './components/ServiceUnavailableBanner';
 import { StartupSplash } from './components/StartupSplash';
+import {
+  AppearanceBackdrop,
+  AppearanceBanner,
+  AppearanceCornerLayer,
+  AppearancePreviewBar,
+  AppearanceSnowfall,
+} from './components/AppearanceLayer';
+import {
+  isAppearanceEffectivelyActive,
+  normalizeAppearanceConfig,
+} from './utils/appearancePresets';
 import { CURRENT_TERMS_VERSION } from './utils/communityPolicy';
 import { isChallengeActive } from './utils/challengeUtils';
 import {
@@ -63,6 +74,8 @@ import {
   fetchCommunityPostsPageFromFirestore,
   CONNECT_FEED_PAGE_SIZE,
   fetchOrgProfileFromFirestore,
+  fetchAppearanceFromFirestore,
+  saveAppearanceToFirestore,
   fetchUserSubmissionsFromFirestore,
   fetchAdminSubmissionsFromFirestore,
   fetchPeerReviewQueueFromFirestore,
@@ -92,8 +105,10 @@ import {
   MasterChallengeRegistration,
   MasterGroupScoreboardEntry,
   OrganizationProfile,
+  AppearanceConfig,
   RankingsResponse,
   DEFAULT_ORGANIZATION_PROFILE,
+  DEFAULT_ORIGINAL_APPEARANCE,
 } from './types';
 
 const MainContent: React.FC = () => {
@@ -162,6 +177,11 @@ const MainContent: React.FC = () => {
   const [orgProfile, setOrgProfile] = useState<OrganizationProfile>(
     () => initialPublicSnapshot?.orgProfile || DEFAULT_ORGANIZATION_PROFILE
   );
+  const [publishedAppearance, setPublishedAppearance] = useState<AppearanceConfig>(() =>
+    normalizeAppearanceConfig(initialPublicSnapshot?.appearance || DEFAULT_ORIGINAL_APPEARANCE)
+  );
+  const [previewAppearance, setPreviewAppearance] = useState<AppearanceConfig | null>(null);
+  const [isSavingPreviewAppearance, setIsSavingPreviewAppearance] = useState<boolean>(false);
   const [challengesUnavailable, setChallengesUnavailable] = useState<boolean>(false);
   const [prizesUnavailable, setPrizesUnavailable] = useState<boolean>(false);
   const [rankingsUnavailable, setRankingsUnavailable] = useState<boolean>(false);
@@ -261,7 +281,7 @@ const MainContent: React.FC = () => {
         const remoteSyncStartedAt = Date.now();
         try {
           if (!isDeviceOnline()) {
-            const [cachedCh, cachedPrz, cachedRank, cachedPosts, cachedOrg] = await Promise.all([
+            const [cachedCh, cachedPrz, cachedRank, cachedPosts, cachedOrg, cachedApp] = await Promise.all([
               getCachedCategory<Challenge[]>('challenges', { allowExpired: true }),
               getCachedCategory<Prize[]>('prizes', { allowExpired: true }),
               getCachedCategory<RankingsResponse>('rankings', { allowExpired: true }),
@@ -269,6 +289,7 @@ const MainContent: React.FC = () => {
                 allowExpired: true,
               }),
               getCachedCategory<OrganizationProfile>('orgProfile', { allowExpired: true }),
+              getCachedCategory<AppearanceConfig>('appearance', { allowExpired: true }),
             ]);
             if (cachedCh?.data?.length) setChallenges(cachedCh.data);
             if (cachedPrz?.data?.length) setPrizes(cachedPrz.data);
@@ -289,6 +310,7 @@ const MainContent: React.FC = () => {
               setHasMorePosts(Boolean(cachedPosts.data.hasMore));
             }
             if (cachedOrg?.data) setOrgProfile(cachedOrg.data);
+            if (cachedApp?.data) setPublishedAppearance(normalizeAppearanceConfig(cachedApp.data));
             return;
           }
 
@@ -298,6 +320,7 @@ const MainContent: React.FC = () => {
             shouldFetchRankings,
             shouldFetchPosts,
             shouldFetchOrg,
+            shouldFetchAppearance,
             cachedRankings,
           ] = await Promise.all([
             shouldFetchCategory('challenges', { force }),
@@ -305,6 +328,7 @@ const MainContent: React.FC = () => {
             shouldFetchCategory('rankings', { force: force || freshRankings }),
             shouldFetchCategory('connectPostsPage1', { force }),
             shouldFetchCategory('orgProfile', { force }),
+            shouldFetchCategory('appearance', { force }),
             getCachedCategory<RankingsResponse>('rankings', { allowExpired: true }),
           ]);
 
@@ -315,7 +339,8 @@ const MainContent: React.FC = () => {
             !shouldFetchPrizes &&
             !shouldFetchRankings &&
             !shouldFetchPosts &&
-            !shouldFetchOrg
+            !shouldFetchOrg &&
+            !shouldFetchAppearance
           ) {
             return;
           }
@@ -332,6 +357,7 @@ const MainContent: React.FC = () => {
           let fsPostsOk = !shouldFetchPosts;
           let fsRankOk = false;
           let fsOrgOk = !shouldFetchOrg;
+          let fsAppearanceOk = !shouldFetchAppearance;
           let rankingsServiceLimited = false;
 
           const [
@@ -344,6 +370,7 @@ const MainContent: React.FC = () => {
             fsPrizes,
             fsPostsPage,
             fsOrg,
+            fsAppearance,
           ] = await Promise.all([
             shouldFetchChallenges
               ? api.getChallenges().catch(() => ({ challenges: [] as Challenge[] }))
@@ -430,6 +457,14 @@ const MainContent: React.FC = () => {
               ? fetchOrgProfileFromFirestore(true, force)
                   .then((res) => {
                     fsOrgOk = true;
+                    return res;
+                  })
+                  .catch(() => null)
+              : Promise.resolve(null),
+            shouldFetchAppearance
+              ? fetchAppearanceFromFirestore(true, force)
+                  .then((res) => {
+                    fsAppearanceOk = true;
                     return res;
                   })
                   .catch(() => null)
@@ -652,6 +687,9 @@ const MainContent: React.FC = () => {
           if (shouldFetchOrg && (fsOrgOk || orgRes.profile)) {
             setOrgProfile(safeOrgProfile);
           }
+          if (shouldFetchAppearance && fsAppearanceOk && fsAppearance) {
+            setPublishedAppearance(normalizeAppearanceConfig(fsAppearance));
+          }
 
           // Persist fresh public snapshot slices for offline/quota resilience
           const snapshotUpdates: Parameters<typeof writePublicSnapshot>[0] = {};
@@ -678,6 +716,9 @@ const MainContent: React.FC = () => {
           }
           if (shouldFetchOrg && (fsOrgOk || orgRes.profile)) {
             snapshotUpdates.orgProfile = safeOrgProfile;
+          }
+          if (shouldFetchAppearance && fsAppearanceOk && fsAppearance) {
+            snapshotUpdates.appearance = normalizeAppearanceConfig(fsAppearance);
           }
           if (Object.keys(snapshotUpdates).length > 0) {
             writePublicSnapshot(snapshotUpdates);
@@ -999,7 +1040,7 @@ const MainContent: React.FC = () => {
 
     // Hydrate IndexedDB public cache slices on startup when localStorage snapshot had gaps
     void (async () => {
-      const [cachedCh, cachedPrz, cachedRank, cachedPosts, cachedOrg] = await Promise.all([
+      const [cachedCh, cachedPrz, cachedRank, cachedPosts, cachedOrg, cachedApp] = await Promise.all([
         getCachedCategory<Challenge[]>('challenges', { allowExpired: true }),
         getCachedCategory<Prize[]>('prizes', { allowExpired: true }),
         getCachedCategory<RankingsResponse>('rankings', { allowExpired: true }),
@@ -1007,6 +1048,7 @@ const MainContent: React.FC = () => {
           allowExpired: true,
         }),
         getCachedCategory<OrganizationProfile>('orgProfile', { allowExpired: true }),
+        getCachedCategory<AppearanceConfig>('appearance', { allowExpired: true }),
       ]);
       if (cachedCh?.data?.length) {
         setChallenges((prev) => (prev.length > 0 ? prev : cachedCh.data));
@@ -1048,6 +1090,9 @@ const MainContent: React.FC = () => {
         setOrgProfile((prev) =>
           prev === DEFAULT_ORGANIZATION_PROFILE ? cachedOrg.data : prev
         );
+      }
+      if (cachedApp?.data) {
+        setPublishedAppearance(normalizeAppearanceConfig(cachedApp.data));
       }
     })();
 
@@ -1530,8 +1575,35 @@ const MainContent: React.FC = () => {
   const showColdStartupSplash =
     startupStatus.phase !== 'ready' && !hasUsableLocalData && !splashTimedOut;
 
+  // Automatically clear any Top Admin preview state on logout or role switch
+  useEffect(() => {
+    if (!isTopAdmin && previewAppearance) {
+      setPreviewAppearance(null);
+    }
+  }, [isTopAdmin, previewAppearance]);
+
+  const effectiveAppearance =
+    isTopAdmin && previewAppearance ? previewAppearance : publishedAppearance;
+  const hasActiveFestiveCards =
+    isAppearanceEffectivelyActive(effectiveAppearance) &&
+    effectiveAppearance.decorations.cardFestiveBorders;
+
+  const handlePublishAppearance = useCallback(async (config: AppearanceConfig) => {
+    const saved = await saveAppearanceToFirestore(config);
+    setPublishedAppearance(saved);
+    setPreviewAppearance(null);
+    writePublicSnapshot({ appearance: saved });
+  }, []);
+
   return (
-    <div className="min-h-screen flex flex-col bg-[#fbf7ed] text-[#40281d] selection:bg-[#e2a72e]/30 selection:text-[#40281d] w-full max-w-full overflow-x-hidden">
+    <div
+      className={`min-h-screen flex flex-col bg-[#fbf7ed] text-[#40281d] selection:bg-[#e2a72e]/30 selection:text-[#40281d] w-full max-w-full overflow-x-hidden relative ${
+        hasActiveFestiveCards ? 'areuse-festive-cards' : ''
+      }`}
+    >
+      <AppearanceBackdrop config={effectiveAppearance} />
+      <AppearanceCornerLayer config={effectiveAppearance} />
+      <AppearanceSnowfall config={effectiveAppearance} />
       {showColdStartupSplash && <StartupSplash status={startupStatus} />}
       {/* Top Navigation */}
       <Navbar
@@ -1547,9 +1619,14 @@ const MainContent: React.FC = () => {
         orgProfile={orgProfile}
       />
 
+      <AppearanceBanner
+        config={effectiveAppearance}
+        onNavigateTab={handleNavigateTab}
+      />
+
       {/* Main View Router - Mobile First App Container */}
       <main
-        className={`flex-1 w-full mx-auto px-3 sm:px-6 py-4 sm:py-8 pb-24 lg:pb-12 ${
+        className={`relative z-10 flex-1 w-full mx-auto px-3 sm:px-6 py-4 sm:py-8 pb-24 lg:pb-12 ${
           currentTab === 'top-admin' || currentTab === 'admin-reviews'
             ? 'max-w-5xl'
             : 'max-w-2xl'
@@ -1715,12 +1792,18 @@ const MainContent: React.FC = () => {
               pendingPeerReviewsCount={pendingPeerChallengeReviewsCount}
               onNavigateToPeerReview={handleNavigateToPeerReview}
               onRankingsRestored={handleRankingsRestored}
+              publishedAppearance={publishedAppearance}
+              previewAppearance={previewAppearance}
+              onStartAppearancePreview={setPreviewAppearance}
+              onCancelAppearancePreview={() => setPreviewAppearance(null)}
+              onPublishAppearance={handlePublishAppearance}
               onRefreshData={() => {
                 void Promise.all([
                   markCategoryStale('rankings'),
                   markCategoryStale('registeredUsers'),
                   markCategoryStale('adminSubmissions'),
                   markCategoryStale('systemStats'),
+                  markCategoryStale('appearance'),
                 ]).then(() => {
                   fetchPublicData({ dirtyOnly: true, freshRankings: true, manualRankings: true });
                   fetchUserData({ dirtyOnly: true });
@@ -1730,6 +1813,22 @@ const MainContent: React.FC = () => {
           </div>
         )}
       </main>
+
+      {isTopAdmin && previewAppearance && (
+        <AppearancePreviewBar
+          previewConfig={previewAppearance}
+          isSaving={isSavingPreviewAppearance}
+          onCancelPreview={() => setPreviewAppearance(null)}
+          onPublishPreview={async () => {
+            setIsSavingPreviewAppearance(true);
+            try {
+              await handlePublishAppearance(previewAppearance);
+            } finally {
+              setIsSavingPreviewAppearance(false);
+            }
+          }}
+        />
+      )}
 
       {/* Global Background Upload & Publish Progress Indicator */}
       <BackgroundTaskToaster onNavigateTab={handleNavigateTab} />

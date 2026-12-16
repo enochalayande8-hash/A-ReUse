@@ -81,3 +81,40 @@ body {
 .quick-card:active {
   transform: scale(0.98);
 }
+
+@keyframes areuseSnowFall {
+  0% {
+    transform: translate3d(0, -8vh, 0) rotate(0deg);
+    opacity: 0;
+  }
+  12% {
+    opacity: var(--flake-opacity, 0.65);
+  }
+  85% {
+    opacity: var(--flake-opacity, 0.65);
+  }
+  100% {
+    transform: translate3d(var(--flake-drift, 18px), 108vh, 0) rotate(220deg);
+    opacity: 0;
+  }
+}
+
+.areuse-snow-particle {
+  will-change: transform, opacity;
+  animation-name: areuseSnowFall;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .areuse-snow-particle {
+    animation: none !important;
+    display: none !important;
+  }
+}
+
+.areuse-festive-cards .app-card {
+  border-color: rgba(212, 175, 55, 0.36);
+  box-shadow: 0 10px 26px rgba(44, 24, 16, 0.055);
+}
+

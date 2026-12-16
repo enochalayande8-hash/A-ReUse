@@ -93,11 +93,27 @@ function hasIndexedDb(): boolean {
   }
 }
 
+function disableIndexedDb(): void {
+  idbDisabled = true;
+  dbPromise = null;
+}
+
 async function openDatabase(): Promise<IDBDatabase | null> {
   if (!hasIndexedDb()) return null;
   if (dbPromise) return dbPromise;
 
   dbPromise = new Promise<IDBDatabase | null>((resolve) => {
+    let settled = false;
+    const resolveSafe = (db: IDBDatabase | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(db);
+    };
+    const openTimer = setTimeout(() => {
+      disableIndexedDb();
+      resolveSafe(null);
+    }, 3000);
+
     try {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
 
@@ -134,6 +150,7 @@ async function openDatabase(): Promise<IDBDatabase | null> {
       };
 
       req.onsuccess = () => {
+        clearTimeout(openTimer);
         const db = req.result;
         db.onversionchange = () => {
           try {
@@ -143,22 +160,33 @@ async function openDatabase(): Promise<IDBDatabase | null> {
           }
           dbPromise = null;
         };
-        resolve(db);
+        db.onclose = () => {
+          disableIndexedDb();
+        };
+        db.onerror = () => {
+          disableIndexedDb();
+        };
+        db.onabort = () => {
+          disableIndexedDb();
+        };
+        resolveSafe(db);
       };
 
       req.onerror = () => {
-        idbDisabled = true;
-        dbPromise = null;
-        resolve(null);
+        clearTimeout(openTimer);
+        disableIndexedDb();
+        resolveSafe(null);
       };
 
       req.onblocked = () => {
-        resolve(null);
+        clearTimeout(openTimer);
+        disableIndexedDb();
+        resolveSafe(null);
       };
     } catch {
-      idbDisabled = true;
-      dbPromise = null;
-      resolve(null);
+      clearTimeout(openTimer);
+      disableIndexedDb();
+      resolveSafe(null);
     }
   });
 
@@ -230,8 +258,12 @@ function runIdbRequest<T>(fn: (db: IDBDatabase) => IDBRequest<T>): Promise<T | n
       try {
         const req = fn(db);
         req.onsuccess = () => resolve(req.result ?? null);
-        req.onerror = () => resolve(null);
+        req.onerror = () => {
+          disableIndexedDb();
+          resolve(null);
+        };
       } catch {
+        disableIndexedDb();
         resolve(null);
       }
     });
@@ -249,10 +281,17 @@ function runIdbTransaction(
       try {
         const tx = db.transaction(storeNames, mode);
         tx.oncomplete = () => resolve(true);
-        tx.onerror = () => resolve(false);
-        tx.onabort = () => resolve(false);
+        tx.onerror = () => {
+          disableIndexedDb();
+          resolve(false);
+        };
+        tx.onabort = () => {
+          disableIndexedDb();
+          resolve(false);
+        };
         executor(tx);
       } catch {
+        disableIndexedDb();
         resolve(false);
       }
     });
@@ -587,14 +626,14 @@ export async function putDiagnosticRecord<T extends { id: string }>(record: T): 
   try {
     const db = await openDatabase();
     if (!db) {
-      writeFallback('diagnostics', record.id, record);
+      memoryFallback.set(makeFallbackKey('diagnostics', record.id), record);
       return;
     }
     const ok = await runIdbTransaction(['diagnostics'], 'readwrite', (tx) => {
       tx.objectStore('diagnostics').put(record);
     });
     if (!ok) {
-      writeFallback('diagnostics', record.id, record);
+      memoryFallback.set(makeFallbackKey('diagnostics', record.id), record);
     }
   } catch {
     // Diagnostic storage must never fail or crash application flow

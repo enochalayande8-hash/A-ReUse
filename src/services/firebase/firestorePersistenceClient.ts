@@ -5,14 +5,13 @@ import {
   doc,
   documentId,
   type Firestore,
+  type FirestoreSettings,
   getDoc,
   getDocFromCache,
   getDocs,
   initializeFirestore,
   getFirestore,
   memoryLocalCache,
-  persistentLocalCache,
-  persistentMultipleTabManager,
   query,
   where,
 } from 'firebase/firestore';
@@ -23,50 +22,44 @@ export const DEFAULT_READ_CACHE_TTL_MS = 120_000;
 
 export interface PersistentFirestoreClientOptions {
   /**
-   * Defaults to 50 MB (`50 * 1024 * 1024`) for browser quota safety.
-   * Pass `CACHE_SIZE_UNLIMITED` when unbounded IndexedDB LRU retention is desired.
+   * Retained for backwards compatibility with callers; bounded L1/local persistence
+   * is handled via `FirestoreReadThroughCache` and `areuse_local_first_v1` IndexedDB.
    */
   cacheSizeBytes?: number;
 }
 
 /**
- * Configures Cloud Firestore with multi-tab IndexedDB persistence (`persistentLocalCache` +
- * `persistentMultipleTabManager`) and safe fallbacks (`memoryLocalCache` -> `getFirestore`)
- * for restricted webviews or SSR contexts. Always targets the explicit named database when provided.
+ * Configures Cloud Firestore with `memoryLocalCache()` and browser long-polling (`experimentalForceLongPolling`),
+ * with safe fallback to `getFirestore`.
+ * - Avoids Firebase JS SDK v12 `persistentMultipleTabManager` Watch-rejection crashes
+ *   (`removeAndCleanupTarget` / `b815`) and `persistentSingleTabManager` exclusive-lock failures.
+ * - Avoids WebChannel chunked-streaming stalls behind buffering proxies and embedded preview
+ *   iframes that trigger the 10-second "Could not reach Cloud Firestore backend" timeout.
+ * - Durable offline persistence is provided by A-ReUse's `areuse_local_first_v1` store.
  */
 export function createPersistentFirestoreClient(
   app: FirebaseApp | null | undefined,
   databaseId?: string,
-  options?: PersistentFirestoreClientOptions
+  _options?: PersistentFirestoreClientOptions
 ): Firestore | null {
   if (!app) return null;
   const cleanDbId = databaseId && databaseId.trim() ? databaseId.trim() : undefined;
-  const cacheSizeBytes =
-    typeof options?.cacheSizeBytes === 'number'
-      ? options.cacheSizeBytes
-      : DEFAULT_PERSISTENT_CACHE_SIZE_BYTES;
-
-  const localCache = persistentLocalCache({
-    tabManager: persistentMultipleTabManager(),
-    cacheSizeBytes: cacheSizeBytes === CACHE_SIZE_UNLIMITED ? CACHE_SIZE_UNLIMITED : cacheSizeBytes,
-  });
+  const isBrowserEnv = typeof window !== 'undefined' && typeof document !== 'undefined';
+  const settings: FirestoreSettings = {
+    localCache: memoryLocalCache(),
+    ...(isBrowserEnv ? { experimentalForceLongPolling: true } : {}),
+  };
 
   try {
     return cleanDbId
-      ? initializeFirestore(app, { localCache }, cleanDbId)
-      : initializeFirestore(app, { localCache });
-  } catch (persistErr) {
+      ? initializeFirestore(app, settings, cleanDbId)
+      : initializeFirestore(app, settings);
+  } catch (initErr) {
     try {
-      return cleanDbId
-        ? initializeFirestore(app, { localCache: memoryLocalCache() }, cleanDbId)
-        : initializeFirestore(app, { localCache: memoryLocalCache() });
-    } catch {
-      try {
-        return cleanDbId ? getFirestore(app, cleanDbId) : getFirestore(app);
-      } catch (fallbackErr) {
-        console.warn('[FirestoreCache] Client initialization warning:', persistErr, fallbackErr);
-        return null;
-      }
+      return cleanDbId ? getFirestore(app, cleanDbId) : getFirestore(app);
+    } catch (fallbackErr) {
+      console.warn('[FirestoreCache] Client initialization warning:', initErr, fallbackErr);
+      return null;
     }
   }
 }

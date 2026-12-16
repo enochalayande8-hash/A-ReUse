@@ -421,6 +421,93 @@ export const DEFAULT_ORGANIZATION_PROFILE: OrganizationProfile = {
   updatedBy: 'SYSTEM',
 };
 
+export type AppearanceThemeId =
+  | 'original'
+  | 'christmas'
+  | 'easter'
+  | 'world_environment_day'
+  | 'climate_campaign'
+  | 'reuse_campaign'
+  | 'custom_seasonal';
+
+export type AppearanceSnowIntensity = 'off' | 'gentle' | 'festive';
+
+export interface AppearanceDecorations {
+  headerAccents: boolean;
+  cornerOrnaments: boolean;
+  cardFestiveBorders: boolean;
+  backgroundPattern: boolean;
+  bannerVisible: boolean;
+  snowfallEnabled: boolean;
+  snowIntensity: AppearanceSnowIntensity;
+}
+
+export interface AppearanceCampaignBanner {
+  title: string;
+  message: string;
+  badgeLabel?: string;
+  ctaLabel?: string;
+  ctaTab?: string;
+}
+
+export interface AppearanceCustomArtwork {
+  backgroundImageUrl?: string;
+  backgroundImagePublicId?: string;
+  backgroundOpacity: number;
+  cornerAccentUrl?: string;
+  cornerAccentPublicId?: string;
+}
+
+export interface AppearanceConfig {
+  themeId: AppearanceThemeId;
+  enabled: boolean;
+  displayName: string;
+  subtitle?: string;
+  campaignTag?: string;
+  banner: AppearanceCampaignBanner;
+  decorations: AppearanceDecorations;
+  artwork: AppearanceCustomArtwork;
+  accentPrimary?: string;
+  accentSecondary?: string;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export const DEFAULT_ORIGINAL_APPEARANCE: AppearanceConfig = {
+  themeId: 'original',
+  enabled: false,
+  displayName: 'Original Appearance',
+  subtitle: 'A-ReUse signature warm cream, deep brown, and golden earth identity.',
+  campaignTag: '',
+  banner: {
+    title: '',
+    message: '',
+    badgeLabel: '',
+    ctaLabel: '',
+    ctaTab: 'challenge',
+  },
+  decorations: {
+    headerAccents: false,
+    cornerOrnaments: false,
+    cardFestiveBorders: false,
+    backgroundPattern: false,
+    bannerVisible: false,
+    snowfallEnabled: false,
+    snowIntensity: 'off',
+  },
+  artwork: {
+    backgroundImageUrl: '',
+    backgroundImagePublicId: '',
+    backgroundOpacity: 0.14,
+    cornerAccentUrl: '',
+    cornerAccentPublicId: '',
+  },
+  accentPrimary: '#e2a72e',
+  accentSecondary: '#46705b',
+  updatedAt: '2026-09-23T00:00:00.000Z',
+  updatedBy: 'SYSTEM',
+};
+
 export interface PaymentSettings {
   // PRIVATE ADMIN DATA (Never exposed to ordinary users)
   accountName: string;

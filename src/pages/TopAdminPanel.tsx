@@ -16,6 +16,8 @@ import {
   DEFAULT_ORGANIZATION_PROFILE,
   MasterChallengeGroup,
   RankingsResponse,
+  AppearanceConfig,
+  DEFAULT_ORIGINAL_APPEARANCE,
 } from '../types';
 import { useAuth } from '../services/auth/AuthContext';
 import { api } from '../services/api';
@@ -24,6 +26,7 @@ import { EmptyState } from '../components/EmptyState';
 import { ImageModal } from '../components/ImageModal';
 import { FormattedDescription } from '../components/FormattedDescription';
 import { MembershipBadgeIcon } from '../components/MembershipBadgeIcon';
+import { AppearanceManagerSection } from '../components/AppearanceManagerSection';
 import { MEMBERSHIP_CATEGORIES } from '../utils/communityPolicy';
 import {
   computeSevenDayEndDate,
@@ -141,6 +144,11 @@ interface TopAdminPanelProps {
   pendingPeerReviewsCount?: number;
   onNavigateToPeerReview?: () => void;
   onRankingsRestored?: (rankings: RankingsResponse) => void;
+  publishedAppearance?: AppearanceConfig;
+  previewAppearance?: AppearanceConfig | null;
+  onStartAppearancePreview?: (config: AppearanceConfig) => void;
+  onCancelAppearancePreview?: () => void;
+  onPublishAppearance?: (config: AppearanceConfig) => Promise<void>;
   onRefreshData: () => void;
 }
 
@@ -151,6 +159,11 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   pendingPeerReviewsCount = 0,
   onNavigateToPeerReview,
   onRankingsRestored,
+  publishedAppearance = DEFAULT_ORIGINAL_APPEARANCE,
+  previewAppearance = null,
+  onStartAppearancePreview,
+  onCancelAppearancePreview,
+  onPublishAppearance,
   onRefreshData,
 }) => {
   const { user, isTopAdmin } = useAuth();
@@ -4939,8 +4952,9 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         </form>
       )}
 
-      {/* Tab 6: Organization Profile */}
+      {/* Tab 6: Organization Profile & Appearance Manager */}
       {activeTab === 'organization' && orgProfile && (
+        <div className="space-y-6">
         <form onSubmit={handleSaveOrgProfile} className="rounded-2xl bg-white border border-[#2C1810]/10 p-6 md:p-8 space-y-6">
           <div className="border-b border-[#2C1810]/10 pb-4">
             <h2 className="text-xl font-bold text-[#2C1810]">Organization Profile & Brand Settings</h2>
@@ -5303,6 +5317,20 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
             </button>
           </div>
         </form>
+
+        <AppearanceManagerSection
+          publishedAppearance={publishedAppearance}
+          previewAppearance={previewAppearance}
+          adminEmail={user?.email}
+          onStartPreview={(config) => onStartAppearancePreview?.(config)}
+          onCancelPreview={() => onCancelAppearancePreview?.()}
+          onPublishAppearance={async (config) => {
+            if (onPublishAppearance) {
+              await onPublishAppearance(config);
+            }
+          }}
+        />
+        </div>
       )}
 
       {/* Tab 7: Banking & Payment Settings */}
