@@ -133,6 +133,7 @@ import {
   patchUserSubmissionInLocalCache,
   prependCommunityPostInLocalCache,
   readOrFetchCategory,
+  recordDeduplicatedRequest,
   recordFirestoreReadDocs,
   recordFirestoreReadOrigin,
   recordFirestoreRequest,
@@ -237,7 +238,7 @@ let lastCatalogVersionsFetchedAt = 0;
 async function fetchCatalogVersionsFromFirestore(bypassL1 = false): Promise<CatalogVersionsDoc | null> {
   if (!db) return null;
   const cacheKey = 'catalogVersions';
-  if (bypassL1 && Date.now() - lastCatalogVersionsFetchedAt > 5000) {
+  if (bypassL1 && Date.now() - lastCatalogVersionsFetchedAt > 15_000) {
     fsValueCache.delete(cacheKey);
   }
   try {
@@ -246,7 +247,7 @@ async function fetchCatalogVersionsFromFirestore(bypassL1 = false): Promise<Cata
       async () => {
         const snap = await getDoc(doc(db!, 'settings', 'catalogVersions'));
         lastCatalogVersionsFetchedAt = Date.now();
-        recordFirestoreReadDocs(snap.exists() ? 1 : 0, 'catalogVersions');
+        recordFirestoreReadDocs(snap.exists() ? 1 : 0, 'catalogVersions', { category: 'settings' });
         return snap.exists() ? (snap.data() as CatalogVersionsDoc) : null;
       },
       300_000
@@ -274,7 +275,8 @@ async function bumpCatalogVersionInFirestore(partial: Partial<CatalogVersionsDoc
 async function cachedFirestoreRead<T>(
   key: string,
   fetcher: () => Promise<T>,
-  ttlMs = FS_CACHE_TTL_MS
+  ttlMs = FS_CACHE_TTL_MS,
+  diagnosticOrigin?: string | null
 ): Promise<T> {
   const now = Date.now();
   const cached = fsValueCache.get(key);
@@ -285,7 +287,9 @@ async function cachedFirestoreRead<T>(
   if (existingFlight) {
     return existingFlight as Promise<T>;
   }
-  recordFirestoreRequest(key);
+  if (diagnosticOrigin !== null) {
+    recordFirestoreRequest(diagnosticOrigin || key);
+  }
   const promise = fetcher()
     .then((res) => {
       resetQuotaCircuit();
@@ -2481,11 +2485,10 @@ export async function fetchChallengesFromFirestore(
       sortBy: sortCh,
       extractTimestamps: (c) => [c.updatedAt, c.renewedAt, c.expiredAt, c.createdAt],
       checkVersionUnchanged: async (checkpoint) => {
-        if (!checkpoint.versionTag) return false;
+        if (!checkpoint.versionTag) return 'unavailable';
         const versions = await fetchCatalogVersionsFromFirestore(bypassCache);
-        return Boolean(
-          versions?.challengesUpdatedAt && checkpoint.versionTag === versions.challengesUpdatedAt
-        );
+        if (!versions?.challengesUpdatedAt) return 'unavailable';
+        return checkpoint.versionTag === versions.challengesUpdatedAt ? 'unchanged' : 'changed';
       },
       fetchFull: async () => {
         recordFirestoreRequest('challenges');
@@ -3060,9 +3063,10 @@ export async function fetchPrizesFromFirestore(
       sortBy: sortPrizes,
       extractTimestamps: (p) => [p.updatedAt, p.createdAt],
       checkVersionUnchanged: async (checkpoint) => {
-        if (!checkpoint.versionTag) return false;
+        if (!checkpoint.versionTag) return 'unavailable';
         const versions = await fetchCatalogVersionsFromFirestore(bypassCache);
-        return Boolean(versions?.prizesUpdatedAt && checkpoint.versionTag === versions.prizesUpdatedAt);
+        if (!versions?.prizesUpdatedAt) return 'unavailable';
+        return checkpoint.versionTag === versions.prizesUpdatedAt ? 'unchanged' : 'changed';
       },
       fetchFull: async () => {
         recordFirestoreRequest('prizes');
@@ -4624,6 +4628,20 @@ export async function fetchPeerReviewQueueFromFirestore(
       .map((e) => e.toLowerCase().trim())
   );
 
+  const flightKey = `peerQueueOuter_${activeUid}_${challengeId || 'all'}`;
+  if (!bypassCache) {
+    const outerFlight = fsInFlightCache.get(flightKey);
+    if (outerFlight) {
+      recordDeduplicatedRequest();
+      return outerFlight as Promise<{
+        assignments: PeerReviewQueueItem[];
+        obligations: Record<string, { completed: number; required: number; challengeTitle: string }>;
+        degraded?: boolean;
+      }>;
+    }
+  }
+
+  const executeOuter = async () => {
   if (!challengeId) {
     const [cachedPeer, cachedObligations] = await Promise.all([
       getCachedCategory<PeerReviewQueueItem[]>('peerQueueItems', {
@@ -4948,7 +4966,8 @@ export async function fetchPeerReviewQueueFromFirestore(
       const res = await cachedFirestoreRead(
         l1CacheKey,
         runFetch,
-        FS_USER_DATA_TTL_MS
+        FS_USER_DATA_TTL_MS,
+        null
       );
       await Promise.all([
         setCachedCategory('peerQueueItems', res.assignments, { uid: activeUid }),
@@ -4986,6 +5005,16 @@ export async function fetchPeerReviewQueueFromFirestore(
     }
     return { assignments: [], obligations: {}, degraded: true };
   }
+  };
+
+  if (bypassCache) {
+    return executeOuter();
+  }
+  const outerPromise = executeOuter().finally(() => {
+    fsInFlightCache.delete(flightKey);
+  });
+  fsInFlightCache.set(flightKey, outerPromise);
+  return outerPromise;
 }
 
 export async function submitPeerReviewInFirestore(
@@ -6969,10 +6998,12 @@ export async function fetchRankingsSnapshotFromFirestore(
   }
 }
 
+let lastAdminRankingsFallbackAt = 0;
+
 export async function computeRankingsFromFirestoreFallback(
   challengesList?: Challenge[],
   isAdminCaller = false,
-  options?: { skipSnapshotDoc?: boolean; isTopAdmin?: boolean }
+  options?: { skipSnapshotDoc?: boolean; isTopAdmin?: boolean; force?: boolean }
 ): Promise<RankingsResponse> {
   if (getCurrentFirestoreServiceStatus()?.isQuota) {
     return {
@@ -6990,6 +7021,11 @@ export async function computeRankingsFromFirestoreFallback(
     if (snapshotDoc) {
       return snapshotDoc;
     }
+  }
+
+  const cachedFallback = !options?.force ? fsValueCache.get('rankingsFallbackResult') : null;
+  if (cachedFallback && cachedFallback.expiresAt > Date.now()) {
+    return cachedFallback.value as RankingsResponse;
   }
 
   const [globalLeaderboard, challenges] = await Promise.all([
@@ -7032,6 +7068,19 @@ export async function computeRankingsFromFirestoreFallback(
       participantCounts,
     };
   }
+
+  const nowMs = Date.now();
+  if (!options?.force && lastAdminRankingsFallbackAt > 0 && nowMs - lastAdminRankingsFallbackAt < 5 * 60 * 1000) {
+    const emptyShell: RankingsResponse = {
+      globalLeaderboard,
+      challengeLeaderboards,
+      masterChallengeLeaderboards,
+      masterGroupScoreboards,
+      participantCounts,
+    };
+    return (fsValueCache.get('rankingsFallbackResult')?.value as RankingsResponse) || emptyShell;
+  }
+  lastAdminRankingsFallbackAt = nowMs;
 
   // Admin fallback aggregates submissions & registrations cleanly without silent 350-doc truncation
   try {
@@ -7353,7 +7402,7 @@ export async function computeRankingsFromFirestoreFallback(
       masterGroupScoreboards[containerId] = sortAndRankMasterGroupScoreboard(entries);
     });
 
-    return {
+    const resultPayload: RankingsResponse = {
       globalLeaderboard: reconciledGlobal,
       challengeLeaderboards,
       masterChallengeLeaderboards,
@@ -7361,6 +7410,11 @@ export async function computeRankingsFromFirestoreFallback(
       participantCounts,
       generatedAt: new Date().toISOString(),
     };
+    fsValueCache.set('rankingsFallbackResult', {
+      value: resultPayload,
+      expiresAt: Date.now() + 5 * 60 * 1000,
+    });
+    return resultPayload;
   } catch (err) {
     warnFirestore('computeRankingsFromFirestoreFallback note', err);
   }

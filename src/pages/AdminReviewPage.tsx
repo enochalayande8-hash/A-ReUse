@@ -99,6 +99,8 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
 }) => {
   const { user, isAdmin } = useAuth();
   const hasLoadedInitialRef = useRef<string>('');
+  const submissionsInFlightRef = useRef<Promise<void> | null>(null);
+  const lastSubmissionsFetchAtRef = useRef<number>(0);
   const [adminTab, setAdminTab] = useState<'reviews' | 'challenges' | 'health'>('reviews');
   const [allSubmissions, setAllSubmissions] = useState<ProofSubmission[]>([]);
   const [challengesList, setChallengesList] = useState<Challenge[]>(propChallenges);
@@ -175,6 +177,16 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
   }, [propChallenges]);
 
   const fetchSubmissions = useCallback(async (forceRefresh = false) => {
+    if (!forceRefresh) {
+      if (submissionsInFlightRef.current) {
+        return submissionsInFlightRef.current;
+      }
+      if (lastSubmissionsFetchAtRef.current > 0 && Date.now() - lastSubmissionsFetchAtRef.current < 15_000) {
+        return;
+      }
+    }
+
+    const executeFetch = async () => {
     setIsLoading(true);
     try {
       const uid = user?.id || '';
@@ -331,11 +343,21 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
           }
         }
       }
+      lastSubmissionsFetchAtRef.current = Date.now();
     } catch (err) {
       console.error('Error fetching submissions for admin review:', err);
     } finally {
       setIsLoading(false);
     }
+    };
+
+    const promise = executeFetch().finally(() => {
+      if (submissionsInFlightRef.current === promise) {
+        submissionsInFlightRef.current = null;
+      }
+    });
+    submissionsInFlightRef.current = promise;
+    return promise;
   }, [user?.id, isAdmin]);
 
   const {
@@ -635,7 +657,6 @@ export const AdminReviewPage: React.FC<AdminReviewPageProps> = ({
         )
       );
       setSelectedSubmission(null);
-      await fetchSubmissions();
       onReviewCompleted();
     } catch (err: any) {
       setFeedback({ type: 'error', text: err.message || 'Failed to submit review decision.' });

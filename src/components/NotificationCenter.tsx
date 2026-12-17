@@ -222,13 +222,12 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
     const unsubDiag = subscribePushDiagnosticsChange(refreshDiagnostics);
 
     const handleVisibilityOrFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       refreshDiagnostics();
-      if (document.visibilityState === 'visible') {
-        const now = Date.now();
-        if (now - lastFocusPushCheckRef.current >= 120_000) {
-          lastFocusPushCheckRef.current = now;
-          refreshFullPushStatus(false).catch(() => {});
-        }
+      const now = Date.now();
+      if (now - lastFocusPushCheckRef.current >= 300_000) {
+        lastFocusPushCheckRef.current = now;
+        refreshFullPushStatus(false).catch(() => {});
       }
     };
 
@@ -461,7 +460,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       if (isOpenRef.current || !isDeviceOnline()) return;
       const now = Date.now();
-      if (now - lastBackgroundSyncAtRef.current < 180_000) return;
+      if (now - lastBackgroundSyncAtRef.current < 300_000) return;
       lastBackgroundSyncAtRef.current = now;
       void (async () => {
         if (await shouldFetchCategory('notifications', { uid: requestUid })) {

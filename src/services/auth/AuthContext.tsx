@@ -561,17 +561,37 @@ async function resolveUserSession(
 
     if (!profileReadFailed) {
       // 2. Reconcile verified stats & wiped profile fields only when record looks missing or incomplete
+      const reconcileCooldownKey = fbUser?.uid ? `areuse_reconcile_cooldown_${fbUser.uid}` : '';
+      let reconciledRecently = false;
+      if (reconcileCooldownKey && typeof window !== 'undefined') {
+        try {
+          const rawAt = Number(window.localStorage.getItem(reconcileCooldownKey) || 0);
+          reconciledRecently = rawAt > 0 && Date.now() - rawAt < 24 * 60 * 60 * 1000;
+        } catch {
+          reconciledRecently = false;
+        }
+      }
+      const hasStatsFields =
+        Boolean(existingUser) &&
+        existingUser!.verifiedPoints !== undefined &&
+        existingUser!.verifiedActionsCount !== undefined &&
+        !isGenericDisplayName(resolvedUser.fullName, cleanEmail);
+      const needsMembershipOnlyReconcile =
+        hasStatsFields && !resolvedUser.membershipCategory && !reconciledRecently;
       const shouldReconcile =
         !freshSignupDetected &&
         !reconciledSessionUidSet.has(fbUser.uid) &&
-        (!existingUser ||
-          existingUser.verifiedPoints === undefined ||
-          existingUser.verifiedActionsCount === undefined ||
-          isGenericDisplayName(resolvedUser.fullName, cleanEmail) ||
-          !resolvedUser.membershipCategory);
+        (!hasStatsFields || needsMembershipOnlyReconcile);
 
       if (shouldReconcile) {
         reconciledSessionUidSet.add(fbUser.uid);
+        if (reconcileCooldownKey && typeof window !== 'undefined') {
+          try {
+            window.localStorage.setItem(reconcileCooldownKey, String(Date.now()));
+          } catch {
+            // ignore storage errors
+          }
+        }
         resolvedUser = await reconcileUserStatsFromFirestore(resolvedUser, isPrivilegedAdmin);
       }
 

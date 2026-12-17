@@ -16,7 +16,7 @@ test('TopAdminPanel auto-recovery only repeats when approved authors have zero v
   );
   assert.match(
     topAdminSource,
-    /if \(hasZeroPointApprovedAuthor \|\| \(hasMissingAccountMeta && !alreadyRecovered\)\)/
+    /if \(\s*!attemptedRecently &&\s*\(hasZeroPointApprovedAuthor \|\| \(hasMissingAccountMeta && !alreadyRecovered\)\)\s*\)/
   );
 });
 

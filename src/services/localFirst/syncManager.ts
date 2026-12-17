@@ -28,6 +28,7 @@ import {
   recordFailedSync,
   recordIncrementalSync,
   recordStaticVersionSkip,
+  recordSyncLifecycle,
   setCategoryFreshness,
 } from './observability';
 import { recordDiagnosticEvent } from './diagnosticsEngine';
@@ -604,8 +605,10 @@ export interface IncrementalSyncOptions<T extends { id: string }> {
     existingItems: T[],
     checkpoint: SyncCheckpointRecord
   ) => Promise<IncrementalDeltaResult<T>>;
-  /** Optional version check before hitting delta/full queries (returns true if unchanged -> 0 collection reads) */
-  checkVersionUnchanged?: (checkpoint: SyncCheckpointRecord) => Promise<boolean>;
+  /** Optional version check before hitting delta/full queries (returns true/'unchanged' -> 0 reads, 'unavailable' -> run delta) */
+  checkVersionUnchanged?: (
+    checkpoint: SyncCheckpointRecord
+  ) => Promise<boolean | 'unchanged' | 'changed' | 'unavailable'>;
   /** When true, a version change triggers fetchFull so server deletions are reconciled too */
   reconcileFullOnVersionChange?: boolean;
   /** When false (default true), empty [] responses will not satisfy cache-hit/version-skip or overwrite non-empty cached collections */
@@ -670,6 +673,10 @@ export async function runIncrementalSync<T extends { id: string }>(
           updatedAt: cached?.updatedAtIso,
           source: cached?.source || 'indexeddb',
         });
+        recordSyncLifecycle('offline_fallback', category, {
+          mode: 'offline-fallback',
+          itemsCount: cachedItems.length,
+        });
         return {
           data: cachedItems,
           fromCache: true,
@@ -679,6 +686,10 @@ export async function runIncrementalSync<T extends { id: string }>(
           tombstonesCount: 0,
         };
       }
+      recordSyncLifecycle('offline_fallback', category, {
+        mode: 'offline-fallback',
+        itemsCount: 0,
+      });
       return {
         data: [],
         fromCache: false,
@@ -697,6 +708,10 @@ export async function runIncrementalSync<T extends { id: string }>(
       !force &&
       !forceFullReconcile
     ) {
+      recordSyncLifecycle('cache_hit', category, {
+        mode: 'cache-hit',
+        itemsCount: cachedItems.length,
+      });
       return {
         data: cachedItems,
         fromCache: true,
@@ -712,6 +727,10 @@ export async function runIncrementalSync<T extends { id: string }>(
         freshness: 'stale',
         updatedAt: cached?.updatedAtIso,
         source: cached?.source || 'indexeddb',
+      });
+      recordSyncLifecycle('stale_fallback', category, {
+        mode: 'stale-fallback',
+        itemsCount: cachedItems.length,
       });
       return {
         data: cachedItems,
@@ -733,10 +752,15 @@ export async function runIncrementalSync<T extends { id: string }>(
         !forceFullReconcile &&
         checkVersionUnchanged
       ) {
-        if (await checkVersionUnchanged(checkpoint)) {
+        const versionStatus = await checkVersionUnchanged(checkpoint);
+        if (versionStatus === true || versionStatus === 'unchanged') {
           await touchCachedCategoryFreshness(category, { uid, subKey });
           await commitSyncCheckpoint(category, { itemCount: cachedItems.length }, { uid, subKey });
           recordStaticVersionSkip();
+          recordSyncLifecycle('version_skip', category, {
+            mode: 'version-skip',
+            itemsCount: cachedItems.length,
+          });
           return {
             data: cachedItems,
             fromCache: true,
@@ -746,7 +770,10 @@ export async function runIncrementalSync<T extends { id: string }>(
             tombstonesCount: 0,
           };
         }
-        versionChanged = true;
+        if (versionStatus === false || versionStatus === 'changed') {
+          versionChanged = true;
+        }
+        // When 'unavailable', keep versionChanged = false so fetchDelta runs cleanly rather than forcing a full scan
       }
 
       const lastReconcileMs = checkpoint?.lastFullReconcileAt
@@ -763,6 +790,10 @@ export async function runIncrementalSync<T extends { id: string }>(
           (!Number.isFinite(lastReconcileMs) || Date.now() - lastReconcileMs >= reconcileIntervalMs));
 
       if (!needsReconcile && cachedItems && checkpoint?.highWaterTimestamp) {
+        recordSyncLifecycle('sync_start', category, {
+          mode: 'delta',
+          itemsCount: cachedItems.length,
+        });
         const deltaRes = await fetchDelta(
           checkpoint.highWaterTimestamp,
           cachedItems,
@@ -838,6 +869,11 @@ export async function runIncrementalSync<T extends { id: string }>(
           tombstones: tombstonesCount,
           fullReconcile: Boolean(deltaRes.replacedAll),
         });
+        recordSyncLifecycle('sync_complete', category, {
+          mode: deltaRes.replacedAll ? 'full' : 'delta',
+          deltaCount: deltaRes.items.length,
+          itemsCount: merged.length,
+        });
 
         return {
           data: merged,
@@ -850,6 +886,10 @@ export async function runIncrementalSync<T extends { id: string }>(
       }
 
       // Cold start or periodic reconciliation
+      recordSyncLifecycle('sync_start', category, {
+        mode: 'full',
+        itemsCount: cachedItems?.length || 0,
+      });
       const fullRes = await fetchFull(checkpoint);
       const sorted = mergeRecordsById([], fullRes.items, { sortBy, maxItems });
 
@@ -911,6 +951,11 @@ export async function runIncrementalSync<T extends { id: string }>(
         deltaCount: sorted.length,
         tombstones: tombstonesCount,
         fullReconcile: true,
+      });
+      recordSyncLifecycle('sync_complete', category, {
+        mode: 'full',
+        deltaCount: sorted.length,
+        itemsCount: sorted.length,
       });
 
       return {

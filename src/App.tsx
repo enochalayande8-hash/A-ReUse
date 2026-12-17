@@ -63,6 +63,7 @@ import {
   readActiveDisplayProfileHint,
   recordDiagnosticEvent,
   registerReconnectHandler,
+  setActiveDiagnosticScreen,
   setCachedCategory,
   shouldFetchCategory,
   StartupStatusSnapshot,
@@ -80,7 +81,7 @@ import {
   fetchUserSubmissionsFromFirestore,
   fetchAdminSubmissionsFromFirestore,
   fetchPeerReviewQueueFromFirestore,
-  fetchLeaderboardFromFirestore,
+  fetchRankingsSnapshotFromFirestore,
   fetchMyMasterChallengeRegistrationsFromFirestore,
   computeRankingsFromFirestoreFallback,
   restoreRankingsDataInFirestore,
@@ -231,6 +232,10 @@ const MainContent: React.FC = () => {
   const userEmailRef = useRef<string | undefined>(user?.email);
   userEmailRef.current = user?.email;
 
+  useEffect(() => {
+    setActiveDiagnosticScreen(currentTab || 'home');
+  }, [currentTab]);
+
   const normalizeTab = (tab?: string | null): string => {
     if (!tab) return 'home';
     if (tab === 'challenges') return 'challenge';
@@ -270,11 +275,14 @@ const MainContent: React.FC = () => {
       const manualRankings = Boolean(options?.manualRankings);
       const now = Date.now();
 
-      if (!force && !dirtyOnly) {
+      if (!force) {
         if (publicFetchInFlightRef.current) {
-          return publicFetchInFlightRef.current;
+          if (!dirtyOnly) {
+            return publicFetchInFlightRef.current;
+          }
+          await publicFetchInFlightRef.current.catch(() => {});
         }
-        if (lastPublicFetchAtRef.current > 0 && now - lastPublicFetchAtRef.current < 15_000) {
+        if (!dirtyOnly && lastPublicFetchAtRef.current > 0 && Date.now() - lastPublicFetchAtRef.current < 15_000) {
           return;
         }
       }
@@ -486,16 +494,6 @@ const MainContent: React.FC = () => {
             !getCurrentFirestoreServiceStatus()?.isQuota &&
             isDeviceOnline();
 
-          const fsRank =
-            !shouldFetchRankings || hasApiGlobalRank || !canRunClientRankFallback
-              ? []
-              : await fetchLeaderboardFromFirestore(true)
-                  .then((res) => {
-                    fsRankOk = true;
-                    return res;
-                  })
-                  .catch(() => [] as LeaderboardEntry[]);
-
           let safeChallenges: Challenge[] = challengesRef.current;
           if (shouldFetchChallenges) {
             const challengeMap = new Map<string, Challenge>();
@@ -536,28 +534,6 @@ const MainContent: React.FC = () => {
           (effectiveApiRankings?.globalLeaderboard || []).forEach(
             (r) => r?.userId && rankMap.set(r.userId, r)
           );
-          (fsRank || []).forEach((r) => {
-            if (!r?.userId) return;
-            const prev = rankMap.get(r.userId);
-            if (!prev) {
-              rankMap.set(r.userId, r);
-            } else {
-              const useR = (r.verifiedPoints || 0) >= (prev.verifiedPoints || 0);
-              const primary = useR ? r : prev;
-              const secondary = useR ? prev : r;
-              rankMap.set(r.userId, {
-                ...secondary,
-                ...primary,
-                profileImageUrl:
-                  primary.profileImageUrl ||
-                  (primary as any).avatarUrl ||
-                  secondary.profileImageUrl ||
-                  (secondary as any).avatarUrl,
-                bio: primary.bio || secondary.bio,
-                membershipCategory: primary.membershipCategory || secondary.membershipCategory,
-              });
-            }
-          });
 
           let resolvedChallengeRankings = effectiveApiRankings?.challengeLeaderboards || null;
           let resolvedMasterRankings = effectiveApiRankings?.masterChallengeLeaderboards || null;
@@ -569,11 +545,20 @@ const MainContent: React.FC = () => {
             (!hasApiGlobalRank || !resolvedChallengeRankings || !resolvedMasterRankings) &&
             canRunClientRankFallback
           ) {
-            const fallbackRankings = await computeRankingsFromFirestoreFallback(
-              safeChallenges,
-              isAdminRef.current,
-              { isTopAdmin: isTopAdminRef.current }
-            ).catch(() => null);
+            // Prefer the single-doc materialized settings/rankingsSnapshot (1 Firestore read)
+            // BEFORE any user collection or multi-collection fallback scans.
+            const snapshotRankings = await fetchRankingsSnapshotFromFirestore().catch(() => null);
+            const fallbackRankings =
+              snapshotRankings ||
+              (await computeRankingsFromFirestoreFallback(
+                safeChallenges,
+                isAdminRef.current,
+                {
+                  skipSnapshotDoc: true,
+                  isTopAdmin: isTopAdminRef.current,
+                  force: manualRankings,
+                }
+              ).catch(() => null));
             if (fallbackRankings) {
               if (!hasApiGlobalRank && fallbackRankings.globalLeaderboard?.length) {
                 fallbackRankings.globalLeaderboard.forEach((r) => {
@@ -599,6 +584,9 @@ const MainContent: React.FC = () => {
               }
               if (!resolvedParticipantCounts) {
                 resolvedParticipantCounts = fallbackRankings.participantCounts;
+              }
+              if (snapshotRankings || fallbackRankings.globalLeaderboard?.length > 0) {
+                void setCachedCategory('rankings', fallbackRankings).catch(() => {});
               }
             }
           }
@@ -829,14 +817,18 @@ const MainContent: React.FC = () => {
 
       const fetchKey = `${requestUid}|${isAdmin ? '1' : '0'}`;
       const now = Date.now();
-      if (!force && !dirtyOnly) {
+      if (!force) {
         if (userFetchInFlightRef.current && lastUserFetchKeyRef.current === fetchKey) {
-          return userFetchInFlightRef.current;
+          if (!dirtyOnly) {
+            return userFetchInFlightRef.current;
+          }
+          await userFetchInFlightRef.current.catch(() => {});
         }
         if (
+          !dirtyOnly &&
           lastUserFetchKeyRef.current === fetchKey &&
           lastUserFetchAtRef.current > 0 &&
-          now - lastUserFetchAtRef.current < 10_000
+          Date.now() - lastUserFetchAtRef.current < 10_000
         ) {
           return;
         }
@@ -1399,23 +1391,18 @@ const MainContent: React.FC = () => {
   const handleAdminReviewDone = () => {
     const uid = user?.id;
     const staleOps: Array<Promise<void>> = [
-      markCategoryStale('userSubmissions'),
-      markCategoryStale('peerQueueItems'),
       markCategoryStale('adminSubmissions'),
       markCategoryStale('rankings'),
-      markCategoryStale('registeredUsers'),
       markCategoryStale('systemStats'),
     ];
     if (uid) {
-      invalidateFirestoreCache('userDoc_' + uid);
-      staleOps.push(markCategoryStale('userProfile', { uid }));
+      staleOps.push(markCategoryStale('userSubmissions', { uid }));
+      staleOps.push(markCategoryStale('peerQueueItems', { uid }));
     }
     void Promise.all(staleOps).then(() => {
-      fetchUserData({ dirtyOnly: true });
       if (currentTabRef.current === 'rank') {
         fetchPublicData({ dirtyOnly: true, freshRankings: true });
       }
-      refreshUser(true);
     });
   };
 
@@ -1813,7 +1800,21 @@ const MainContent: React.FC = () => {
                 setPreviewAppearance(null);
               }}
               onPublishAppearance={handlePublishAppearance}
-              onRefreshData={() => {
+              onRefreshData={(categories) => {
+                if (Array.isArray(categories) && categories.length > 0) {
+                  void Promise.all(categories.map((cat) => markCategoryStale(cat))).then(() => {
+                    const needsPublic = categories.some((c) =>
+                      ['challenges', 'prizes', 'rankings', 'appearance', 'orgProfile'].includes(c)
+                    );
+                    if (needsPublic) {
+                      fetchPublicData({
+                        dirtyOnly: true,
+                        freshRankings: categories.includes('rankings'),
+                      });
+                    }
+                  });
+                  return;
+                }
                 void Promise.all([
                   markCategoryStale('rankings'),
                   markCategoryStale('registeredUsers'),

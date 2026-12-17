@@ -153,7 +153,18 @@ interface TopAdminPanelProps {
   onStartAppearancePreview?: (config: AppearanceConfig) => void;
   onCancelAppearancePreview?: () => void;
   onPublishAppearance?: (config: AppearanceConfig) => Promise<void>;
-  onRefreshData: () => void;
+  onRefreshData: (
+    categories?: Array<
+      | 'challenges'
+      | 'prizes'
+      | 'rankings'
+      | 'registeredUsers'
+      | 'adminSubmissions'
+      | 'systemStats'
+      | 'appearance'
+      | 'orgProfile'
+    >
+  ) => void;
 }
 
 export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
@@ -173,6 +184,8 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
   const { user, isTopAdmin } = useAuth();
   const hasLoadedInitialRef = useRef<string>('');
   const autoRecoveryTriggeredRef = useRef<boolean>(false);
+  const adminLoadInFlightRef = useRef<Promise<void> | null>(null);
+  const lastAdminLoadAtRef = useRef<number>(0);
 
   const [activeTab, setActiveTab] = useState<
     | 'stats'
@@ -496,8 +509,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
           stats: apiRes.stats,
           rankings: apiRes.rankings,
         });
-        onRefreshData();
-        void loadAllAdminData(true);
+        onRefreshData(['rankings', 'registeredUsers', 'systemStats']);
         showMsg(
           'success',
           `Ranking data, member stats, and roster restored cleanly (${apiRes.totalUsersRanked} ranked members, ${apiRes.repairedUsersCount} account(s) repaired).`
@@ -574,6 +586,16 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
 
   const loadAllAdminData = async (forceRefresh = false) => {
     if (!isTopAdmin || !user?.id) return;
+    if (!forceRefresh) {
+      if (adminLoadInFlightRef.current) {
+        return adminLoadInFlightRef.current;
+      }
+      if (lastAdminLoadAtRef.current > 0 && Date.now() - lastAdminLoadAtRef.current < 15_000) {
+        return;
+      }
+    }
+
+    const executeLoad = async () => {
     setIsLoading(true);
     try {
       // 1. Hydrate prior cached systemStats & registeredUsers immediately so metrics never flash 0
@@ -706,6 +728,9 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         const alreadyRecovered =
           typeof window !== 'undefined' &&
           window.localStorage.getItem('areuse_user_recovery_done_v2') === '1';
+        const attemptMeta = readSafeJson<{ at?: number }>('areuse_auto_recovery_attempt_v1');
+        const attemptedRecently =
+          typeof attemptMeta?.at === 'number' && Date.now() - attemptMeta.at < 24 * 60 * 60 * 1000;
         const approvedAuthorIds = new Set(
           combinedSubs
             .filter(
@@ -721,8 +746,12 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         const hasMissingAccountMeta = resolvedUsers.some(
           (u) => !u.email?.trim() || parseValidIsoTimestamp(u.createdAt) === null
         );
-        if (hasZeroPointApprovedAuthor || (hasMissingAccountMeta && !alreadyRecovered)) {
+        if (
+          !attemptedRecently &&
+          (hasZeroPointApprovedAuthor || (hasMissingAccountMeta && !alreadyRecovered))
+        ) {
           autoRecoveryTriggeredRef.current = true;
+          writeSafeJson('areuse_auto_recovery_attempt_v1', { at: Date.now() });
           void handleRecoverUserAccounts(true);
         }
       }
@@ -783,6 +812,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       };
       setStats(computedStats);
       setStatsMeta(liveSnapshot);
+      lastAdminLoadAtRef.current = Date.now();
       await setCachedCategory('systemStats', liveSnapshot, {
         uid: user.id,
       }).catch(() => {});
@@ -791,6 +821,15 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
     } finally {
       setIsLoading(false);
     }
+    };
+
+    const promise = executeLoad().finally(() => {
+      if (adminLoadInFlightRef.current === promise) {
+        adminLoadInFlightRef.current = null;
+      }
+    });
+    adminLoadInFlightRef.current = promise;
+    return promise;
   };
 
   useEffect(() => {
@@ -996,8 +1035,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         rules: ['Must use reusable bags during shopping'],
         requiredActions: ['Use reusable bag for shopping trip'],
       });
-      onRefreshData();
-      loadAllAdminData();
+      onRefreshData(['challenges']);
     } catch (err: any) {
       showMsg('error', err.message || 'Failed to create challenge.');
     }
@@ -1023,8 +1061,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         'success',
         `Peer Review ${nextVal ? 'ENABLED' : 'DISABLED'} for "${challenge.title}".`
       );
-      onRefreshData();
-      loadAllAdminData();
+      onRefreshData(['challenges']);
     } catch (err: any) {
       showMsg('error', err.message || 'Failed to toggle Peer Review.');
     } finally {
@@ -1048,8 +1085,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         await renewChallengeInFirestore(challenge.id, user);
       }
       showMsg('success', `"${challenge.title}" renewed for another 7 days.`);
-      onRefreshData();
-      loadAllAdminData();
+      onRefreshData(['challenges']);
     } catch (err: any) {
       showMsg('error', err.message || 'Failed to renew challenge.');
     } finally {
@@ -1068,8 +1104,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       }
       await deleteChallengeFromFirestore(id);
       showMsg('success', 'Challenge deleted.');
-      onRefreshData();
-      loadAllAdminData();
+      onRefreshData(['challenges']);
     } catch (err: any) {
       showMsg('error', err.message || 'Failed to delete challenge.');
     }
@@ -1254,9 +1289,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       if (res?.challenge) {
         await patchChallengeInLocalCache(res.challenge).catch(() => {});
       }
-      await markCategoryStale('challenges');
-      onRefreshData();
-      loadAllAdminData();
+      onRefreshData(['challenges']);
     } catch (err: any) {
       showMsg('error', err?.message || 'Failed to create Master Challenge.');
     } finally {
@@ -1303,8 +1336,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
           : 'Master Challenge schedule and details updated.'
       );
       setEditingMasterId(null);
-      onRefreshData();
-      loadAllAdminData();
+      onRefreshData(['challenges']);
     } catch (err: any) {
       showMsg('error', err?.message || 'Failed to update Master Challenge.');
     } finally {
@@ -1351,8 +1383,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       showMsg('success', `Hosted challenge "${hostedDraftForm.title.trim()}" added.`);
       setShowAddHostedFormForMasterId(null);
       setHostedDraftForm((prev) => ({ ...prev, title: '', description: '' }));
-      onRefreshData();
-      loadAllAdminData();
+      onRefreshData(['challenges']);
     } catch (err: any) {
       showMsg('error', err?.message || 'Failed to add hosted challenge.');
     } finally {
@@ -1409,8 +1440,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       await markCategoryStale('challenges');
       showMsg('success', 'Hosted challenge updated.');
       setEditingHostedChildId(null);
-      onRefreshData();
-      loadAllAdminData();
+      onRefreshData(['challenges']);
     } catch (err: any) {
       showMsg('error', err?.message || 'Failed to update hosted challenge.');
     } finally {
@@ -1425,10 +1455,8 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       if (res?.challenge) {
         await patchChallengeInLocalCache(res.challenge).catch(() => {});
       }
-      await markCategoryStale('challenges');
       showMsg('success', status === 'COMPLETED' ? 'Hosted challenge closed (rankings preserved).' : 'Hosted challenge paused.');
-      onRefreshData();
-      loadAllAdminData();
+      onRefreshData(['challenges']);
     } catch (err: any) {
       showMsg('error', err?.message || 'Failed to close hosted challenge.');
     } finally {
@@ -1441,10 +1469,8 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
     setIsSavingHostedChild(true);
     try {
       await api.deleteHostedMasterChallenge(challengeId);
-      await markCategoryStale('challenges');
       showMsg('success', 'Hosted challenge deleted.');
-      onRefreshData();
-      loadAllAdminData();
+      onRefreshData(['challenges']);
     } catch (err: any) {
       showMsg('error', err?.message || 'Failed to delete hosted challenge.');
     } finally {
@@ -1533,8 +1559,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         `Challenge "${editStandardForm.title.trim()}" updated (+${pts} pts). Applies to future submissions only; prior approved points stay preserved.`
       );
       setEditingStandardChallengeId(null);
-      onRefreshData();
-      loadAllAdminData();
+      onRefreshData(['challenges']);
     } catch (err: any) {
       showMsg('error', err?.message || 'Failed to update challenge.');
     } finally {
@@ -1557,10 +1582,9 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
           : {}),
       });
       setNewGroupDraft({ groupName: '', secretCode: '' });
-      await markCategoryStale('challenges');
       showMsg('success', 'Participating group added with unique Secret Group ID.');
       await loadGroupsForMasterChallenge(challengeId);
-      onRefreshData();
+      onRefreshData(['challenges']);
     } catch (err: any) {
       showMsg('error', err?.message || 'Failed to add group.');
     } finally {
@@ -1582,10 +1606,9 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         secretCode: editGroupValues.secretCode.trim().toUpperCase(),
       });
       setEditingGroupId(null);
-      await markCategoryStale('challenges');
       showMsg('success', 'Group updated.');
       await loadGroupsForMasterChallenge(challengeId);
-      onRefreshData();
+      onRefreshData(['challenges']);
     } catch (err: any) {
       showMsg('error', err?.message || 'Failed to update group.');
     } finally {
@@ -1598,10 +1621,9 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
     setSavingGroupActionId(group.id);
     try {
       await api.toggleMasterChallengeGroupStatus(challengeId, group.id, nextStatus);
-      await markCategoryStale('challenges');
       showMsg('success', `Group "${group.groupName}" ${nextStatus === 'ACTIVE' ? 'activated' : 'deactivated'}.`);
       await loadGroupsForMasterChallenge(challengeId);
-      onRefreshData();
+      onRefreshData(['challenges']);
     } catch (err: any) {
       showMsg('error', err?.message || 'Failed to update group status.');
     } finally {
@@ -1642,8 +1664,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         competitionPeriod: 'Current Month',
         status: 'ACTIVE',
       });
-      onRefreshData();
-      loadAllAdminData();
+      onRefreshData(['prizes']);
     } catch (err: any) {
       showMsg('error', err.message || 'Failed to save prize.');
     }
@@ -1657,8 +1678,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       });
       await removePrizeFromLocalCache(id).catch(() => {});
       showMsg('success', 'Prize removed.');
-      onRefreshData();
-      loadAllAdminData();
+      onRefreshData(['prizes']);
     } catch (err: any) {
       showMsg('error', err.message || 'Failed to remove prize.');
     }
@@ -1707,8 +1727,8 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
 
       showMsg('success', successMessage);
       setNewAdminEmail('');
-      await loadAllAdminData();
-      onRefreshData();
+      const freshAdmins = await fetchAdminsFromFirestore(true).catch(() => []);
+      if (freshAdmins.length > 0) setAdmins(freshAdmins);
     } catch (err: any) {
       showMsg('error', err.message || 'Failed to appoint admin.');
     }
@@ -1740,8 +1760,8 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         .catch(() => {});
 
       showMsg('success', `Admin status changed to ${newStatus}.`);
-      await loadAllAdminData();
-      onRefreshData();
+      const freshAdmins = await fetchAdminsFromFirestore(true).catch(() => []);
+      if (freshAdmins.length > 0) setAdmins(freshAdmins);
     } catch (err: any) {
       showMsg('error', err.message || 'Failed to toggle admin status.');
     }
@@ -1773,8 +1793,8 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
         .catch(() => {});
 
       showMsg('success', 'Admin access revoked.');
-      await loadAllAdminData();
-      onRefreshData();
+      const freshAdmins = await fetchAdminsFromFirestore(true).catch(() => []);
+      if (freshAdmins.length > 0) setAdmins(freshAdmins);
     } catch (err: any) {
       showMsg('error', err.message || 'Failed to revoke admin.');
     }
@@ -1923,8 +1943,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       await saveOrgProfileToFirestore(savedProfile);
 
       showMsg('success', 'Organization profile and brand identity updated successfully.');
-      loadAllAdminData();
-      onRefreshData();
+      onRefreshData(['orgProfile']);
     } catch (err: any) {
       showMsg('error', err.message || 'Failed to update organization profile.');
     } finally {
@@ -1942,7 +1961,6 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
       });
       await saveSettingToFirestore('paymentSettings', paymentSettings);
       showMsg('success', 'Banking and payment settings updated.');
-      loadAllAdminData();
     } catch (err: any) {
       showMsg('error', err.message || 'Failed to update payment settings.');
     }
@@ -2021,8 +2039,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
 
       showMsg('success', fsRes?.message || `Submission marked as ${action}.`);
       setReviewingSubId(null);
-      loadAllAdminData();
-      onRefreshData();
+      onRefreshData(['rankings', 'systemStats']);
     } catch (err: any) {
       showMsg('error', err.message || 'Failed to review submission.');
     } finally {
@@ -5644,10 +5661,13 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
             <div className="p-4 rounded-2xl bg-white border border-[#2C1810]/10">
               <span className="text-[11px] font-bold uppercase text-[#8D6E63] block">Cache Hit / Read Docs</span>
               <span className="text-xl font-black text-[#2C1810] mt-1 block">
-                {localFirstMetrics?.cacheHits || 0} hits
+                {localFirstMetrics?.cacheHits || 0} hits • {localFirstMetrics?.staticVersionSkips || 0} skips
               </span>
               <span className="text-[11px] text-[#795548]">
-                Est. {localFirstMetrics?.firestoreReadDocsEstimated || 0} docs read • {localFirstMetrics?.staticVersionSkips || 0} skipped
+                {localFirstMetrics?.firestoreReadDocsEstimated || 0} docs •{' '}
+                {localFirstMetrics?.firestoreQueryCountEstimated || 0} queries •{' '}
+                {localFirstMetrics?.realtimeReadDocsEstimated || 0} RT •{' '}
+                {localFirstMetrics?.duplicateReadCallsEstimated || 0} dup
               </span>
             </div>
             <div className="p-4 rounded-2xl bg-white border border-[#2C1810]/10">
@@ -5656,7 +5676,7 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                 {clientDiagnostics?.duplicateInitializationCount || 0} dup init
               </span>
               <span className="text-[11px] text-[#795548]">
-                {clientDiagnostics?.quotaErrors.length || 0} quota errs • {clientDiagnostics?.syncErrors.length || 0} sync errs
+                Screen: {localFirstMetrics?.activeScreen || 'boot'} • {clientDiagnostics?.quotaErrors.length || 0} quota • {clientDiagnostics?.syncErrors.length || 0} sync errs
               </span>
             </div>
           </div>
@@ -5728,14 +5748,29 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
 
               <div className="p-4 rounded-2xl bg-white border border-[#2C1810]/10 space-y-2">
                 <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#2C1810]">
-                  Recent Quota &amp; Sync Events ({clientDiagnostics.quotaErrors.length + clientDiagnostics.syncErrors.length})
+                  Recent Quota, Sync Lifecycle &amp; Errors
                 </h3>
                 <div className="max-h-56 overflow-y-auto space-y-1.5">
+                  {(localFirstMetrics?.recentSyncEvents || [])
+                    .slice()
+                    .reverse()
+                    .slice(0, 12)
+                    .map((ev, idx) => (
+                      <div key={`${ev.at}_${idx}`} className="p-2 rounded-lg bg-[#FDFBF7] border border-[#2C1810]/10 text-[11px] flex items-center justify-between gap-2">
+                        <span className="font-mono text-[#2C1810] truncate">
+                          {ev.phase} • {ev.category} ({ev.mode || 'ok'}) @ {ev.screen}
+                        </span>
+                        <span className="text-[#8D6E63] shrink-0">
+                          {typeof ev.deltaCount === 'number' ? `${ev.deltaCount}d ` : ''}
+                          {new Date(ev.at).toLocaleTimeString()}
+                        </span>
+                      </div>
+                    ))}
                   {[...clientDiagnostics.quotaErrors, ...clientDiagnostics.syncErrors]
                     .sort((a, b) => (b.timestampMs || 0) - (a.timestampMs || 0))
-                    .slice(0, 20)
+                    .slice(0, 10)
                     .map((ev) => (
-                      <div key={ev.id} className="p-2 rounded-lg bg-[#FDFBF7] border border-[#2C1810]/10 text-[11px] space-y-0.5">
+                      <div key={ev.id} className="p-2 rounded-lg bg-amber-50/70 border border-amber-200 text-[11px] space-y-0.5">
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-bold text-[#2C1810]">{ev.type}</span>
                           <span className="text-[#8D6E63]">{new Date(ev.timestamp).toLocaleTimeString()}</span>
@@ -5743,9 +5778,10 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                         {ev.errorSummary && <p className="text-[#795548]">{ev.errorSummary}</p>}
                       </div>
                     ))}
-                  {clientDiagnostics.quotaErrors.length + clientDiagnostics.syncErrors.length === 0 && (
+                  {(localFirstMetrics?.recentSyncEvents?.length || 0) === 0 &&
+                    clientDiagnostics.quotaErrors.length + clientDiagnostics.syncErrors.length === 0 && (
                     <p className="text-xs text-emerald-700 font-semibold">
-                      No recent quota or synchronization errors recorded.
+                      No sync lifecycle activity or errors recorded yet.
                     </p>
                   )}
                 </div>
@@ -5761,40 +5797,45 @@ export const TopAdminPanel: React.FC<TopAdminPanelProps> = ({
                     Firestore Read Attribution by Client Function
                   </h3>
                   <span className="text-[11px] text-[#795548]">
-                    Session Est: {localFirstMetrics.firestoreReadDocsEstimated} docs • {localFirstMetrics.cacheHits} cache hits
+                    {localFirstMetrics.firestoreReadDocsEstimated} docs • {localFirstMetrics.firestoreQueryCountEstimated} queries • {localFirstMetrics.deduplicatedRequests} dedup
                   </span>
                 </div>
                 <p className="text-[11px] text-[#795548] leading-relaxed">
-                  Aggregate Firebase Console read totals combine client queries and server-side{' '}
-                  <code>/api/rankings</code> Admin SDK scans and cannot identify a single user retroactively. This
-                  Top Admin profiler attributes live client Firestore reads per function; automatic{' '}
-                  <code>/api/rankings</code> full scans are throttled by a 10-minute cooldown and return{' '}
-                  <code>X-Rankings-Source</code>.
+                  <strong>Metric Guide:</strong> <em>Est. Docs</em> counts client documents received per query (one-time vs <code>RT</code> listener), whereas Firebase Console <em>Enterprise Read Units</em> bill per 4 KiB read chunk across both client queries and server <code>/api/rankings</code> Admin SDK scans (<code>X-Rankings-Source</code>).
                 </p>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-[11px]">
                     <thead className="bg-[#F7F4EE] text-[#5D4037] uppercase font-bold text-[10px]">
                       <tr>
-                        <th className="px-3 py-2">Origin Function / Query</th>
-                        <th className="px-3 py-2 text-right">Requests</th>
-                        <th className="px-3 py-2 text-right">Est. Docs Read</th>
+                        <th className="px-2.5 py-2">Origin / Category</th>
+                        <th className="px-2.5 py-2">Screens</th>
+                        <th className="px-2.5 py-2 text-right">Queries (Dup)</th>
+                        <th className="px-2.5 py-2 text-right">Docs (RT)</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#2C1810]/5">
-                      {Object.entries(localFirstMetrics.firestoreReadsByOrigin || {}).length === 0 ? (
+                      {Object.values(localFirstMetrics.firestoreReadDetailsByOrigin || {}).length === 0 ? (
                         <tr>
-                          <td colSpan={3} className="px-3 py-4 text-center text-[#8D6E63]">
+                          <td colSpan={4} className="px-3 py-4 text-center text-[#8D6E63]">
                             No client Firestore reads recorded in this session yet.
                           </td>
                         </tr>
                       ) : (
-                        Object.entries(localFirstMetrics.firestoreReadsByOrigin || {})
-                          .sort((a, b) => (b[1].docs - a[1].docs) || (b[1].requests - a[1].requests))
-                          .map(([origin, stat]) => (
-                            <tr key={origin}>
-                              <td className="px-3 py-1.5 font-mono text-[#2C1810]">{origin}</td>
-                              <td className="px-3 py-1.5 text-right tabular-nums text-[#5D4037]">{stat.requests}</td>
-                              <td className="px-3 py-1.5 text-right tabular-nums font-bold text-[#2C1810]">{stat.docs}</td>
+                        Object.values(localFirstMetrics.firestoreReadDetailsByOrigin || {})
+                          .sort((a, b) => (b.docs - a.docs) || (b.requests - a.requests))
+                          .map((detail) => (
+                            <tr key={detail.origin}>
+                              <td className="px-2.5 py-1.5 font-mono text-[#2C1810]">
+                                <div>{detail.origin}</div>
+                                <span className="text-[10px] font-sans text-[#8D6E63]">{detail.category}</span>
+                              </td>
+                              <td className="px-2.5 py-1.5 text-[#5D4037]">{detail.screens.join(', ') || '—'}</td>
+                              <td className="px-2.5 py-1.5 text-right tabular-nums text-[#5D4037]">
+                                {detail.requests}{detail.duplicateCalls > 0 ? ` (${detail.duplicateCalls})` : ''}
+                              </td>
+                              <td className="px-2.5 py-1.5 text-right tabular-nums font-bold text-[#2C1810]">
+                                {detail.docs}{detail.realtimeDocs > 0 ? ` (${detail.realtimeDocs})` : ''}
+                              </td>
                             </tr>
                           ))
                       )}

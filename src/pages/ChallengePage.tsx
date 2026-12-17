@@ -312,28 +312,26 @@ export const ChallengePage: React.FC<ChallengePageProps> = ({
         }
         const shouldFetchQueue = await shouldFetchCategory('peerQueueItems', { uid: user.id });
         if (!shouldFetchQueue) {
-          if (lastQueueLoadAtRef.current === 0) {
-            const [cachedPeer, cachedObligations] = await Promise.all([
-              getCachedCategory<PeerReviewQueueItem[]>('peerQueueItems', {
+          const [cachedPeer, cachedObligations] = await Promise.all([
+            getCachedCategory<PeerReviewQueueItem[]>('peerQueueItems', {
+              uid: user.id,
+              allowExpired: true,
+            }).catch(() => null),
+            getCachedCategory<Record<string, { completed: number; required: number; challengeTitle: string }>>(
+              'peerObligations',
+              {
                 uid: user.id,
                 allowExpired: true,
-              }).catch(() => null),
-              getCachedCategory<Record<string, { completed: number; required: number; challengeTitle: string }>>(
-                'peerObligations',
-                {
-                  uid: user.id,
-                  allowExpired: true,
-                }
-              ).catch(() => null),
-            ]);
-            if (Array.isArray(cachedPeer?.data)) {
-              setQueueItems(cachedPeer.data);
-            }
-            if (cachedObligations?.data) {
-              setObligations(cachedObligations.data);
-            }
-            lastQueueLoadAtRef.current = Date.now();
+              }
+            ).catch(() => null),
+          ]);
+          if (Array.isArray(cachedPeer?.data)) {
+            setQueueItems(cachedPeer.data);
           }
+          if (cachedObligations?.data) {
+            setObligations(cachedObligations.data);
+          }
+          lastQueueLoadAtRef.current = Date.now();
           return;
         }
       }
